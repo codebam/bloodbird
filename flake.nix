@@ -144,8 +144,53 @@ else:
 EOF
           chmod +x "$out/bin/blood-cc"
         '';
+        bloodbirdApp = pkgs.writeShellScriptBin "bloodbird" ''
+          set -euo pipefail
+          export PATH="${pkgs.lib.makeBinPath [
+            pkgs.llvmPackages.clang
+            pkgs.llvmPackages.lld
+            pkgs.pkg-config
+            pkgs.python3
+            pkgs.git
+            pkgs.coreutils
+          ]}:$HOME/.blood/bin:$PATH"
+          export BLOOD_CC="${bloodCc}/bin/blood-cc"
+          export LD_LIBRARY_PATH="${runtimeLibraryPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export BLOODBIRD_LD_LIBRARY_PATH="${runtimeLibraryPath}"
+
+          if [ -x "$PWD/build/bloodbird" ] && [ -f "$PWD/workspace.blood" ] && [ -f "$PWD/apps/bloodbird/main.blood" ] && [ "$PWD/build/bloodbird" -nt "$PWD/apps/bloodbird/main.blood" ]; then
+            exec "$PWD/build/bloodbird" "$@"
+          fi
+
+          cache_dir="''${XDG_CACHE_HOME:-$HOME/.cache}/bloodbird/$(basename "${self}")"
+          bin="$cache_dir/bloodbird"
+
+          if [ ! -x "$bin" ]; then
+            if ! command -v blood >/dev/null 2>&1; then
+              echo "ERROR: blood toolchain not found in PATH or $HOME/.blood/bin" >&2
+              exit 1
+            fi
+            mkdir -p "$cache_dir"
+            src="$cache_dir/src"
+            rm -rf "$src"
+            cp -r "${self}" "$src"
+            chmod -R u+w "$src"
+            (cd "$src" && blood build bloodbird.main --opt 2 -o "$bin.tmp")
+            mv "$bin.tmp" "$bin"
+            rm -rf "$src"
+          fi
+
+          exec "$bin" "$@"
+        '';
       in
       {
+        packages.default = bloodbirdApp;
+
+        apps.default = {
+          type = "app";
+          program = "${bloodbirdApp}/bin/bloodbird";
+        };
+
         devShells.default = pkgs.mkShell {
           nativeBuildInputs = [
             pkgs.llvmPackages.clang
@@ -158,7 +203,7 @@ EOF
           ];
           buildInputs = bloodbirdCLibs;
           shellHook = ''
-            export PATH="/home/codebam/.blood/bin:$PATH"
+            export PATH="$HOME/.blood/bin:$PATH"
             export BLOOD_CC="${bloodCc}/bin/blood-cc"
             export LD_LIBRARY_PATH="${runtimeLibraryPath}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
             export BLOODBIRD_LD_LIBRARY_PATH="${runtimeLibraryPath}"
