@@ -1,0 +1,1030 @@
+/// SDP (RFC 4566), ICE (RFC 8445), STUN (RFC 5389), PeerConnection, and DataChannel (port of Ladybird LibWebRTC).
+namespace libwebrtc;
+
+/// Library version string.
+pub fn version() -> str {
+    "0.1.0"
+}
+
+/// Error produced by SDP, ICE, STUN, PeerConnection, or DataChannel operations.
+@derive(std.Eq, std.Show)
+pub struct WebRtcError {
+    pub message: str,
+}
+
+/// SDP `o=` origin field.
+pub struct SdpOrigin {
+    pub username: str,
+    pub session_id: str,
+    pub session_version: str,
+    pub net_type: str,
+    pub addr_type: str,
+    pub unicast_address: str,
+}
+
+/// SDP `t=` timing field.
+@derive(Copy)
+pub struct SdpTiming {
+    pub start_time: u64,
+    pub stop_time: u64,
+}
+
+/// Parsed `a=rtpmap:` attribute.
+pub struct SdpRtpMap {
+    pub payload_type: u32,
+    pub encoding_name: str,
+    pub clock_rate: u32,
+    pub params: Option<str>,
+}
+
+/// Generic SDP `a=` attribute (`key` or `key:value`).
+pub struct SdpAttribute {
+    pub key: str,
+    pub value: Option<str>,
+}
+
+/// DTLS role from `a=setup:`.
+@derive(Copy, Eq)
+pub enum DtlsSetup {
+    Active,
+    Passive,
+    Actpass,
+    Holdconn,
+}
+
+/// SDP `m=` media section (`audio`, `video`, `application`, ...).
+pub struct SdpMediaSection {
+    pub media_type: str,
+    pub port: u16,
+    pub protocol: str,
+    pub formats: Vec<str>,
+    pub connection: Option<str>,
+    pub ice_ufrag: Option<str>,
+    pub ice_pwd: Option<str>,
+    pub fingerprint: Option<str>,
+    pub setup: Option<DtlsSetup>,
+    pub rtpmaps: Vec<SdpRtpMap>,
+    pub attributes: Vec<SdpAttribute>,
+}
+
+/// Parsed RFC 4566 Session Description Protocol document.
+pub struct SdpSession {
+    pub version: u32,
+    pub origin: Option<SdpOrigin>,
+    pub session_name: str,
+    pub connection: Option<str>,
+    pub timing: Option<SdpTiming>,
+    pub ice_ufrag: Option<str>,
+    pub ice_pwd: Option<str>,
+    pub fingerprint: Option<str>,
+    pub setup: Option<DtlsSetup>,
+    pub attributes: Vec<SdpAttribute>,
+    pub media: Vec<SdpMediaSection>,
+}
+
+/// RFC 8445 ICE candidate type.
+@derive(Copy, Eq)
+pub enum IceCandidateType {
+    Host,
+    Srflx,
+    Prflx,
+    Relay,
+}
+
+/// Parsed RFC 8445 ICE candidate.
+pub struct IceCandidate {
+    pub foundation: str,
+    pub component_id: u32,
+    pub transport: str,
+    pub priority: u32,
+    pub address: str,
+    pub port: u16,
+    pub candidate_type: IceCandidateType,
+    pub related_address: Option<str>,
+    pub related_port: Option<u16>,
+}
+
+/// IPv4 address octets.
+@derive(Copy, Eq)
+pub struct Ipv4Addr {
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+/// Decoded STUN `XOR-MAPPED-ADDRESS` value.
+@derive(Copy, Eq)
+pub struct MappedAddress {
+    pub ip: Ipv4Addr,
+    pub port: u16,
+}
+
+/// Raw RFC 5389 STUN attribute.
+pub struct StunAttribute {
+    pub attr_type: u16,
+    pub value: Vec<u8>,
+}
+
+/// Parsed RFC 5389 STUN message.
+pub struct StunMessage {
+    pub msg_type: u16,
+    pub magic_cookie: u32,
+    pub transaction_id: Vec<u8>,
+    pub attributes: Vec<StunAttribute>,
+}
+
+/// WebRTC signaling state machine state.
+@derive(Copy, Eq)
+pub enum SignalingState {
+    Stable,
+    HaveLocalOffer,
+    HaveRemoteOffer,
+    Closed,
+}
+
+/// WebRTC DataChannel lifecycle state.
+@derive(Copy, Eq)
+pub enum DataChannelState {
+    Connecting,
+    Open,
+    Closing,
+    Closed,
+}
+
+/// WebRTC DataChannel state machine and message queues.
+pub struct DataChannel {
+    pub id: u16,
+    pub label: str,
+    pub ordered: bool,
+    pub state: DataChannelState,
+    pub buffered_amount: u64,
+    pub sent_messages: Vec<str>,
+    pub received_messages: Vec<str>,
+}
+
+/// WebRTC PeerConnection signaling state machine.
+pub struct PeerConnection {
+    pub signaling_state: SignalingState,
+    pub local_description: Option<SdpSession>,
+    pub remote_description: Option<SdpSession>,
+    pub local_candidates: Vec<IceCandidate>,
+    pub remote_candidates: Vec<IceCandidate>,
+    pub data_channels: Vec<DataChannel>,
+}
+
+/// RFC 5389 STUN magic cookie (`0x2112A442`).
+pub fn stun_magic_cookie() -> u32 {
+    0x2112A442u32
+}
+
+/// STUN Binding Request message type (`0x0001`).
+pub fn stun_binding_request() -> u16 {
+    0x0001u16
+}
+
+/// STUN Binding Success Response message type (`0x0101`).
+pub fn stun_binding_response() -> u16 {
+    0x0101u16
+}
+
+/// STUN `XOR-MAPPED-ADDRESS` attribute type (`0x0020`).
+pub fn stun_attr_xor_mapped_address() -> u16 {
+    0x0020u16
+}
+
+priv fn slice_str(s: str, start: u64, end: u64) -> str {
+    let clamped_end = if end > s.len() { s.len() } else { end }
+    if start >= clamped_end {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(clamped_end - start)
+    let i = start
+    while i < clamped_end {
+        out.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn find_byte(s: str, needle: u8, start: u64) -> Option<u64> {
+    let i = start
+    while i < s.len() {
+        if s.byte(i) == needle {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn parse_u64_strict(raw: str) -> u64 fails { WebRtcError } {
+    let s = std.text.trim(raw)
+    if s.len() == 0u64 {
+        fail WebRtcError { message: "empty unsigned integer" }
+    }
+    let acc = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail WebRtcError { message: "invalid digit in integer" }
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        i = i + 1u64
+    }
+    acc
+}
+
+priv fn parse_u32_strict(raw: str) -> u32 fails { WebRtcError } {
+    let v = parse_u64_strict(raw)?
+    if v > 4294967295u64 {
+        fail WebRtcError { message: "u32 overflow" }
+    }
+    v.to_u32()
+}
+
+priv fn parse_u16_strict(raw: str) -> u16 fails { WebRtcError } {
+    let v = parse_u64_strict(raw)?
+    if v > 65535u64 {
+        fail WebRtcError { message: "u16 overflow" }
+    }
+    v.to_u16()
+}
+
+priv fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn read_u16_be(data: [u8], offset: u64) -> u16 {
+    let b0 = data[offset].to_u16()
+    let b1 = data[offset + 1u64].to_u16()
+    (b0 << 8u16) | b1
+}
+
+priv fn read_u32_be(data: [u8], offset: u64) -> u32 {
+    let b0 = data[offset].to_u32()
+    let b1 = data[offset + 1u64].to_u32()
+    let b2 = data[offset + 2u64].to_u32()
+    let b3 = data[offset + 3u64].to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+/// Parses an `a=setup:` value into `DtlsSetup`.
+pub fn parse_dtls_setup(s: str) -> DtlsSetup fails { WebRtcError } {
+    let lower = std.text.ascii_lower_str(std.text.trim(s))
+    if lower == "active" {
+        return .Active
+    }
+    if lower == "passive" {
+        return .Passive
+    }
+    if lower == "actpass" {
+        return .Actpass
+    }
+    if lower == "holdconn" {
+        return .Holdconn
+    }
+    fail WebRtcError { message: "invalid DTLS setup value" }
+}
+
+/// Formats a `DtlsSetup` value as its SDP string.
+pub fn dtls_setup_str(s: DtlsSetup) -> str {
+    match s {
+        .Active => "active",
+        .Passive => "passive",
+        .Actpass => "actpass",
+        .Holdconn => "holdconn",
+    }
+}
+
+/// Parses an `a=rtpmap:` value (`"<pt> <encoding>/<clock>[/<params>]"`).
+pub fn parse_rtpmap(value: str) -> SdpRtpMap fails { WebRtcError } {
+    let trimmed = std.text.trim(value)
+    let .Some(sp) = find_byte(trimmed, 32u8, 0u64) else {
+        fail WebRtcError { message: "rtpmap missing space separator" }
+    }
+    let pt = parse_u32_strict(slice_str(trimmed, 0u64, sp))?
+    let rest = std.text.trim(slice_str(trimmed, sp + 1u64, trimmed.len()))
+    let parts = std.text.split(rest, "/")
+    if parts.len() < 2u64 {
+        fail WebRtcError { message: "rtpmap missing clock rate" }
+    }
+    let encoding_name = parts[0u64].clone()
+    let clock_rate = parse_u32_strict(parts[1u64])?
+    let params: Option<str> = if parts.len() >= 3u64 {
+        Option.Some(parts[2u64].clone())
+    } else {
+        Option.None
+    }
+    SdpRtpMap {
+        payload_type: pt,
+        encoding_name,
+        clock_rate,
+        params,
+    }
+}
+
+/// Serializes an `SdpRtpMap` into the value portion of `a=rtpmap:`.
+pub fn format_rtpmap(r: SdpRtpMap) -> str {
+    let base = "${r.payload_type} ${r.encoding_name}/${r.clock_rate}"
+    match r.params {
+        .Some(p) => "${base}/${p}",
+        .None => base,
+    }
+}
+
+priv fn parse_attr(line: str) -> SdpAttribute {
+    match find_byte(line, 58u8, 0u64) {
+        .Some(colon) => {
+            let key = slice_str(line, 0u64, colon)
+            let val = slice_str(line, colon + 1u64, line.len())
+            SdpAttribute { key, value: .Some(val) }
+        },
+        .None => SdpAttribute { key: line.clone(), value: .None },
+    }
+}
+
+/// Parses an RFC 4566 SDP message into an `SdpSession`.
+pub fn parse_sdp(input: str) -> SdpSession fails { WebRtcError } {
+    let raw_lines = std.text.split(input, "\n")
+    let has_version = false
+    let session = SdpSession {
+        version: 0u32,
+        origin: .None,
+        session_name: "-",
+        connection: .None,
+        timing: .None,
+        ice_ufrag: .None,
+        ice_pwd: .None,
+        fingerprint: .None,
+        setup: .None,
+        attributes: Vec.new(),
+        media: Vec.new(),
+    }
+
+    let i = 0u64
+    while i < raw_lines.len() {
+        let line = std.text.trim_end(raw_lines[i])
+        if line.len() == 0u64 {
+            i = i + 1u64
+            continue
+        }
+        if line.len() < 2u64 || line.byte(1u64) != 61u8 {
+            fail WebRtcError { message: "malformed SDP line" }
+        }
+        let kind = line.byte(0u64)
+        let val = slice_str(line, 2u64, line.len())
+        let in_media = session.media.len() > 0u64
+
+        if kind == 118u8 {
+            // v=
+            session.version = parse_u32_strict(val)?
+            has_version = true
+        } else if kind == 111u8 {
+            // o=
+            let parts = std.text.split_whitespace(val)
+            if parts.len() < 6u64 {
+                fail WebRtcError { message: "malformed SDP origin line" }
+            }
+            session.origin = .Some(SdpOrigin {
+                username: parts[0u64].clone(),
+                session_id: parts[1u64].clone(),
+                session_version: parts[2u64].clone(),
+                net_type: parts[3u64].clone(),
+                addr_type: parts[4u64].clone(),
+                unicast_address: parts[5u64].clone(),
+            })
+        } else if kind == 115u8 {
+            // s=
+            session.session_name = val
+        } else if kind == 99u8 {
+            // c=
+            if in_media {
+                let mi = session.media.len() - 1u64
+                session.media[mi].connection = .Some(val)
+            } else {
+                session.connection = .Some(val)
+            }
+        } else if kind == 116u8 {
+            // t=
+            let parts = std.text.split_whitespace(val)
+            if parts.len() < 2u64 {
+                fail WebRtcError { message: "malformed SDP timing line" }
+            }
+            session.timing = .Some(SdpTiming {
+                start_time: parse_u64_strict(parts[0u64])?,
+                stop_time: parse_u64_strict(parts[1u64])?,
+            })
+        } else if kind == 109u8 {
+            // m=
+            let parts = std.text.split_whitespace(val)
+            if parts.len() < 4u64 {
+                fail WebRtcError { message: "malformed SDP media line" }
+            }
+            let formats = Vec.new()
+            let f = 3u64
+            while f < parts.len() {
+                formats.push(parts[f].clone())
+                f = f + 1u64
+            }
+            session.media.push(SdpMediaSection {
+                media_type: parts[0u64].clone(),
+                port: parse_u16_strict(parts[1u64])?,
+                protocol: parts[2u64].clone(),
+                formats,
+                connection: .None,
+                ice_ufrag: .None,
+                ice_pwd: .None,
+                fingerprint: .None,
+                setup: .None,
+                rtpmaps: Vec.new(),
+                attributes: Vec.new(),
+            })
+        } else if kind == 97u8 {
+            // a=
+            let attr = parse_attr(val)
+            if attr.key == "ice-ufrag" {
+                if in_media {
+                    let mi = session.media.len() - 1u64
+                    session.media[mi].ice_ufrag = attr.value
+                } else {
+                    session.ice_ufrag = attr.value
+                }
+            } else if attr.key == "ice-pwd" {
+                if in_media {
+                    let mi = session.media.len() - 1u64
+                    session.media[mi].ice_pwd = attr.value
+                } else {
+                    session.ice_pwd = attr.value
+                }
+            } else if attr.key == "fingerprint" {
+                if in_media {
+                    let mi = session.media.len() - 1u64
+                    session.media[mi].fingerprint = attr.value
+                } else {
+                    session.fingerprint = attr.value
+                }
+            } else if attr.key == "setup" {
+                let .Some(sv) = attr.value else {
+                    fail WebRtcError { message: "a=setup missing value" }
+                }
+                let parsed = parse_dtls_setup(sv)?
+                if in_media {
+                    let mi = session.media.len() - 1u64
+                    session.media[mi].setup = .Some(parsed)
+                } else {
+                    session.setup = .Some(parsed)
+                }
+            } else if attr.key == "rtpmap" && in_media {
+                let .Some(rv) = attr.value else {
+                    fail WebRtcError { message: "a=rtpmap missing value" }
+                }
+                let rm = parse_rtpmap(rv)?
+                let mi = session.media.len() - 1u64
+                session.media[mi].rtpmaps.push(move rm)
+            } else if in_media {
+                let mi = session.media.len() - 1u64
+                session.media[mi].attributes.push(move attr)
+            } else {
+                session.attributes.push(move attr)
+            }
+        }
+        i = i + 1u64
+    }
+
+    if !has_version {
+        fail WebRtcError { message: "SDP missing required v= line" }
+    }
+    session
+}
+
+priv fn push_sdp_attr(mut lines: Vec<str>, attr: SdpAttribute) {
+    match attr.value {
+        .Some(v) => lines.push("a=${attr.key}:${v}"),
+        .None => lines.push("a=${attr.key}"),
+    }
+}
+
+/// Serializes an `SdpSession` back into CRLF-delimited RFC 4566 SDP text.
+pub fn serialize_sdp(session: SdpSession) -> str {
+    let lines = Vec.new()
+    lines.push("v=${session.version}")
+    if session.origin is .Some(o) {
+        lines.push("o=${o.username} ${o.session_id} ${o.session_version} ${o.net_type} ${o.addr_type} ${o.unicast_address}")
+    }
+    lines.push("s=${session.session_name}")
+    if session.connection is .Some(c) {
+        lines.push("c=${c}")
+    }
+    if session.timing is .Some(t) {
+        lines.push("t=${t.start_time} ${t.stop_time}")
+    }
+    if session.ice_ufrag is .Some(u) {
+        lines.push("a=ice-ufrag:${u}")
+    }
+    if session.ice_pwd is .Some(p) {
+        lines.push("a=ice-pwd:${p}")
+    }
+    if session.fingerprint is .Some(fp) {
+        lines.push("a=fingerprint:${fp}")
+    }
+    if session.setup is .Some(st) {
+        let ss = dtls_setup_str(st)
+        lines.push("a=setup:${ss}")
+    }
+    let ai = 0u64
+    while ai < session.attributes.len() {
+        push_sdp_attr(mut lines, session.attributes[ai])
+        ai = ai + 1u64
+    }
+
+    let mi = 0u64
+    while mi < session.media.len() {
+        let m = session.media[mi]
+        let fmts = std.text.join(m.formats, " ")
+        lines.push("m=${m.media_type} ${m.port} ${m.protocol} ${fmts}")
+        if m.connection is .Some(mc) {
+            lines.push("c=${mc}")
+        }
+        if m.ice_ufrag is .Some(mu) {
+            lines.push("a=ice-ufrag:${mu}")
+        }
+        if m.ice_pwd is .Some(mp) {
+            lines.push("a=ice-pwd:${mp}")
+        }
+        if m.fingerprint is .Some(mfp) {
+            lines.push("a=fingerprint:${mfp}")
+        }
+        if m.setup is .Some(mst) {
+            let mss = dtls_setup_str(mst)
+            lines.push("a=setup:${mss}")
+        }
+        let ri = 0u64
+        while ri < m.rtpmaps.len() {
+            let rs = format_rtpmap(m.rtpmaps[ri])
+            lines.push("a=rtpmap:${rs}")
+            ri = ri + 1u64
+        }
+        let mai = 0u64
+        while mai < m.attributes.len() {
+            push_sdp_attr(mut lines, m.attributes[mai])
+            mai = mai + 1u64
+        }
+        mi = mi + 1u64
+    }
+
+    let out = std.text.join(lines, "\r\n")
+    "${out}\r\n"
+}
+
+/// Default RFC 8445 type preference value for an ICE candidate type.
+pub fn ice_type_preference(t: IceCandidateType) -> u32 {
+    match t {
+        .Host => 126u32,
+        .Prflx => 110u32,
+        .Srflx => 100u32,
+        .Relay => 0u32,
+    }
+}
+
+/// Computes RFC 8445 Section 5.1.2.1 ICE candidate priority.
+/// `priority = (2^24) * type_pref + (2^8) * local_pref + (256 - component_id)`
+pub fn compute_ice_priority(candidate_type: IceCandidateType, local_preference: u32, component_id: u32) -> u32 {
+    let type_pref = ice_type_preference(candidate_type)
+    let comp_term = if component_id <= 256u32 { 256u32 - component_id } else { 0u32 }
+    (type_pref << 24u32) + ((local_preference & 0xFFFFu32) << 8u32) + comp_term
+}
+
+priv fn parse_ice_type(raw: str) -> IceCandidateType fails { WebRtcError } {
+    let lower = std.text.ascii_lower_str(raw)
+    if lower == "host" {
+        return .Host
+    }
+    if lower == "srflx" {
+        return .Srflx
+    }
+    if lower == "prflx" {
+        return .Prflx
+    }
+    if lower == "relay" {
+        return .Relay
+    }
+    fail WebRtcError { message: "unknown ICE candidate type" }
+}
+
+priv fn ice_type_str(t: IceCandidateType) -> str {
+    match t {
+        .Host => "host",
+        .Srflx => "srflx",
+        .Prflx => "prflx",
+        .Relay => "relay",
+    }
+}
+
+/// Parses an RFC 8445 ICE candidate attribute line (with or without `a=candidate:` prefix).
+pub fn parse_ice_candidate(line: str) -> IceCandidate fails { WebRtcError } {
+    let body = std.text.trim(line)
+    if std.text.starts_with(body, "a=candidate:") {
+        body = slice_str(body, 12u64, body.len())
+    } else if std.text.starts_with(body, "candidate:") {
+        body = slice_str(body, 10u64, body.len())
+    }
+    let parts = std.text.split_whitespace(body)
+    if parts.len() < 8u64 {
+        fail WebRtcError { message: "ICE candidate has fewer than 8 tokens" }
+    }
+    if parts[6u64] != "typ" {
+        fail WebRtcError { message: "ICE candidate missing typ token" }
+    }
+    let foundation = parts[0u64].clone()
+    let component_id = parse_u32_strict(parts[1u64])?
+    let transport = parts[2u64].clone()
+    let priority = parse_u32_strict(parts[3u64])?
+    let address = parts[4u64].clone()
+    let port = parse_u16_strict(parts[5u64])?
+    let candidate_type = parse_ice_type(parts[7u64])?
+
+    let related_address: Option<str> = .None
+    let related_port: Option<u16> = .None
+    let i = 8u64
+    while i + 1u64 < parts.len() {
+        let key = parts[i]
+        let val = parts[i + 1u64]
+        if key == "raddr" {
+            related_address = .Some(val.clone())
+        } else if key == "rport" {
+            related_port = .Some(parse_u16_strict(val)?)
+        }
+        i = i + 2u64
+    }
+
+    IceCandidate {
+        foundation,
+        component_id,
+        transport,
+        priority,
+        address,
+        port,
+        candidate_type,
+        related_address,
+        related_port,
+    }
+}
+
+/// Formats an `IceCandidate` as an `a=candidate:...` SDP attribute line.
+pub fn format_ice_candidate(c: IceCandidate) -> str {
+    let t = ice_type_str(c.candidate_type)
+    let base = "a=candidate:${c.foundation} ${c.component_id} ${c.transport} ${c.priority} ${c.address} ${c.port} typ ${t}"
+    let with_raddr = match c.related_address {
+        .Some(ra) => "${base} raddr ${ra}",
+        .None => base,
+    }
+    match c.related_port {
+        .Some(rp) => "${with_raddr} rport ${rp}",
+        .None => with_raddr,
+    }
+}
+
+/// Encodes an IPv4 address and port as an RFC 5389 `XOR-MAPPED-ADDRESS` attribute payload.
+pub fn encode_xor_mapped_address_ipv4(ip: Ipv4Addr, port: u16) -> Vec<u8> {
+    let cookie = stun_magic_cookie()
+    let xport = port ^ ((cookie >> 16u32).to_u16())
+    let out = Vec.with_capacity(8u64)
+    out.push(0u8)
+    out.push(1u8)
+    push_u16_be(mut out, xport)
+    out.push(ip.a ^ ((cookie >> 24u32) & 0xFFu32).to_u8())
+    out.push(ip.b ^ ((cookie >> 16u32) & 0xFFu32).to_u8())
+    out.push(ip.c ^ ((cookie >> 8u32) & 0xFFu32).to_u8())
+    out.push(ip.d ^ (cookie & 0xFFu32).to_u8())
+    out
+}
+
+/// Decodes an IPv4 RFC 5389 `XOR-MAPPED-ADDRESS` attribute payload.
+pub fn decode_xor_mapped_address_ipv4(value: [u8]) -> MappedAddress fails { WebRtcError } {
+    if value.len() != 8u64 {
+        fail WebRtcError { message: "XOR-MAPPED-ADDRESS IPv4 must be 8 bytes" }
+    }
+    if value[1u64] != 1u8 {
+        fail WebRtcError { message: "XOR-MAPPED-ADDRESS family is not IPv4" }
+    }
+    let cookie = stun_magic_cookie()
+    let xport = read_u16_be(value, 2u64)
+    let port = xport ^ ((cookie >> 16u32).to_u16())
+    let ip = Ipv4Addr {
+        a: value[4u64] ^ ((cookie >> 24u32) & 0xFFu32).to_u8(),
+        b: value[5u64] ^ ((cookie >> 16u32) & 0xFFu32).to_u8(),
+        c: value[6u64] ^ ((cookie >> 8u32) & 0xFFu32).to_u8(),
+        d: value[7u64] ^ (cookie & 0xFFu32).to_u8(),
+    }
+    MappedAddress { ip, port }
+}
+
+/// Encodes a `StunMessage` into wire-format bytes with 4-byte attribute padding.
+pub fn encode_stun_message(msg: StunMessage) -> Vec<u8> fails { WebRtcError } {
+    if msg.transaction_id.len() != 12u64 {
+        fail WebRtcError { message: "STUN transaction ID must be 12 bytes" }
+    }
+    if (msg.msg_type & 0xC000u16) != 0u16 {
+        fail WebRtcError { message: "STUN message type top 2 bits must be zero" }
+    }
+    let attr_bytes = Vec.new()
+    let i = 0u64
+    while i < msg.attributes.len() {
+        let len = msg.attributes[i].value.len()
+        push_u16_be(mut attr_bytes, msg.attributes[i].attr_type)
+        push_u16_be(mut attr_bytes, len.to_u16())
+        let b = 0u64
+        while b < len {
+            attr_bytes.push(msg.attributes[i].value[b])
+            b = b + 1u64
+        }
+        let pad = (4u64 - (len % 4u64)) % 4u64
+        let p = 0u64
+        while p < pad {
+            attr_bytes.push(0u8)
+            p = p + 1u64
+        }
+        i = i + 1u64
+    }
+
+    let out = Vec.with_capacity(20u64 + attr_bytes.len())
+    push_u16_be(mut out, msg.msg_type)
+    push_u16_be(mut out, attr_bytes.len().to_u16())
+    push_u32_be(mut out, msg.magic_cookie)
+    let ti = 0u64
+    while ti < 12u64 {
+        out.push(msg.transaction_id[ti])
+        ti = ti + 1u64
+    }
+    let ai = 0u64
+    while ai < attr_bytes.len() {
+        out.push(attr_bytes[ai])
+        ai = ai + 1u64
+    }
+    out
+}
+
+/// Decodes and validates an RFC 5389 STUN binary packet.
+pub fn decode_stun_message(data: [u8]) -> StunMessage fails { WebRtcError } {
+    if data.len() < 20u64 {
+        fail WebRtcError { message: "STUN packet shorter than 20-byte header" }
+    }
+    let msg_type = read_u16_be(data, 0u64)
+    if (msg_type & 0xC000u16) != 0u16 {
+        fail WebRtcError { message: "invalid STUN message type top bits" }
+    }
+    let msg_len = read_u16_be(data, 2u64).to_u64()
+    if (msg_len % 4u64) != 0u64 {
+        fail WebRtcError { message: "STUN message length must be multiple of 4" }
+    }
+    if 20u64 + msg_len != data.len() {
+        fail WebRtcError { message: "STUN message length mismatch" }
+    }
+    let cookie = read_u32_be(data, 4u64)
+    if cookie != stun_magic_cookie() {
+        fail WebRtcError { message: "STUN magic cookie mismatch" }
+    }
+    let tid = Vec.with_capacity(12u64)
+    let ti = 0u64
+    while ti < 12u64 {
+        tid.push(data[8u64 + ti])
+        ti = ti + 1u64
+    }
+
+    let attributes = Vec.new()
+    let pos = 20u64
+    let end = 20u64 + msg_len
+    while pos < end {
+        if pos + 4u64 > end {
+            fail WebRtcError { message: "truncated STUN attribute header" }
+        }
+        let attr_type = read_u16_be(data, pos)
+        let attr_len = read_u16_be(data, pos + 2u64).to_u64()
+        let val_start = pos + 4u64
+        if val_start + attr_len > end {
+            fail WebRtcError { message: "truncated STUN attribute payload" }
+        }
+        let val = Vec.with_capacity(attr_len)
+        let b = 0u64
+        while b < attr_len {
+            val.push(data[val_start + b])
+            b = b + 1u64
+        }
+        attributes.push(StunAttribute { attr_type, value: val })
+        let pad = (4u64 - (attr_len % 4u64)) % 4u64
+        pos = val_start + attr_len + pad
+    }
+
+    StunMessage {
+        msg_type,
+        magic_cookie: cookie,
+        transaction_id: tid,
+        attributes,
+    }
+}
+
+/// Constructs an RFC 5389 STUN Binding Request message.
+pub fn stun_binding_request_packet(transaction_id: [u8]) -> StunMessage fails { WebRtcError } {
+    if transaction_id.len() != 12u64 {
+        fail WebRtcError { message: "STUN transaction ID must be 12 bytes" }
+    }
+    let tid = Vec.with_capacity(12u64)
+    let i = 0u64
+    while i < 12u64 {
+        tid.push(transaction_id[i])
+        i = i + 1u64
+    }
+    StunMessage {
+        msg_type: stun_binding_request(),
+        magic_cookie: stun_magic_cookie(),
+        transaction_id: tid,
+        attributes: Vec.new(),
+    }
+}
+
+/// Constructs an RFC 5389 STUN Binding Success Response with `XOR-MAPPED-ADDRESS`.
+pub fn stun_binding_response_packet(
+    transaction_id: [u8],
+    ip: Ipv4Addr,
+    port: u16,
+) -> StunMessage fails { WebRtcError } {
+    if transaction_id.len() != 12u64 {
+        fail WebRtcError { message: "STUN transaction ID must be 12 bytes" }
+    }
+    let tid = Vec.with_capacity(12u64)
+    let i = 0u64
+    while i < 12u64 {
+        tid.push(transaction_id[i])
+        i = i + 1u64
+    }
+    let attrs = Vec.new()
+    attrs.push(StunAttribute {
+        attr_type: stun_attr_xor_mapped_address(),
+        value: encode_xor_mapped_address_ipv4(ip, port),
+    })
+    StunMessage {
+        msg_type: stun_binding_response(),
+        magic_cookie: stun_magic_cookie(),
+        transaction_id: tid,
+        attributes: attrs,
+    }
+}
+
+/// Extracts and decodes the first `XOR-MAPPED-ADDRESS` attribute from a STUN message.
+pub fn get_xor_mapped_address(msg: StunMessage) -> Option<MappedAddress> fails { WebRtcError } {
+    let i = 0u64
+    while i < msg.attributes.len() {
+        if msg.attributes[i].attr_type == stun_attr_xor_mapped_address() {
+            let decoded = decode_xor_mapped_address_ipv4(msg.attributes[i].value)?
+            return .Some(decoded)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Creates a new `DataChannel` in the `Connecting` state.
+pub fn DataChannel.new(id: u16, move label: str, ordered: bool) -> DataChannel {
+    DataChannel {
+        id,
+        label,
+        ordered,
+        state: .Connecting,
+        buffered_amount: 0u64,
+        sent_messages: Vec.new(),
+        received_messages: Vec.new(),
+    }
+}
+
+/// Transitions a `DataChannel` from `Connecting` to `Open`.
+pub fn DataChannel.open(mut dc: DataChannel) fails { WebRtcError } {
+    if dc.state != .Connecting {
+        fail WebRtcError { message: "DataChannel can only open from Connecting state" }
+    }
+    dc.state = .Open
+}
+
+/// Queues an outgoing message when the `DataChannel` is `Open`.
+pub fn DataChannel.send(mut dc: DataChannel, move msg: str) fails { WebRtcError } {
+    if dc.state != .Open {
+        fail WebRtcError { message: "DataChannel must be Open to send" }
+    }
+    dc.buffered_amount = dc.buffered_amount + msg.len()
+    dc.sent_messages.push(move msg)
+}
+
+/// Delivers an incoming message when the `DataChannel` is `Open`.
+pub fn DataChannel.receive(mut dc: DataChannel, move msg: str) fails { WebRtcError } {
+    if dc.state != .Open {
+        fail WebRtcError { message: "DataChannel must be Open to receive" }
+    }
+    dc.received_messages.push(move msg)
+}
+
+/// Initiates closing a `DataChannel` (`Connecting`/`Open` -> `Closing`).
+pub fn DataChannel.close(mut dc: DataChannel) fails { WebRtcError } {
+    if dc.state == .Closing || dc.state == .Closed {
+        fail WebRtcError { message: "DataChannel is already closing or closed" }
+    }
+    dc.state = .Closing
+}
+
+/// Completes closing a `DataChannel`, transitioning directly to `Closed`.
+pub fn DataChannel.finish_close(mut dc: DataChannel) {
+    dc.state = .Closed
+    dc.buffered_amount = 0u64
+}
+
+/// Creates a new `PeerConnection` in the `Stable` signaling state.
+pub fn PeerConnection.new() -> PeerConnection {
+    PeerConnection {
+        signaling_state: .Stable,
+        local_description: .None,
+        remote_description: .None,
+        local_candidates: Vec.new(),
+        remote_candidates: Vec.new(),
+        data_channels: Vec.new(),
+    }
+}
+
+/// Applies a local SDP offer (`Stable`/`HaveLocalOffer` -> `HaveLocalOffer`).
+pub fn PeerConnection.set_local_offer(mut pc: PeerConnection, move sdp: SdpSession) fails { WebRtcError } {
+    if pc.signaling_state != .Stable && pc.signaling_state != .HaveLocalOffer {
+        fail WebRtcError { message: "cannot set local offer in current signaling state" }
+    }
+    pc.local_description = .Some(move sdp)
+    pc.signaling_state = .HaveLocalOffer
+}
+
+/// Applies a remote SDP answer (`HaveLocalOffer` -> `Stable`).
+pub fn PeerConnection.set_remote_answer(mut pc: PeerConnection, move sdp: SdpSession) fails { WebRtcError } {
+    if pc.signaling_state != .HaveLocalOffer {
+        fail WebRtcError { message: "cannot set remote answer without local offer" }
+    }
+    pc.remote_description = .Some(move sdp)
+    pc.signaling_state = .Stable
+}
+
+/// Applies a remote SDP offer (`Stable`/`HaveRemoteOffer` -> `HaveRemoteOffer`).
+pub fn PeerConnection.set_remote_offer(mut pc: PeerConnection, move sdp: SdpSession) fails { WebRtcError } {
+    if pc.signaling_state != .Stable && pc.signaling_state != .HaveRemoteOffer {
+        fail WebRtcError { message: "cannot set remote offer in current signaling state" }
+    }
+    pc.remote_description = .Some(move sdp)
+    pc.signaling_state = .HaveRemoteOffer
+}
+
+/// Applies a local SDP answer (`HaveRemoteOffer` -> `Stable`).
+pub fn PeerConnection.set_local_answer(mut pc: PeerConnection, move sdp: SdpSession) fails { WebRtcError } {
+    if pc.signaling_state != .HaveRemoteOffer {
+        fail WebRtcError { message: "cannot set local answer without remote offer" }
+    }
+    pc.local_description = .Some(move sdp)
+    pc.signaling_state = .Stable
+}
+
+/// Records a local ICE candidate while the connection is not `Closed`.
+pub fn PeerConnection.add_local_candidate(mut pc: PeerConnection, move c: IceCandidate) fails { WebRtcError } {
+    if pc.signaling_state == .Closed {
+        fail WebRtcError { message: "cannot add ICE candidate to closed PeerConnection" }
+    }
+    pc.local_candidates.push(move c)
+}
+
+/// Records a remote ICE candidate while the connection is not `Closed`.
+pub fn PeerConnection.add_remote_candidate(mut pc: PeerConnection, move c: IceCandidate) fails { WebRtcError } {
+    if pc.signaling_state == .Closed {
+        fail WebRtcError { message: "cannot add ICE candidate to closed PeerConnection" }
+    }
+    pc.remote_candidates.push(move c)
+}
+
+/// Creates a new `DataChannel` attached to this `PeerConnection` and returns its index.
+pub fn PeerConnection.create_data_channel(mut pc: PeerConnection, move label: str, ordered: bool) -> u64 fails { WebRtcError } {
+    if pc.signaling_state == .Closed {
+        fail WebRtcError { message: "cannot create DataChannel on closed PeerConnection" }
+    }
+    let idx = pc.data_channels.len()
+    pc.data_channels.push(DataChannel.new(idx.to_u16(), move label, ordered))
+    idx
+}
+
+/// Closes the `PeerConnection` and transitions all attached `DataChannel`s to `Closed`.
+pub fn PeerConnection.close(mut pc: PeerConnection) {
+    pc.signaling_state = .Closed
+    let i = 0u64
+    while i < pc.data_channels.len() {
+        DataChannel.finish_close(mut pc.data_channels[i])
+        i = i + 1u64
+    }
+}

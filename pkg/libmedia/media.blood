@@ -1,0 +1,869 @@
+/// MP4/ISOBMFF box parser, Ogg page framing parser, A/V sync timeline, and YUV420 converter (port of Ladybird LibMedia).
+namespace libmedia;
+
+/// Library version string.
+pub fn version() -> str {
+    "0.1.0"
+}
+
+/// Error produced by media container parsing, Ogg framing, or frame conversion.
+@derive(std.Eq, std.Show)
+pub struct MediaError {
+    pub message: str,
+}
+
+/// Parsed ISOBMFF / MP4 box (atom) with optional recursively parsed children.
+pub struct Mp4Box {
+    pub box_type: str,
+    pub offset: u64,
+    pub header_size: u64,
+    pub size: u64,
+    pub payload_offset: u64,
+    pub payload_size: u64,
+    pub is_extended_size: bool,
+    pub children: Vec<Mp4Box>,
+}
+
+/// Summary of an `ftyp` file type box.
+pub struct FtypInfo {
+    pub major_brand: str,
+    pub minor_version: u32,
+    pub compatible_brands: Vec<str>,
+}
+
+/// Summary of an `mvhd` movie header box.
+@derive(Copy)
+pub struct MvhdInfo {
+    pub version: u8,
+    pub timescale: u32,
+    pub duration: u64,
+}
+
+/// Summary of a `tkhd` track header box.
+@derive(Copy)
+pub struct TkhdInfo {
+    pub version: u8,
+    pub track_id: u32,
+    pub duration: u64,
+    pub width_fixed: u32,
+    pub height_fixed: u32,
+}
+
+/// Summary of an `mdhd` media header box.
+@derive(Copy)
+pub struct MdhdInfo {
+    pub version: u8,
+    pub timescale: u32,
+    pub duration: u64,
+}
+
+/// Summary of an `hdlr` handler reference box.
+pub struct HdlrInfo {
+    pub handler_type: str,
+    pub name: str,
+}
+
+/// Summary of an `stsd` sample description box.
+pub struct StsdInfo {
+    pub entry_count: u32,
+    pub formats: Vec<str>,
+}
+
+/// Parsed RFC 3533 Ogg framing page.
+pub struct OggPage {
+    pub version: u8,
+    pub header_type: u8,
+    pub is_continued: bool,
+    pub is_bos: bool,
+    pub is_eos: bool,
+    pub granule_position: i64,
+    pub serial_number: u32,
+    pub page_sequence: u32,
+    pub crc_checksum: u32,
+    pub segments: Vec<u8>,
+    pub body: Vec<u8>,
+    pub total_size: u64,
+}
+
+/// Track kind for timeline scheduling.
+@derive(Copy, Eq)
+pub enum TrackKind {
+    Audio,
+    Video,
+}
+
+/// Scheduled media frame metadata on a `MediaTimeline`.
+@derive(Copy)
+pub struct MediaFrame {
+    pub track: TrackKind,
+    pub pts_us: i64,
+    pub dts_us: i64,
+    pub duration_us: u64,
+    pub keyframe: bool,
+    pub payload_id: u64,
+}
+
+/// A/V synchronization timeline supporting PTS/DTS ordering, playback rate, and seeking.
+pub struct MediaTimeline {
+    pub current_time_us: i64,
+    pub duration_us: i64,
+    pub playback_rate: f64,
+    pub playing: bool,
+    pub audio_clock_us: i64,
+    pub video_clock_us: i64,
+    pub queue: Vec<MediaFrame>,
+}
+
+/// Color conversion matrix for YUV420 to RGBA8.
+@derive(Copy, Eq)
+pub enum ColorMatrix {
+    Bt601,
+    Bt709,
+}
+
+/// Planar YUV420 video frame.
+pub struct VideoFrame {
+    pub width: u32,
+    pub height: u32,
+    pub y_plane: Vec<u8>,
+    pub u_plane: Vec<u8>,
+    pub v_plane: Vec<u8>,
+    pub y_stride: u64,
+    pub uv_stride: u64,
+    pub pts_us: i64,
+}
+
+priv fn read_u32_be(data: [u8], offset: u64) -> u32 {
+    let b0 = data[offset].to_u32()
+    let b1 = data[offset + 1u64].to_u32()
+    let b2 = data[offset + 2u64].to_u32()
+    let b3 = data[offset + 3u64].to_u32()
+    (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+priv fn read_u64_be(data: [u8], offset: u64) -> u64 {
+    let hi = read_u32_be(data, offset).to_u64()
+    let lo = read_u32_be(data, offset + 4u64).to_u64()
+    (hi << 32u64) | lo
+}
+
+priv fn read_u32_le(data: [u8], offset: u64) -> u32 {
+    let b0 = data[offset].to_u32()
+    let b1 = data[offset + 1u64].to_u32()
+    let b2 = data[offset + 2u64].to_u32()
+    let b3 = data[offset + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn read_u64_le(data: [u8], offset: u64) -> u64 {
+    let lo = read_u32_le(data, offset).to_u64()
+    let hi = read_u32_le(data, offset + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, (v & 0xFFFFFFFFu64).to_u32())
+    push_u32_le(mut out, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn read_ascii(data: [u8], start: u64, len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i = 0u64
+    while i < len && start + i < data.len() {
+        let b = data[start + i]
+        if b == 0u8 {
+            break
+        }
+        let safe = if b >= 32u8 && b < 127u8 { b } else { 63u8 }
+        out.push_byte(safe)
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_container_box(box_type: str) -> bool {
+    box_type == "moov"
+        || box_type == "trak"
+        || box_type == "mdia"
+        || box_type == "minf"
+        || box_type == "stbl"
+        || box_type == "dinf"
+        || box_type == "edts"
+        || box_type == "udta"
+        || box_type == "mvex"
+        || box_type == "moof"
+        || box_type == "traf"
+}
+
+/// Parses ISOBMFF / MP4 boxes within byte range `[start, end)`.
+pub fn parse_mp4_range(data: [u8], start: u64, end: u64) -> Vec<Mp4Box> fails { MediaError } {
+    if end > data.len() || start > end {
+        fail MediaError { message: "MP4 parse range out of bounds" }
+    }
+    let boxes = Vec.new()
+    let pos = start
+    while pos < end {
+        if pos + 8u64 > end {
+            fail MediaError { message: "truncated MP4 box header" }
+        }
+        let size32 = read_u32_be(data, pos)
+        let box_type = read_ascii(data, pos + 4u64, 4u64)
+        let header_size = 8u64
+        let box_size = size32.to_u64()
+        let is_extended = false
+
+        if size32 == 1u32 {
+            if pos + 16u64 > end {
+                fail MediaError { message: "truncated MP4 64-bit extended box header" }
+            }
+            box_size = read_u64_be(data, pos + 8u64)
+            header_size = 16u64
+            is_extended = true
+        } else if size32 == 0u32 {
+            box_size = end - pos
+        }
+
+        if box_size < header_size {
+            fail MediaError { message: "invalid MP4 box size smaller than header" }
+        }
+        if pos + box_size > end {
+            fail MediaError { message: "MP4 box extends past container boundary" }
+        }
+
+        let payload_offset = pos + header_size
+        let payload_size = box_size - header_size
+        let children = if is_container_box(box_type) {
+            parse_mp4_range(data, payload_offset, pos + box_size)?
+        } else {
+            Vec.new()
+        }
+
+        boxes.push(Mp4Box {
+            box_type,
+            offset: pos,
+            header_size,
+            size: box_size,
+            payload_offset,
+            payload_size,
+            is_extended_size: is_extended,
+            children,
+        })
+        pos = pos + box_size
+    }
+    boxes
+}
+
+/// Parses top-level and recursive container boxes from a full MP4 buffer.
+pub fn parse_mp4_boxes(data: [u8]) -> Vec<Mp4Box> fails { MediaError } {
+    parse_mp4_range(data, 0u64, data.len())?
+}
+
+/// Recursively searches parsed MP4 boxes for the first box matching `box_type`.
+pub fn find_mp4_box(boxes: [Mp4Box], box_type: str) -> Option<Mp4Box> {
+    let i = 0u64
+    while i < boxes.len() {
+        if boxes[i].box_type == box_type {
+            return .Some(boxes[i].clone())
+        }
+        if boxes[i].children.len() > 0u64 {
+            let nested = find_mp4_box(boxes[i].children, box_type)
+            if nested.is_some() {
+                return nested
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Parses an `ftyp` box payload.
+pub fn parse_ftyp(data: [u8], bx: Mp4Box) -> FtypInfo fails { MediaError } {
+    if bx.box_type != "ftyp" || bx.payload_size < 8u64 {
+        fail MediaError { message: "invalid ftyp box" }
+    }
+    let off = bx.payload_offset
+    let major_brand = read_ascii(data, off, 4u64)
+    let minor_version = read_u32_be(data, off + 4u64)
+    let compatible_brands = Vec.new()
+    let p = off + 8u64
+    let end = off + bx.payload_size
+    while p + 4u64 <= end {
+        compatible_brands.push(read_ascii(data, p, 4u64))
+        p = p + 4u64
+    }
+    FtypInfo {
+        major_brand,
+        minor_version,
+        compatible_brands,
+    }
+}
+
+/// Parses an `mvhd` box payload (version 0 and version 1).
+pub fn parse_mvhd(data: [u8], bx: Mp4Box) -> MvhdInfo fails { MediaError } {
+    if bx.box_type != "mvhd" || bx.payload_size < 20u64 {
+        fail MediaError { message: "invalid mvhd box" }
+    }
+    let off = bx.payload_offset
+    let ver = data[off]
+    if ver == 0u8 {
+        if bx.payload_size < 20u64 {
+            fail MediaError { message: "truncated mvhd v0 box" }
+        }
+        let timescale = read_u32_be(data, off + 12u64)
+        let duration = read_u32_be(data, off + 16u64).to_u64()
+        return MvhdInfo { version: ver, timescale, duration }
+    }
+    if ver == 1u8 {
+        if bx.payload_size < 32u64 {
+            fail MediaError { message: "truncated mvhd v1 box" }
+        }
+        let timescale = read_u32_be(data, off + 20u64)
+        let duration = read_u64_be(data, off + 24u64)
+        return MvhdInfo { version: ver, timescale, duration }
+    }
+    fail MediaError { message: "unsupported mvhd version" }
+}
+
+/// Parses a `tkhd` box payload (version 0 and version 1).
+pub fn parse_tkhd(data: [u8], bx: Mp4Box) -> TkhdInfo fails { MediaError } {
+    if bx.box_type != "tkhd" || bx.payload_size < 84u64 {
+        fail MediaError { message: "invalid tkhd box" }
+    }
+    let off = bx.payload_offset
+    let ver = data[off]
+    if ver == 0u8 {
+        let track_id = read_u32_be(data, off + 12u64)
+        let duration = read_u32_be(data, off + 20u64).to_u64()
+        let width_fixed = read_u32_be(data, off + 76u64)
+        let height_fixed = read_u32_be(data, off + 80u64)
+        return TkhdInfo { version: ver, track_id, duration, width_fixed, height_fixed }
+    }
+    if ver == 1u8 {
+        if bx.payload_size < 96u64 {
+            fail MediaError { message: "truncated tkhd v1 box" }
+        }
+        let track_id = read_u32_be(data, off + 20u64)
+        let duration = read_u64_be(data, off + 28u64)
+        let width_fixed = read_u32_be(data, off + 88u64)
+        let height_fixed = read_u32_be(data, off + 92u64)
+        return TkhdInfo { version: ver, track_id, duration, width_fixed, height_fixed }
+    }
+    fail MediaError { message: "unsupported tkhd version" }
+}
+
+/// Parses an `mdhd` box payload (version 0 and version 1).
+pub fn parse_mdhd(data: [u8], bx: Mp4Box) -> MdhdInfo fails { MediaError } {
+    if bx.box_type != "mdhd" || bx.payload_size < 20u64 {
+        fail MediaError { message: "invalid mdhd box" }
+    }
+    let off = bx.payload_offset
+    let ver = data[off]
+    if ver == 0u8 {
+        let timescale = read_u32_be(data, off + 12u64)
+        let duration = read_u32_be(data, off + 16u64).to_u64()
+        return MdhdInfo { version: ver, timescale, duration }
+    }
+    if ver == 1u8 {
+        if bx.payload_size < 32u64 {
+            fail MediaError { message: "truncated mdhd v1 box" }
+        }
+        let timescale = read_u32_be(data, off + 20u64)
+        let duration = read_u64_be(data, off + 24u64)
+        return MdhdInfo { version: ver, timescale, duration }
+    }
+    fail MediaError { message: "unsupported mdhd version" }
+}
+
+/// Parses an `hdlr` box payload.
+pub fn parse_hdlr(data: [u8], bx: Mp4Box) -> HdlrInfo fails { MediaError } {
+    if bx.box_type != "hdlr" || bx.payload_size < 24u64 {
+        fail MediaError { message: "invalid hdlr box" }
+    }
+    let off = bx.payload_offset
+    let handler_type = read_ascii(data, off + 8u64, 4u64)
+    let name_len = bx.payload_size - 24u64
+    let name = read_ascii(data, off + 24u64, name_len)
+    HdlrInfo { handler_type, name }
+}
+
+/// Parses an `stsd` sample description box header and lists entry FourCC formats.
+pub fn parse_stsd(data: [u8], bx: Mp4Box) -> StsdInfo fails { MediaError } {
+    if bx.box_type != "stsd" || bx.payload_size < 8u64 {
+        fail MediaError { message: "invalid stsd box" }
+    }
+    let off = bx.payload_offset
+    let entry_count = read_u32_be(data, off + 4u64)
+    let formats = Vec.new()
+    let pos = off + 8u64
+    let end = off + bx.payload_size
+    let i = 0u32
+    while i < entry_count && pos + 8u64 <= end {
+        let entry_size = read_u32_be(data, pos).to_u64()
+        let fmt = read_ascii(data, pos + 4u64, 4u64)
+        formats.push(move fmt)
+        if entry_size < 8u64 || pos + entry_size > end {
+            break
+        }
+        pos = pos + entry_size
+        i = i + 1u32
+    }
+    StsdInfo { entry_count, formats }
+}
+
+/// Computes the Ogg CRC-32 checksum (polynomial `0x04C11DB7`, MSB-first, init `0`, xorout `0`).
+pub fn ogg_crc32(data: [u8]) -> u32 {
+    let crc = 0u32
+    let i = 0u64
+    while i < data.len() {
+        crc = crc ^ (data[i].to_u32() << 24u32)
+        let bit = 0u32
+        while bit < 8u32 {
+            if (crc & 0x80000000u32) != 0u32 {
+                crc = (crc << 1u32) ^ 0x04C11DB7u32
+            } else {
+                crc = crc << 1u32
+            }
+            bit = bit + 1u32
+        }
+        i = i + 1u64
+    }
+    crc
+}
+
+/// Builds a valid Ogg page with computed CRC-32 checksum.
+pub fn build_ogg_page(
+    header_type: u8,
+    granule: i64,
+    serial: u32,
+    seq: u32,
+    segments: [u8],
+    body: [u8],
+) -> Vec<u8> {
+    let out = Vec.with_capacity(27u64 + segments.len() + body.len())
+    // Capture pattern "OggS"
+    out.push(79u8)
+    out.push(103u8)
+    out.push(103u8)
+    out.push(83u8)
+    // Stream structure version 0
+    out.push(0u8)
+    out.push(header_type)
+    push_u64_le(mut out, granule.to_u64())
+    push_u32_le(mut out, serial)
+    push_u32_le(mut out, seq)
+    // CRC placeholder (bytes 22..26)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(segments.len().to_u8())
+    let si = 0u64
+    while si < segments.len() {
+        out.push(segments[si])
+        si = si + 1u64
+    }
+    let bi = 0u64
+    while bi < body.len() {
+        out.push(body[bi])
+        bi = bi + 1u64
+    }
+    let crc = ogg_crc32(out)
+    out[22u64] = (crc & 0xFFu32).to_u8()
+    out[23u64] = ((crc >> 8u32) & 0xFFu32).to_u8()
+    out[24u64] = ((crc >> 16u32) & 0xFFu32).to_u8()
+    out[25u64] = ((crc >> 24u32) & 0xFFu32).to_u8()
+    out
+}
+
+/// Parses and CRC-validates a single Ogg page starting at `offset`.
+pub fn parse_ogg_page(data: [u8], offset: u64) -> OggPage fails { MediaError } {
+    if offset + 27u64 > data.len() {
+        fail MediaError { message: "truncated Ogg page header" }
+    }
+    if data[offset] != 79u8
+        || data[offset + 1u64] != 103u8
+        || data[offset + 2u64] != 103u8
+        || data[offset + 3u64] != 83u8
+    {
+        fail MediaError { message: "invalid OggS capture pattern" }
+    }
+    let version = data[offset + 4u64]
+    if version != 0u8 {
+        fail MediaError { message: "unsupported Ogg page version" }
+    }
+    let header_type = data[offset + 5u64]
+    let granule_position = read_u64_le(data, offset + 6u64).to_i64()
+    let serial_number = read_u32_le(data, offset + 14u64)
+    let page_sequence = read_u32_le(data, offset + 18u64)
+    let crc_checksum = read_u32_le(data, offset + 22u64)
+    let num_segments = data[offset + 26u64].to_u64()
+
+    let header_end = offset + 27u64 + num_segments
+    if header_end > data.len() {
+        fail MediaError { message: "truncated Ogg segment table" }
+    }
+
+    let segments = Vec.with_capacity(num_segments)
+    let body_size = 0u64
+    let i = 0u64
+    while i < num_segments {
+        let lace = data[offset + 27u64 + i]
+        segments.push(lace)
+        body_size = body_size + lace.to_u64()
+        i = i + 1u64
+    }
+
+    let page_end = header_end + body_size
+    if page_end > data.len() {
+        fail MediaError { message: "truncated Ogg page body" }
+    }
+
+    let total_size = page_end - offset
+    // Verify CRC-32 with checksum field zeroed.
+    let copy = Vec.with_capacity(total_size)
+    let k = 0u64
+    while k < total_size {
+        if k >= 22u64 && k < 26u64 {
+            copy.push(0u8)
+        } else {
+            copy.push(data[offset + k])
+        }
+        k = k + 1u64
+    }
+    let computed = ogg_crc32(copy)
+    if computed != crc_checksum {
+        fail MediaError { message: "Ogg page CRC-32 mismatch" }
+    }
+
+    let body = Vec.with_capacity(body_size)
+    let b = 0u64
+    while b < body_size {
+        body.push(data[header_end + b])
+        b = b + 1u64
+    }
+
+    OggPage {
+        version,
+        header_type,
+        is_continued: (header_type & 0x01u8) != 0u8,
+        is_bos: (header_type & 0x02u8) != 0u8,
+        is_eos: (header_type & 0x04u8) != 0u8,
+        granule_position,
+        serial_number,
+        page_sequence,
+        crc_checksum,
+        segments,
+        body,
+        total_size,
+    }
+}
+
+/// Parses all consecutive Ogg pages in `data`.
+pub fn parse_ogg_pages(data: [u8]) -> Vec<OggPage> fails { MediaError } {
+    let pages = Vec.new()
+    let pos = 0u64
+    while pos < data.len() {
+        let page = parse_ogg_page(data, pos)?
+        let step = page.total_size
+        pages.push(move page)
+        pos = pos + step
+    }
+    pages
+}
+
+/// Reassembles logical Ogg packets from laced page segments across page boundaries.
+pub fn reassemble_ogg_packets(pages: [OggPage]) -> Vec<Vec<u8>> fails { MediaError } {
+    let packets = Vec.new()
+    let current = Vec.new()
+    let in_packet = false
+    let p = 0u64
+    while p < pages.len() {
+        let body_pos = 0u64
+        if p == 0u64 && pages[p].is_continued {
+            fail MediaError { message: "first Ogg page cannot continue a missing packet" }
+        }
+        let s = 0u64
+        while s < pages[p].segments.len() {
+            let lace = pages[p].segments[s].to_u64()
+            if body_pos + lace > pages[p].body.len() {
+                fail MediaError { message: "Ogg lacing segment exceeds page body" }
+            }
+            let b = 0u64
+            while b < lace {
+                current.push(pages[p].body[body_pos + b])
+                b = b + 1u64
+            }
+            body_pos = body_pos + lace
+            in_packet = true
+            if lace < 255u64 {
+                packets.push(move current)
+                current = Vec.new()
+                in_packet = false
+            }
+            s = s + 1u64
+        }
+        p = p + 1u64
+    }
+    if in_packet && current.len() > 0u64 {
+        packets.push(move current)
+    }
+    packets
+}
+
+/// Creates a paused `MediaTimeline` with rate `1.0`.
+pub fn MediaTimeline.new(duration_us: i64) -> MediaTimeline {
+    MediaTimeline {
+        current_time_us: 0i64,
+        duration_us: std.num.max(duration_us, 0i64),
+        playback_rate: 1.0f64,
+        playing: false,
+        audio_clock_us: 0i64,
+        video_clock_us: 0i64,
+        queue: Vec.new(),
+    }
+}
+
+/// Starts playback.
+pub fn MediaTimeline.play(mut tl: MediaTimeline) {
+    tl.playing = true
+}
+
+/// Pauses playback.
+pub fn MediaTimeline.pause(mut tl: MediaTimeline) {
+    tl.playing = false
+}
+
+/// Sets playback speed multiplier (clamped to `>= 0.0`).
+pub fn MediaTimeline.set_rate(mut tl: MediaTimeline, rate: f64) {
+    tl.playback_rate = if rate < 0.0f64 { 0.0f64 } else { rate }
+}
+
+/// Enqueues a frame while keeping the queue sorted by `(dts_us, pts_us)`.
+pub fn MediaTimeline.enqueue_frame(mut tl: MediaTimeline, frame: MediaFrame) {
+    tl.queue.push(frame)
+    let idx = tl.queue.len() - 1u64
+    while idx > 0u64 {
+        let prev = tl.queue[idx - 1u64]
+        let curr = tl.queue[idx]
+        let should_swap = prev.dts_us > curr.dts_us
+            || (prev.dts_us == curr.dts_us && prev.pts_us > curr.pts_us)
+        if !should_swap {
+            break
+        }
+        tl.queue[idx - 1u64] = curr
+        tl.queue[idx] = prev
+        idx = idx - 1u64
+    }
+}
+
+/// Advances the timeline clock by `wall_delta_us * playback_rate` when playing.
+pub fn MediaTimeline.advance(mut tl: MediaTimeline, wall_delta_us: i64) {
+    if !tl.playing || wall_delta_us <= 0i64 {
+        return
+    }
+    let scaled = std.f64.floor(wall_delta_us.to_f64() * tl.playback_rate + 0.5f64).to_i64()
+    let next = tl.current_time_us + scaled
+    if next > tl.duration_us {
+        tl.current_time_us = tl.duration_us
+        tl.playing = false
+    } else {
+        tl.current_time_us = next
+    }
+    tl.video_clock_us = tl.current_time_us
+}
+
+/// Updates the master audio clock and snaps `current_time_us` to it.
+pub fn MediaTimeline.sync_audio_clock(mut tl: MediaTimeline, pts_us: i64) {
+    let clamped = std.num.max(pts_us, 0i64)
+    let capped = if clamped > tl.duration_us { tl.duration_us } else { clamped }
+    tl.audio_clock_us = capped
+    tl.current_time_us = capped
+}
+
+/// Returns A/V drift (`video_clock_us - audio_clock_us`) in microseconds.
+pub fn MediaTimeline.av_drift_us(tl: MediaTimeline) -> i64 {
+    tl.video_clock_us - tl.audio_clock_us
+}
+
+/// Seeks timeline and clocks to `target_us`, clamped to `[0, duration_us]`.
+pub fn MediaTimeline.seek(mut tl: MediaTimeline, target_us: i64) {
+    let clamped = std.num.max(target_us, 0i64)
+    let capped = if clamped > tl.duration_us { tl.duration_us } else { clamped }
+    tl.current_time_us = capped
+    tl.audio_clock_us = capped
+    tl.video_clock_us = capped
+}
+
+/// Seeks to the latest keyframe at or before `target_us` in the queue, if present.
+pub fn MediaTimeline.seek_to_keyframe(mut tl: MediaTimeline, target_us: i64) -> Option<i64> {
+    let best: Option<i64> = .None
+    let i = 0u64
+    while i < tl.queue.len() {
+        let f = tl.queue[i]
+        if f.keyframe && f.pts_us <= target_us {
+            match best {
+                .None => best = .Some(f.pts_us),
+                .Some(cur) => {
+                    if f.pts_us > cur {
+                        best = .Some(f.pts_us)
+                    }
+                },
+            }
+        }
+        i = i + 1u64
+    }
+    if best is .Some(kf) {
+        MediaTimeline.seek(mut tl, kf)
+    } else {
+        MediaTimeline.seek(mut tl, target_us)
+    }
+    best
+}
+
+/// Peeks at the earliest queued frame for `track`.
+pub fn MediaTimeline.peek_next_frame(tl: MediaTimeline, track: TrackKind) -> Option<MediaFrame> {
+    let i = 0u64
+    while i < tl.queue.len() {
+        if tl.queue[i].track == track {
+            return .Some(tl.queue[i])
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Pops the earliest queued frame for `track` whose `pts_us <= current_time_us`.
+pub fn MediaTimeline.next_ready_frame(mut tl: MediaTimeline, track: TrackKind) -> Option<MediaFrame> {
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i < tl.queue.len() {
+        let f = tl.queue[i]
+        if f.track == track && f.pts_us <= tl.current_time_us {
+            found = .Some(i)
+            break
+        }
+        i = i + 1u64
+    }
+    let .Some(idx) = found else {
+        return .None
+    }
+    let frame = tl.queue[idx]
+    let next_q = Vec.with_capacity(tl.queue.len() - 1u64)
+    let k = 0u64
+    while k < tl.queue.len() {
+        if k != idx {
+            next_q.push(tl.queue[k])
+        }
+        k = k + 1u64
+    }
+    tl.queue = move next_q
+    if track == .Video {
+        tl.video_clock_us = frame.pts_us
+    } else {
+        tl.audio_clock_us = frame.pts_us
+    }
+    .Some(frame)
+}
+
+priv fn clamp_u8_f64(v: f64) -> u8 {
+    let rounded = std.f64.floor(v + 0.5f64)
+    if rounded <= 0.0f64 {
+        return 0u8
+    }
+    if rounded >= 255.0f64 {
+        return 255u8
+    }
+    std.num.max(rounded.to_i64(), 0i64).to_u8()
+}
+
+/// Constructs a validated tightly-packed YUV420 `VideoFrame`.
+pub fn VideoFrame.new_yuv420(
+    width: u32,
+    height: u32,
+    move y_plane: Vec<u8>,
+    move u_plane: Vec<u8>,
+    move v_plane: Vec<u8>,
+    pts_us: i64,
+) -> VideoFrame fails { MediaError } {
+    if width == 0u32 || height == 0u32 {
+        fail MediaError { message: "video frame dimensions must be non-zero" }
+    }
+    let y_stride = width.to_u64()
+    let uv_w = (width.to_u64() + 1u64) / 2u64
+    let uv_h = (height.to_u64() + 1u64) / 2u64
+    if y_plane.len() < y_stride * height.to_u64() {
+        fail MediaError { message: "Y plane buffer too small" }
+    }
+    if u_plane.len() < uv_w * uv_h || v_plane.len() < uv_w * uv_h {
+        fail MediaError { message: "U/V plane buffer too small" }
+    }
+    VideoFrame {
+        width,
+        height,
+        y_plane,
+        u_plane,
+        v_plane,
+        y_stride,
+        uv_stride: uv_w,
+        pts_us,
+    }
+}
+
+/// Converts a YUV420 `VideoFrame` into tightly packed RGBA8 bytes using BT.601 or BT.709 coefficients.
+pub fn VideoFrame.to_rgba8(frame: VideoFrame, matrix: ColorMatrix) -> Vec<u8> fails { MediaError } {
+    let w = frame.width.to_u64()
+    let h = frame.height.to_u64()
+    if w == 0u64 || h == 0u64 {
+        fail MediaError { message: "video frame dimensions must be non-zero" }
+    }
+    let out = Vec.with_capacity(w * h * 4u64)
+    let row = 0u64
+    while row < h {
+        let uv_row = row / 2u64
+        let col = 0u64
+        while col < w {
+            let uv_col = col / 2u64
+            let y_idx = row * frame.y_stride + col
+            let uv_idx = uv_row * frame.uv_stride + uv_col
+            if y_idx >= frame.y_plane.len()
+                || uv_idx >= frame.u_plane.len()
+                || uv_idx >= frame.v_plane.len()
+            {
+                fail MediaError { message: "YUV420 plane index out of bounds" }
+            }
+            let c = frame.y_plane[y_idx].to_f64() - 16.0f64
+            let d = frame.u_plane[uv_idx].to_f64() - 128.0f64
+            let e = frame.v_plane[uv_idx].to_f64() - 128.0f64
+            let yc = 1.164383f64 * c
+            let r = 0.0f64
+            let g = 0.0f64
+            let b = 0.0f64
+            match matrix {
+                .Bt601 => {
+                    r = yc + 1.596027f64 * e
+                    g = yc - 0.391762f64 * d - 0.812968f64 * e
+                    b = yc + 2.017232f64 * d
+                },
+                .Bt709 => {
+                    r = yc + 1.792741f64 * e
+                    g = yc - 0.213249f64 * d - 0.532909f64 * e
+                    b = yc + 2.112402f64 * d
+                },
+            }
+            out.push(clamp_u8_f64(r))
+            out.push(clamp_u8_f64(g))
+            out.push(clamp_u8_f64(b))
+            out.push(255u8)
+            col = col + 1u64
+        }
+        row = row + 1u64
+    }
+    out
+}

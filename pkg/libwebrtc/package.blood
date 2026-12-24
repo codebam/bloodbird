@@ -1,0 +1,6 @@
+/// SDP, ICE, STUN, PeerConnection, and DataChannel state machines (port of Ladybird LibWebRTC).
+Package {
+    name: "libwebrtc"
+    src: "."
+    caps: []
+}

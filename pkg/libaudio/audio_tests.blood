@@ -1,0 +1,250 @@
+/// Unit tests for `libaudio`.
+namespace libaudio;
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn decode_fails(bytes: [u8]) -> bool {
+    try {
+        let _ = decode_wav(bytes)?
+        false
+    } catch {
+        AudioError { .. } => true,
+    }
+}
+
+test "wav pcm16 mono and stereo encode decode roundtrip" {
+    let buf = AudioBuffer.new(44100u32, 2u32, 4u64, .Interleaved)
+    AudioBuffer.set_sample(mut buf, 0u32, 0u64, 0.0f32)
+    AudioBuffer.set_sample(mut buf, 1u32, 0u64, 0.5f32)
+    AudioBuffer.set_sample(mut buf, 0u32, 1u64, -0.5f32)
+    AudioBuffer.set_sample(mut buf, 1u32, 1u64, 1.0f32)
+    AudioBuffer.set_sample(mut buf, 0u32, 2u64, -1.0f32)
+    AudioBuffer.set_sample(mut buf, 1u32, 2u64, 0.25f32)
+    AudioBuffer.set_sample(mut buf, 0u32, 3u64, -0.25f32)
+    AudioBuffer.set_sample(mut buf, 1u32, 3u64, 0.0f32)
+
+    let encoded = encode_wav_pcm16(buf)?
+    assert encoded.len() == 44u64 + 16u64
+    let decoded = decode_wav(encoded)?
+    assert decoded.sample_rate == 44100u32
+    assert decoded.channels == 2u32
+    assert AudioBuffer.frames(decoded) == 4u64
+
+    let f = 0u64
+    while f < 4u64 {
+        let c = 0u32
+        while c < 2u32 {
+            let a = AudioBuffer.get_sample(buf, c, f).to_f64()
+            let b = AudioBuffer.get_sample(decoded, c, f).to_f64()
+            assert approx_eq(a, b, 0.001f64)
+            c = c + 1u32
+        }
+        f = f + 1u64
+    }
+}
+
+test "wav float32 encode decode roundtrip" {
+    let buf = AudioBuffer.new(48000u32, 1u32, 5u64, .Interleaved)
+    AudioBuffer.set_sample(mut buf, 0u32, 0u64, 0.0f32)
+    AudioBuffer.set_sample(mut buf, 0u32, 1u64, 0.333333f32)
+    AudioBuffer.set_sample(mut buf, 0u32, 2u64, -0.75f32)
+    AudioBuffer.set_sample(mut buf, 0u32, 3u64, 1.25f32)
+    AudioBuffer.set_sample(mut buf, 0u32, 4u64, -0.0005f32)
+
+    let encoded = encode_wav(buf, .Float32)?
+    assert encoded.len() == 44u64 + 20u64
+    let decoded = decode_wav(encoded)?
+    assert decoded.sample_rate == 48000u32
+    assert decoded.channels == 1u32
+    assert AudioBuffer.frames(decoded) == 5u64
+
+    let f = 0u64
+    while f < 5u64 {
+        let a = AudioBuffer.get_sample(buf, 0u32, f).to_f64()
+        let b = AudioBuffer.get_sample(decoded, 0u32, f).to_f64()
+        assert approx_eq(a, b, 0.00001f64)
+        f = f + 1u64
+    }
+}
+
+test "wav decoder rejects invalid headers and truncated data" {
+    let too_short = [82u8, 73u8, 70u8, 70u8]
+    assert decode_fails(too_short)
+
+    let bad_magic = [
+        65u8, 66u8, 67u8, 68u8, 4u8, 0u8, 0u8, 0u8, 87u8, 65u8, 86u8, 69u8,
+    ]
+    assert decode_fails(bad_magic)
+}
+
+test "oscillator sine frequency and rms check" {
+    let osc = OscillatorNode.new(.Sine, 440.0f64, 1.0f64)
+    let buf = OscillatorNode.render_mono(mut osc, 44100u32, 44100u64)
+    let rms = AudioBuffer.rms(buf)
+    // Theoretical RMS of unit-amplitude sine wave is 1 / sqrt(2) ~= 0.7071
+    assert approx_eq(rms, 0.70710678f64, 0.005f64)
+
+    // Count rising zero crossings over 1 second -> ~440 cycles
+    let crossings = 0u64
+    let i = 1u64
+    while i < 44100u64 {
+        let prev = AudioBuffer.get_sample(buf, 0u32, i - 1u64)
+        let curr = AudioBuffer.get_sample(buf, 0u32, i)
+        if prev < 0.0f32 && curr >= 0.0f32 {
+            crossings = crossings + 1u64
+        }
+        i = i + 1u64
+    }
+    assert crossings >= 439u64 && crossings <= 441u64
+}
+
+test "oscillator square sawtooth and triangle rms" {
+    let sq = OscillatorNode.new(.Square, 100.0f64, 1.0f64)
+    let sq_buf = OscillatorNode.render_mono(mut sq, 48000u32, 4800u64)
+    assert approx_eq(AudioBuffer.rms(sq_buf), 1.0f64, 0.01f64)
+
+    let saw = OscillatorNode.new(.Sawtooth, 100.0f64, 1.0f64)
+    let saw_buf = OscillatorNode.render_mono(mut saw, 48000u32, 4800u64)
+    // Theoretical RMS of [-1, 1] sawtooth is 1 / sqrt(3) ~= 0.5774
+    assert approx_eq(AudioBuffer.rms(saw_buf), 0.57735f64, 0.01f64)
+
+    let tri = OscillatorNode.new(.Triangle, 100.0f64, 1.0f64)
+    let tri_buf = OscillatorNode.render_mono(mut tri, 48000u32, 4800u64)
+    // Theoretical RMS of [-1, 1] triangle is 1 / sqrt(3) ~= 0.5774
+    assert approx_eq(AudioBuffer.rms(tri_buf), 0.57735f64, 0.01f64)
+}
+
+test "gain node scales samples linearly" {
+    let buf = AudioBuffer.new(48000u32, 1u32, 3u64, .Interleaved)
+    AudioBuffer.set_sample(mut buf, 0u32, 0u64, 0.4f32)
+    AudioBuffer.set_sample(mut buf, 0u32, 1u64, -0.8f32)
+    AudioBuffer.set_sample(mut buf, 0u32, 2u64, 0.5f32)
+
+    let half = GainNode.process(GainNode.new(0.5f32), buf)
+    assert approx_eq(AudioBuffer.get_sample(half, 0u32, 0u64).to_f64(), 0.2f64, 0.0001f64)
+    assert approx_eq(AudioBuffer.get_sample(half, 0u32, 1u64).to_f64(), -0.4f64, 0.0001f64)
+    assert approx_eq(AudioBuffer.get_sample(half, 0u32, 2u64).to_f64(), 0.25f64, 0.0001f64)
+
+    let muted = GainNode.process(GainNode.new(0.0f32), buf)
+    assert approx_eq(AudioBuffer.peak(muted).to_f64(), 0.0f64, 0.0001f64)
+}
+
+test "biquad lowpass attenuates high frequency more than low frequency" {
+    let sr = 48000u32
+    let low_osc = OscillatorNode.new(.Sine, 200.0f64, 1.0f64)
+    let low_in = OscillatorNode.render_mono(mut low_osc, sr, 4800u64)
+    let lp1 = BiquadFilterNode.lowpass(sr.to_f64(), 1000.0f64, 0.70710678f64)
+    let low_out = BiquadFilterNode.process(mut lp1, low_in)
+
+    let high_osc = OscillatorNode.new(.Sine, 10000.0f64, 1.0f64)
+    let high_in = OscillatorNode.render_mono(mut high_osc, sr, 4800u64)
+    let lp2 = BiquadFilterNode.lowpass(sr.to_f64(), 1000.0f64, 0.70710678f64)
+    let high_out = BiquadFilterNode.process(mut lp2, high_in)
+
+    let low_rms = AudioBuffer.rms(low_out)
+    let high_rms = AudioBuffer.rms(high_out)
+    assert low_rms > 0.6f64
+    assert high_rms < 0.05f64
+}
+
+test "mixer sums buffers and soft clips to unit range" {
+    let a = AudioBuffer.new(48000u32, 1u32, 2u64, .Interleaved)
+    AudioBuffer.set_sample(mut a, 0u32, 0u64, 0.9f32)
+    AudioBuffer.set_sample(mut a, 0u32, 1u64, -0.9f32)
+
+    let b = AudioBuffer.new(48000u32, 1u32, 2u64, .Interleaved)
+    AudioBuffer.set_sample(mut b, 0u32, 0u64, 0.9f32)
+    AudioBuffer.set_sample(mut b, 0u32, 1u64, -0.9f32)
+
+    let mixer = Mixer.new(1.0f32)
+    let mixed = Mixer.mix(mixer, [a, b])?
+    let s0 = AudioBuffer.get_sample(mixed, 0u32, 0u64).to_f64()
+    let s1 = AudioBuffer.get_sample(mixed, 0u32, 1u64).to_f64()
+    assert s0 > 0.9f64 && s0 <= 1.0f64
+    assert s1 < -0.9f64 && s1 >= -1.0f64
+}
+
+test "linear resampler upsamples and downsamples accurately" {
+    let buf = AudioBuffer.new(1000u32, 1u32, 4u64, .Interleaved)
+    AudioBuffer.set_sample(mut buf, 0u32, 0u64, 0.0f32)
+    AudioBuffer.set_sample(mut buf, 0u32, 1u64, 1.0f32)
+    AudioBuffer.set_sample(mut buf, 0u32, 2u64, 0.0f32)
+    AudioBuffer.set_sample(mut buf, 0u32, 3u64, -1.0f32)
+
+    let up = resample_linear(buf, 2000u32)?
+    assert up.sample_rate == 2000u32
+    assert AudioBuffer.frames(up) == 8u64
+    assert approx_eq(AudioBuffer.get_sample(up, 0u32, 0u64).to_f64(), 0.0f64, 0.0001f64)
+    assert approx_eq(AudioBuffer.get_sample(up, 0u32, 1u64).to_f64(), 0.5f64, 0.0001f64)
+    assert approx_eq(AudioBuffer.get_sample(up, 0u32, 2u64).to_f64(), 1.0f64, 0.0001f64)
+
+    let down = resample_linear(up, 1000u32)?
+    assert AudioBuffer.frames(down) == 4u64
+    assert approx_eq(AudioBuffer.get_sample(down, 0u32, 0u64).to_f64(), 0.0f64, 0.0001f64)
+    assert approx_eq(AudioBuffer.get_sample(down, 0u32, 1u64).to_f64(), 1.0f64, 0.0001f64)
+}
+
+test "ring buffer wrap around preserves fifo order" {
+    let rb = RingBuffer.new(4u64)
+    assert RingBuffer.is_empty(rb)
+    assert RingBuffer.push(mut rb, 1.0f32)
+    assert RingBuffer.push(mut rb, 2.0f32)
+    assert RingBuffer.push(mut rb, 3.0f32)
+    assert RingBuffer.push(mut rb, 4.0f32)
+    assert RingBuffer.is_full(rb)
+    assert !RingBuffer.push(mut rb, 5.0f32)
+
+    assert RingBuffer.pop(mut rb) == .Some(1.0f32)
+    assert RingBuffer.pop(mut rb) == .Some(2.0f32)
+    assert RingBuffer.available_write(rb) == 2u64
+
+    let w = RingBuffer.write_slice(mut rb, [5.0f32, 6.0f32, 7.0f32])
+    assert w == 2u64
+    assert RingBuffer.len(rb) == 4u64
+
+    let read = RingBuffer.read_slice(mut rb, 4u64)
+    assert read.len() == 4u64
+    assert approx_eq(read[0u64].to_f64(), 3.0f64, 0.0001f64)
+    assert approx_eq(read[1u64].to_f64(), 4.0f64, 0.0001f64)
+    assert approx_eq(read[2u64].to_f64(), 5.0f64, 0.0001f64)
+    assert approx_eq(read[3u64].to_f64(), 6.0f64, 0.0001f64)
+    assert RingBuffer.is_empty(rb)
+}
+
+test "audio buffer interleaved and planar conversion roundtrip" {
+    let buf = AudioBuffer.new(48000u32, 2u32, 3u64, .Interleaved)
+    AudioBuffer.set_sample(mut buf, 0u32, 0u64, 0.1f32)
+    AudioBuffer.set_sample(mut buf, 1u32, 0u64, 0.2f32)
+    AudioBuffer.set_sample(mut buf, 0u32, 1u64, 0.3f32)
+    AudioBuffer.set_sample(mut buf, 1u32, 1u64, 0.4f32)
+    AudioBuffer.set_sample(mut buf, 0u32, 2u64, 0.5f32)
+    AudioBuffer.set_sample(mut buf, 1u32, 2u64, 0.6f32)
+
+    let planar = AudioBuffer.to_planar(buf)
+    assert planar.layout == .Planar
+    assert approx_eq(planar.samples[0u64].to_f64(), 0.1f64, 0.0001f64)
+    assert approx_eq(planar.samples[1u64].to_f64(), 0.3f64, 0.0001f64)
+    assert approx_eq(planar.samples[2u64].to_f64(), 0.5f64, 0.0001f64)
+    assert approx_eq(planar.samples[3u64].to_f64(), 0.2f64, 0.0001f64)
+
+    let back = AudioBuffer.to_interleaved(planar)
+    assert back.layout == .Interleaved
+    assert approx_eq(AudioBuffer.get_sample(back, 1u32, 2u64).to_f64(), 0.6f64, 0.0001f64)
+}
+
+test "audio context renders routed oscillator gain lowpass graph" {
+    let ctx = AudioContext.new(48000u32, 2u32)
+    let osc_id = AudioGraph.add_oscillator(mut ctx.graph, OscillatorNode.new(.Sine, 440.0f64, 1.0f64))
+    let gain_id = AudioGraph.add_gain(mut ctx.graph, GainNode.new(0.5f32))
+    let filt_id = AudioGraph.add_lowpass(mut ctx.graph, 2000.0f64, 0.70710678f64)
+    AudioGraph.connect(mut ctx.graph, osc_id, .Some(gain_id), .Some(filt_id))
+
+    let out = AudioContext.render(mut ctx, 1024u64)?
+    assert out.sample_rate == 48000u32
+    assert out.channels == 2u32
+    assert AudioBuffer.frames(out) == 1024u64
+    let rms = AudioBuffer.rms(out)
+    assert rms > 0.2f64 && rms < 0.45f64
+}

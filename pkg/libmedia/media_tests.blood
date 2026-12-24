@@ -1,0 +1,439 @@
+/// Unit tests for `libmedia`.
+namespace libmedia;
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_be(mut out: Vec<u8>, v: u64) {
+    push_u32_be(mut out, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+    push_u32_be(mut out, (v & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn push_ascii4(mut out: Vec<u8>, s: str) {
+    let i = 0u64
+    while i < 4u64 {
+        out.push(s.byte(i))
+        i = i + 1u64
+    }
+}
+
+priv fn make_box32(box_type: str, payload: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(8u64 + payload.len())
+    push_u32_be(mut out, (8u64 + payload.len()).to_u32())
+    push_ascii4(mut out, box_type)
+    let i = 0u64
+    while i < payload.len() {
+        out.push(payload[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn make_box64(box_type: str, payload: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity(16u64 + payload.len())
+    push_u32_be(mut out, 1u32)
+    push_ascii4(mut out, box_type)
+    push_u64_be(mut out, 16u64 + payload.len())
+    let i = 0u64
+    while i < payload.len() {
+        out.push(payload[i])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn append_bytes(mut dst: Vec<u8>, src: [u8]) {
+    let i = 0u64
+    while i < src.len() {
+        dst.push(src[i])
+        i = i + 1u64
+    }
+}
+
+priv fn mp4_parse_fails(data: [u8]) -> bool {
+    try {
+        let _ = parse_mp4_boxes(data)?
+        false
+    } catch {
+        MediaError { .. } => true,
+    }
+}
+
+priv fn ogg_parse_fails(data: [u8]) -> bool {
+    try {
+        let _ = parse_ogg_page(data, 0u64)?
+        false
+    } catch {
+        MediaError { .. } => true,
+    }
+}
+
+priv fn near_u8(actual: u8, expected: u8, tol: i32) -> bool {
+    let diff = actual.to_i32() - expected.to_i32()
+    let ad = if diff < 0i32 { -diff } else { diff }
+    ad <= tol
+}
+
+priv fn make_solid_yuv420(y: u8, u: u8, v: u8) -> VideoFrame {
+    let y_plane = Vec.with_capacity(4u64)
+    y_plane.push(y)
+    y_plane.push(y)
+    y_plane.push(y)
+    y_plane.push(y)
+    let u_plane = Vec.with_capacity(1u64)
+    u_plane.push(u)
+    let v_plane = Vec.with_capacity(1u64)
+    v_plane.push(v)
+    VideoFrame {
+        width: 2u32,
+        height: 2u32,
+        y_plane,
+        u_plane,
+        v_plane,
+        y_stride: 2u64,
+        uv_stride: 1u64,
+        pts_us: 0i64,
+    }
+}
+
+test "mp4 parses 32-bit ftyp moov mvhd and mdat" {
+    let ftyp_payload = Vec.new()
+    push_ascii4(mut ftyp_payload, "isom")
+    push_u32_be(mut ftyp_payload, 512u32)
+    push_ascii4(mut ftyp_payload, "mp41")
+    let ftyp = make_box32("ftyp", ftyp_payload)
+
+    let mvhd_payload = Vec.new()
+    let i = 0u64
+    while i < 20u64 {
+        mvhd_payload.push(0u8)
+        i = i + 1u64
+    }
+    // timescale = 1000, duration = 5000
+    mvhd_payload[12u64] = 0u8
+    mvhd_payload[13u64] = 0u8
+    mvhd_payload[14u64] = 0x03u8
+    mvhd_payload[15u64] = 0xE8u8
+    mvhd_payload[16u64] = 0u8
+    mvhd_payload[17u64] = 0u8
+    mvhd_payload[18u64] = 0x13u8
+    mvhd_payload[19u64] = 0x88u8
+    let mvhd = make_box32("mvhd", mvhd_payload)
+    let moov = make_box32("moov", mvhd)
+    let mdat = make_box32("mdat", [1u8, 2u8, 3u8, 4u8])
+
+    let file = Vec.new()
+    append_bytes(mut file, ftyp)
+    append_bytes(mut file, moov)
+    append_bytes(mut file, mdat)
+
+    let boxes = parse_mp4_boxes(file)?
+    assert boxes.len() == 3u64
+    assert boxes[0u64].box_type == "ftyp"
+    assert !boxes[0u64].is_extended_size
+    let ft = parse_ftyp(file, boxes[0u64])?
+    assert ft.major_brand == "isom"
+    assert ft.minor_version == 512u32
+    assert ft.compatible_brands.len() == 1u64
+    assert ft.compatible_brands[0u64] == "mp41"
+
+    let .Some(found_mvhd) = find_mp4_box(boxes, "mvhd") else {
+        assert false
+        return
+    }
+    let mv = parse_mvhd(file, found_mvhd)?
+    assert mv.timescale == 1000u32
+    assert mv.duration == 5000u64
+    assert boxes[2u64].box_type == "mdat"
+    assert boxes[2u64].payload_size == 4u64
+}
+
+test "mp4 parses 64-bit extended box size" {
+    let mdat64 = make_box64("mdat", [10u8, 20u8, 30u8, 40u8, 50u8])
+    let boxes = parse_mp4_boxes(mdat64)?
+    assert boxes.len() == 1u64
+    assert boxes[0u64].box_type == "mdat"
+    assert boxes[0u64].is_extended_size
+    assert boxes[0u64].header_size == 16u64
+    assert boxes[0u64].size == 21u64
+    assert boxes[0u64].payload_size == 5u64
+}
+
+test "mp4 parses recursive trak tkhd mdia mdhd hdlr stsd" {
+    let tkhd_p = Vec.new()
+    let i = 0u64
+    while i < 84u64 {
+        tkhd_p.push(0u8)
+        i = i + 1u64
+    }
+    tkhd_p[15u64] = 1u8
+    tkhd_p[23u64] = 100u8
+    // width 1280 << 16, height 720 << 16
+    tkhd_p[76u64] = 0x05u8
+    tkhd_p[77u64] = 0x00u8
+    tkhd_p[80u64] = 0x02u8
+    tkhd_p[81u64] = 0xD0u8
+    let tkhd = make_box32("tkhd", tkhd_p)
+
+    let mdhd_p = Vec.new()
+    let j = 0u64
+    while j < 20u64 {
+        mdhd_p.push(0u8)
+        j = j + 1u64
+    }
+    mdhd_p[14u64] = 0x03u8
+    mdhd_p[15u64] = 0xE8u8
+    mdhd_p[19u64] = 60u8
+    let mdhd = make_box32("mdhd", mdhd_p)
+
+    let hdlr_p = Vec.new()
+    let k = 0u64
+    while k < 24u64 {
+        hdlr_p.push(0u8)
+        k = k + 1u64
+    }
+    hdlr_p[8u64] = 118u8
+    hdlr_p[9u64] = 105u8
+    hdlr_p[10u64] = 100u8
+    hdlr_p[11u64] = 101u8
+    hdlr_p.push(86u8)
+    hdlr_p.push(105u8)
+    hdlr_p.push(100u8)
+    let hdlr = make_box32("hdlr", hdlr_p)
+
+    let stsd_p = Vec.new()
+    push_u32_be(mut stsd_p, 0u32)
+    push_u32_be(mut stsd_p, 1u32)
+    push_u32_be(mut stsd_p, 8u32)
+    push_ascii4(mut stsd_p, "avc1")
+    let stsd = make_box32("stsd", stsd_p)
+
+    let stbl = make_box32("stbl", stsd)
+    let minf = make_box32("minf", stbl)
+    let mdia_inner = Vec.new()
+    append_bytes(mut mdia_inner, mdhd)
+    append_bytes(mut mdia_inner, hdlr)
+    append_bytes(mut mdia_inner, minf)
+    let mdia = make_box32("mdia", mdia_inner)
+
+    let trak_inner = Vec.new()
+    append_bytes(mut trak_inner, tkhd)
+    append_bytes(mut trak_inner, mdia)
+    let trak = make_box32("trak", trak_inner)
+    let moov = make_box32("moov", trak)
+
+    let boxes = parse_mp4_boxes(moov)?
+    let .Some(b_tkhd) = find_mp4_box(boxes, "tkhd") else {
+        assert false
+        return
+    }
+    let ti = parse_tkhd(moov, b_tkhd)?
+    assert ti.track_id == 1u32
+    assert ti.width_fixed == (1280u32 << 16u32)
+    assert ti.height_fixed == (720u32 << 16u32)
+
+    let .Some(b_mdhd) = find_mp4_box(boxes, "mdhd") else {
+        assert false
+        return
+    }
+    let mi = parse_mdhd(moov, b_mdhd)?
+    assert mi.timescale == 1000u32
+    assert mi.duration == 60u64
+
+    let .Some(b_hdlr) = find_mp4_box(boxes, "hdlr") else {
+        assert false
+        return
+    }
+    let hi = parse_hdlr(moov, b_hdlr)?
+    assert hi.handler_type == "vide"
+    assert hi.name == "Vid"
+
+    let .Some(b_stsd) = find_mp4_box(boxes, "stsd") else {
+        assert false
+        return
+    }
+    let si = parse_stsd(moov, b_stsd)?
+    assert si.entry_count == 1u32
+    assert si.formats[0u64] == "avc1"
+}
+
+test "mp4 rejects truncated and invalid size boxes" {
+    assert mp4_parse_fails([0u8, 0u8, 0u8])
+    assert mp4_parse_fails([0u8, 0u8, 0u8, 4u8, 102u8, 116u8, 121u8, 112u8])
+    assert mp4_parse_fails([0u8, 0u8, 0u8, 20u8, 102u8, 116u8, 121u8, 112u8])
+}
+
+test "ogg page parser validates capture header granule and crc" {
+    let body = [1u8, 2u8, 3u8, 4u8, 5u8]
+    let page_bytes = build_ogg_page(0x02u8, 123456i64, 42u32, 0u32, [5u8], body)
+    let page = parse_ogg_page(page_bytes, 0u64)?
+    assert page.version == 0u8
+    assert page.is_bos
+    assert !page.is_eos
+    assert !page.is_continued
+    assert page.granule_position == 123456i64
+    assert page.serial_number == 42u32
+    assert page.page_sequence == 0u32
+    assert page.body.len() == 5u64
+    assert page.body[4u64] == 5u8
+}
+
+test "ogg page parser rejects corrupt crc" {
+    let page_bytes = build_ogg_page(0x02u8, 0i64, 7u32, 0u32, [3u8], [9u8, 8u8, 7u8])
+    // Flip a byte in the payload without updating CRC.
+    page_bytes[page_bytes.len() - 1u64] = 0u8
+    assert ogg_parse_fails(page_bytes)
+}
+
+test "ogg page parser rejects invalid capture pattern" {
+    let page_bytes = build_ogg_page(0x00u8, 0i64, 1u32, 0u32, [1u8], [1u8])
+    page_bytes[0u64] = 88u8
+    assert ogg_parse_fails(page_bytes)
+}
+
+test "ogg multi-segment and multi-page packet reassembly" {
+    let p1_body = Vec.new()
+    let a = 0u64
+    while a < 255u64 {
+        p1_body.push(65u8)
+        a = a + 1u64
+    }
+    // Packet 1 is 255 bytes on page 1 (lacing [255]), terminated with 5 bytes on page 2 ([5, 3]) + packet 2 (3 bytes)
+    let p1 = build_ogg_page(0x02u8, 0i64, 9u32, 0u32, [255u8], p1_body)
+    let p2_body = [66u8, 66u8, 66u8, 66u8, 66u8, 1u8, 2u8, 3u8]
+    let p2 = build_ogg_page(0x05u8, 1000i64, 9u32, 1u32, [5u8, 3u8], p2_body)
+
+    let stream = Vec.new()
+    append_bytes(mut stream, p1)
+    append_bytes(mut stream, p2)
+
+    let pages = parse_ogg_pages(stream)?
+    assert pages.len() == 2u64
+    assert pages[1u64].is_continued
+    assert pages[1u64].is_eos
+    let packets = reassemble_ogg_packets(pages)?
+    assert packets.len() == 2u64
+    assert packets[0u64].len() == 260u64
+    assert packets[0u64][0u64] == 65u8
+    assert packets[0u64][259u64] == 66u8
+    assert packets[1u64].len() == 3u64
+    assert packets[1u64][2u64] == 3u8
+}
+
+test "yuv420 to rgba8 bt601 black white red green blue" {
+    let black = VideoFrame.to_rgba8(make_solid_yuv420(16u8, 128u8, 128u8), .Bt601)?
+    assert near_u8(black[0u64], 0u8, 2i32)
+    assert near_u8(black[1u64], 0u8, 2i32)
+    assert near_u8(black[2u64], 0u8, 2i32)
+    assert black[3u64] == 255u8
+
+    let white = VideoFrame.to_rgba8(make_solid_yuv420(235u8, 128u8, 128u8), .Bt601)?
+    assert near_u8(white[0u64], 255u8, 2i32)
+    assert near_u8(white[1u64], 255u8, 2i32)
+    assert near_u8(white[2u64], 255u8, 2i32)
+
+    // BT.601 limited-range primaries
+    let red = VideoFrame.to_rgba8(make_solid_yuv420(81u8, 90u8, 240u8), .Bt601)?
+    assert red[0u64] > 230u8 && red[1u64] < 20u8 && red[2u64] < 20u8
+
+    let green = VideoFrame.to_rgba8(make_solid_yuv420(145u8, 54u8, 34u8), .Bt601)?
+    assert green[0u64] < 20u8 && green[1u64] > 230u8 && green[2u64] < 20u8
+
+    let blue = VideoFrame.to_rgba8(make_solid_yuv420(41u8, 240u8, 110u8), .Bt601)?
+    assert blue[0u64] < 20u8 && blue[1u64] < 20u8 && blue[2u64] > 230u8
+}
+
+test "yuv420 to rgba8 bt709 black white red green blue" {
+    let black = VideoFrame.to_rgba8(make_solid_yuv420(16u8, 128u8, 128u8), .Bt709)?
+    assert near_u8(black[0u64], 0u8, 2i32)
+    assert near_u8(black[1u64], 0u8, 2i32)
+    assert near_u8(black[2u64], 0u8, 2i32)
+
+    let white = VideoFrame.to_rgba8(make_solid_yuv420(235u8, 128u8, 128u8), .Bt709)?
+    assert near_u8(white[0u64], 255u8, 2i32)
+    assert near_u8(white[1u64], 255u8, 2i32)
+    assert near_u8(white[2u64], 255u8, 2i32)
+
+    // BT.709 limited-range primaries
+    let red = VideoFrame.to_rgba8(make_solid_yuv420(63u8, 102u8, 240u8), .Bt709)?
+    assert red[0u64] > 230u8 && red[1u64] < 20u8 && red[2u64] < 20u8
+
+    let green = VideoFrame.to_rgba8(make_solid_yuv420(173u8, 42u8, 26u8), .Bt709)?
+    assert green[0u64] < 20u8 && green[1u64] > 230u8 && green[2u64] < 20u8
+
+    let blue = VideoFrame.to_rgba8(make_solid_yuv420(32u8, 240u8, 118u8), .Bt709)?
+    assert blue[0u64] < 20u8 && blue[1u64] < 20u8 && blue[2u64] > 230u8
+}
+
+test "media timeline playback rate advance and av drift" {
+    let tl = MediaTimeline.new(1000000i64)
+    MediaTimeline.play(mut tl)
+    MediaTimeline.set_rate(mut tl, 2.0f64)
+    MediaTimeline.advance(mut tl, 100000i64)
+    assert tl.current_time_us == 200000i64
+    assert tl.video_clock_us == 200000i64
+    assert MediaTimeline.av_drift_us(tl) == 200000i64
+
+    MediaTimeline.sync_audio_clock(mut tl, 180000i64)
+    assert tl.current_time_us == 180000i64
+    assert MediaTimeline.av_drift_us(tl) == 20000i64
+
+    MediaTimeline.pause(mut tl)
+    MediaTimeline.advance(mut tl, 50000i64)
+    assert tl.current_time_us == 180000i64
+}
+
+test "media timeline frame queue scheduling and keyframe seek" {
+    let tl = MediaTimeline.new(1000000i64)
+    MediaTimeline.enqueue_frame(mut tl, MediaFrame {
+        track: .Video,
+        pts_us: 200000i64,
+        dts_us: 200000i64,
+        duration_us: 33333u64,
+        keyframe: false,
+        payload_id: 2u64,
+    })
+    MediaTimeline.enqueue_frame(mut tl, MediaFrame {
+        track: .Video,
+        pts_us: 0i64,
+        dts_us: 0i64,
+        duration_us: 33333u64,
+        keyframe: true,
+        payload_id: 0u64,
+    })
+    MediaTimeline.enqueue_frame(mut tl, MediaFrame {
+        track: .Video,
+        pts_us: 100000i64,
+        dts_us: 100000i64,
+        duration_us: 33333u64,
+        keyframe: true,
+        payload_id: 1u64,
+    })
+
+    let .Some(first) = MediaTimeline.peek_next_frame(tl, .Video) else {
+        assert false
+        return
+    }
+    assert first.payload_id == 0u64
+
+    let kf = MediaTimeline.seek_to_keyframe(mut tl, 150000i64)
+    assert kf == .Some(100000i64)
+    assert tl.current_time_us == 100000i64
+
+    let .Some(ready0) = MediaTimeline.next_ready_frame(mut tl, .Video) else {
+        assert false
+        return
+    }
+    assert ready0.payload_id == 0u64
+
+    let .Some(ready1) = MediaTimeline.next_ready_frame(mut tl, .Video) else {
+        assert false
+        return
+    }
+    assert ready1.payload_id == 1u64
+    assert MediaTimeline.next_ready_frame(mut tl, .Video).is_none()
+}

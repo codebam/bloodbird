@@ -1,0 +1,223 @@
+/// Unit tests for `libwebrtc`.
+namespace libwebrtc;
+
+priv fn sdp_parse_fails(input: str) -> bool {
+    try {
+        let _ = parse_sdp(input)?
+        false
+    } catch {
+        WebRtcError { .. } => true,
+    }
+}
+
+priv fn stun_decode_fails(data: [u8]) -> bool {
+    try {
+        let _ = decode_stun_message(data)?
+        false
+    } catch {
+        WebRtcError { .. } => true,
+    }
+}
+
+priv fn make_sample_sdp() -> str {
+    "v=0\r\no=- 123456789 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=ice-ufrag:ufrag1\r\na=ice-pwd:supersecretpassword12345\r\na=fingerprint:sha-256 AA:BB:CC:DD\r\na=setup:actpass\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtpmap:96 VP8/90000\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=sctp-port:5000\r\n"
+}
+
+test "sdp parse and serialize roundtrip preserves session and media" {
+    let raw = make_sample_sdp()
+    let parsed = parse_sdp(raw)?
+    assert parsed.version == 0u32
+    assert parsed.session_name == "-"
+    assert parsed.media.len() == 3u64
+    assert parsed.media[0u64].media_type == "audio"
+    assert parsed.media[1u64].media_type == "video"
+    assert parsed.media[2u64].media_type == "application"
+    assert parsed.media[2u64].protocol == "UDP/DTLS/SCTP"
+    assert parsed.media[2u64].formats[0u64] == "webrtc-datachannel"
+
+    let serialized = serialize_sdp(parsed)
+    let reparsed = parse_sdp(serialized)?
+    assert reparsed.version == 0u32
+    assert reparsed.media.len() == 3u64
+    assert reparsed.media[0u64].rtpmaps.len() == 1u64
+    assert reparsed.media[0u64].rtpmaps[0u64].encoding_name == "opus"
+    assert reparsed.media[0u64].rtpmaps[0u64].clock_rate == 48000u32
+    assert reparsed.media[0u64].rtpmaps[0u64].params == .Some("2")
+    assert reparsed.media[1u64].rtpmaps[0u64].encoding_name == "VP8"
+    assert reparsed.media[1u64].rtpmaps[0u64].clock_rate == 90000u32
+}
+
+test "sdp extracts ice credentials fingerprint setup and media override" {
+    let raw = "v=0\r\ns=demo\r\nt=0 0\r\na=ice-ufrag:sessu\r\na=ice-pwd:sesspwd\r\na=fingerprint:sha-256 11:22\r\na=setup:actpass\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:medu\r\na=setup:active\r\n"
+    let s = parse_sdp(raw)?
+    assert s.ice_ufrag == .Some("sessu")
+    assert s.ice_pwd == .Some("sesspwd")
+    assert s.fingerprint == .Some("sha-256 11:22")
+    assert s.setup == .Some(.Actpass)
+    assert s.media[0u64].ice_ufrag == .Some("medu")
+    assert s.media[0u64].setup == .Some(.Active)
+}
+
+test "sdp rejects missing version invalid setup and bad port" {
+    assert sdp_parse_fails("s=-\r\nt=0 0\r\n")
+    assert sdp_parse_fails("v=0\r\ns=-\r\nt=0 0\r\na=setup:bogus\r\n")
+    assert sdp_parse_fails("v=0\r\ns=-\r\nt=0 0\r\nm=audio notaport UDP/TLS/RTP/SAVPF 111\r\n")
+}
+
+test "ice candidate parse host and format roundtrip" {
+    let line = "a=candidate:842163049 1 udp 2122260223 192.168.1.10 54321 typ host"
+    let c = parse_ice_candidate(line)?
+    assert c.foundation == "842163049"
+    assert c.component_id == 1u32
+    assert c.transport == "udp"
+    assert c.priority == 2122260223u32
+    assert c.address == "192.168.1.10"
+    assert c.port == 54321u16
+    assert c.candidate_type == .Host
+    assert c.related_address.is_none()
+    assert c.related_port.is_none()
+    assert format_ice_candidate(c) == line
+}
+
+test "ice candidate parse srflx prflx and relay with raddr rport" {
+    let srflx = parse_ice_candidate("candidate:1 1 UDP 1686052607 203.0.113.5 60000 typ srflx raddr 192.168.1.10 rport 54321")?
+    assert srflx.candidate_type == .Srflx
+    assert srflx.related_address == .Some("192.168.1.10")
+    assert srflx.related_port == .Some(54321u16)
+
+    let prflx = parse_ice_candidate("2 1 UDP 1853824767 198.51.100.2 50001 typ prflx")?
+    assert prflx.candidate_type == .Prflx
+
+    let relay = parse_ice_candidate("a=candidate:3 2 TCP 255 192.0.2.9 3478 typ relay raddr 203.0.113.5 rport 60000")?
+    assert relay.candidate_type == .Relay
+    assert relay.component_id == 2u32
+}
+
+test "ice priority formula matches rfc 8445 ordering" {
+    let p_host1 = compute_ice_priority(.Host, 65535u32, 1u32)
+    let p_host2 = compute_ice_priority(.Host, 65535u32, 2u32)
+    let p_prflx = compute_ice_priority(.Prflx, 65535u32, 1u32)
+    let p_srflx = compute_ice_priority(.Srflx, 65535u32, 1u32)
+    let p_relay = compute_ice_priority(.Relay, 65535u32, 1u32)
+
+    assert p_host1 == (126u32 << 24u32) + (65535u32 << 8u32) + 255u32
+    assert p_host1 > p_host2
+    assert p_host1 > p_prflx
+    assert p_prflx > p_srflx
+    assert p_srflx > p_relay
+}
+
+test "stun binding request binary encode decode roundtrip" {
+    let tid = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    let req = stun_binding_request_packet(tid)?
+    let wire = encode_stun_message(req)?
+    assert wire.len() == 20u64
+
+    let decoded = decode_stun_message(wire)?
+    assert decoded.msg_type == stun_binding_request()
+    assert decoded.magic_cookie == stun_magic_cookie()
+    assert decoded.transaction_id.len() == 12u64
+    assert decoded.transaction_id[0u64] == 1u8
+    assert decoded.transaction_id[11u64] == 12u8
+    assert decoded.attributes.len() == 0u64
+}
+
+test "stun binding response xor mapped address ipv4 roundtrip" {
+    let tid = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let ip = Ipv4Addr { a: 203u8, b: 0u8, c: 113u8, d: 42u8 }
+    let port = 54321u16
+    let resp = stun_binding_response_packet(tid, ip, port)?
+    let wire = encode_stun_message(resp)?
+    assert wire.len() == 32u64
+
+    let decoded = decode_stun_message(wire)?
+    assert decoded.msg_type == stun_binding_response()
+    let .Some(mapped) = get_xor_mapped_address(decoded)? else {
+        assert false
+        return
+    }
+    assert mapped.ip == ip
+    assert mapped.port == port
+}
+
+test "stun decoder rejects bad cookie truncated and bad length" {
+    assert stun_decode_fails([0u8, 1u8, 0u8, 0u8])
+
+    let tid = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    let wire = encode_stun_message(stun_binding_request_packet(tid)?)?
+    wire[4u64] = 0xFFu8
+    assert stun_decode_fails(wire)
+
+    let bad_len = encode_stun_message(stun_binding_request_packet(tid)?)?
+    bad_len[3u64] = 4u8
+    assert stun_decode_fails(bad_len)
+}
+
+test "peer connection offer answer signaling transitions" {
+    let pc = PeerConnection.new()
+    assert pc.signaling_state == .Stable
+    let sdp = parse_sdp(make_sample_sdp())?
+
+    PeerConnection.set_local_offer(mut pc, sdp.clone())?
+    assert pc.signaling_state == .HaveLocalOffer
+    PeerConnection.set_remote_answer(mut pc, sdp.clone())?
+    assert pc.signaling_state == .Stable
+
+    PeerConnection.set_remote_offer(mut pc, sdp.clone())?
+    assert pc.signaling_state == .HaveRemoteOffer
+    PeerConnection.set_local_answer(mut pc, move sdp)?
+    assert pc.signaling_state == .Stable
+}
+
+test "peer connection rejects invalid transitions and closes channels" {
+    let pc = PeerConnection.new()
+    let sdp = parse_sdp(make_sample_sdp())?
+    let answer_failed = try {
+        PeerConnection.set_remote_answer(mut pc, sdp.clone())?
+        false
+    } catch {
+        WebRtcError { .. } => true,
+    }
+    assert answer_failed
+
+    let dc_idx = PeerConnection.create_data_channel(mut pc, "chat", true)?
+    assert pc.data_channels[dc_idx].state == .Connecting
+    PeerConnection.close(mut pc)
+    assert pc.signaling_state == .Closed
+    assert pc.data_channels[dc_idx].state == .Closed
+
+    let offer_after_close = try {
+        PeerConnection.set_local_offer(mut pc, move sdp)?
+        false
+    } catch {
+        WebRtcError { .. } => true,
+    }
+    assert offer_after_close
+}
+
+test "data channel lifecycle and invalid transition checks" {
+    let dc = DataChannel.new(0u16, "events", true)
+    assert dc.state == .Connecting
+
+    let send_early = try {
+        DataChannel.send(mut dc, "hi")?
+        false
+    } catch {
+        WebRtcError { .. } => true,
+    }
+    assert send_early
+
+    DataChannel.open(mut dc)?
+    assert dc.state == .Open
+    DataChannel.send(mut dc, "hello")?
+    DataChannel.receive(mut dc, "world")?
+    assert dc.buffered_amount == 5u64
+    assert dc.sent_messages[0u64] == "hello"
+    assert dc.received_messages[0u64] == "world"
+
+    DataChannel.close(mut dc)?
+    assert dc.state == .Closing
+    DataChannel.finish_close(mut dc)
+    assert dc.state == .Closed
+    assert dc.buffered_amount == 0u64
+}

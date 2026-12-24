@@ -1,0 +1,6 @@
+/// MP4/ISOBMFF & Ogg demuxer, YUV420 converter, and A/V sync timeline (port of Ladybird LibMedia).
+Package {
+    name: "libmedia"
+    src: "."
+    caps: []
+}

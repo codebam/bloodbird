@@ -1,0 +1,6 @@
+/// PCM audio buffers, WAV codec, resampler, and WebAudio graph (port of Ladybird LibAudio).
+Package {
+    name: "libaudio"
+    src: "."
+    caps: []
+}
