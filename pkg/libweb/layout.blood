@@ -6,6 +6,7 @@ pub enum BoxKind {
     Block,
     Inline,
     Flex,
+    Grid,
     TextRun,
     Image,
     Input,
@@ -46,6 +47,7 @@ pub fn box_kind_name(k: BoxKind) -> str {
         .Block => "Block",
         .Inline => "Inline",
         .Flex => "Flex",
+        .Grid => "Grid",
         .TextRun => "TextRun",
         .Image => "Image",
         .Input => "Input",
@@ -79,6 +81,7 @@ fn resolve_len(len: libcss.Length, basis: f64, font_size: f64, vw: f64, vh: f64)
         .Rem => .Some(len.value * 16.0),
         .Vw => .Some(vw * len.value / 100.0),
         .Vh => .Some(vh * len.value / 100.0),
+        .Calc => .Some(len.value + basis * len.pct / 100.0),
     }
 }
 
@@ -207,13 +210,83 @@ pub fn build_layout_tree(
     root_id: u64,
     next_id: u64,
 ) -> (LayoutBox, u64) {
+    let empty_before: Map<u64, libcss.ComputedStyle> = Map.new()
+    let empty_after: Map<u64, libcss.ComputedStyle> = Map.new()
+    build_layout_tree_with_pseudos(doc, styles, empty_before, empty_after, img_map, root_id, next_id)
+}
+
+pub fn build_layout_tree_with_pseudos(
+    doc: libhtml.Document,
+    styles: Map<u64, libcss.ComputedStyle>,
+    before_styles: Map<u64, libcss.ComputedStyle>,
+    after_styles: Map<u64, libcss.ComputedStyle>,
+    img_map: Map<u64, u64>,
+    root_id: u64,
+    next_id: u64,
+) -> (LayoutBox, u64) {
     let cur_id = next_id
-    build_node_box(doc, styles, img_map, root_id, .None, mut cur_id)
+    build_node_box(doc, styles, before_styles, after_styles, img_map, root_id, .None, mut cur_id)
+}
+
+fn new_pseudo_box(
+    pseudo_tag: str,
+    node_id: u64,
+    st: libcss.ComputedStyle,
+    txt: str,
+    inherited_href: Option<str>,
+    mut next_id: u64,
+) -> (LayoutBox, u64) {
+    let box_id = next_id
+    next_id = next_id + 1u64
+    let run_id = next_id
+    next_id = next_id + 1u64
+    let tst = st.clone()
+    tst.background_color = libcss.Color.transparent()
+    tst.border_width = libcss.Edges.zero()
+    tst.border_radius = 0.0
+    tst.padding = libcss.Edges.zero()
+    tst.margin = libcss.Edges.zero()
+    let run = LayoutBox {
+        id: run_id,
+        kind: .TextRun,
+        node_id,
+        tag: "#text",
+        text: txt.clone(),
+        href: inherited_href.clone(),
+        image_idx: .None,
+        style: move tst,
+        margin_box: empty_rect(),
+        border_box: empty_rect(),
+        content_box: empty_rect(),
+        children: [],
+    }
+    let pkind = if st.display == .Block || st.display == .Flex || st.display == .Grid {
+        BoxKind.Block
+    } else {
+        BoxKind.Inline
+    }
+    let pbox = LayoutBox {
+        id: box_id,
+        kind: pkind,
+        node_id,
+        tag: pseudo_tag.clone(),
+        text: "",
+        href: inherited_href.clone(),
+        image_idx: .None,
+        style: st.clone(),
+        margin_box: empty_rect(),
+        border_box: empty_rect(),
+        content_box: empty_rect(),
+        children: [move run],
+    }
+    (move pbox, next_id)
 }
 
 fn build_node_box(
     doc: libhtml.Document,
     styles: Map<u64, libcss.ComputedStyle>,
+    before_styles: Map<u64, libcss.ComputedStyle>,
+    after_styles: Map<u64, libcss.ComputedStyle>,
     img_map: Map<u64, u64>,
     node_id: u64,
     inherited_href: Option<str>,
@@ -270,6 +343,8 @@ fn build_node_box(
         BoxKind.TableCell
     } else if tag == "li" || st.display == .ListItem {
         BoxKind.ListItem
+    } else if st.display == .Grid || st.display == .InlineGrid {
+        BoxKind.Grid
     } else if st.display == .Flex || st.display == .InlineFlex {
         BoxKind.Flex
     } else if st.display == .Inline || st.display == .InlineBlock {
@@ -298,6 +373,16 @@ fn build_node_box(
     } else if kind == .Hr {
         text_override = ""
     } else {
+        // Inject synthetic ::before pseudo-element as first child
+        if before_styles.lookup(node_id) is .Some(bst) {
+            if bst.display != .None {
+                if bst.content is .Some(btxt) {
+                    let (pbox, nid_b) = new_pseudo_box("::before", node_id, bst, btxt, active_href, mut next_id)
+                    next_id = nid_b
+                    children.push(move pbox)
+                }
+            }
+        }
         let i = 0u64
         while i < node.children.len() {
             let cid = node.children[i]
@@ -305,7 +390,7 @@ fn build_node_box(
             if cnode.kind == .Element {
                 let cst = node_style(styles, cid)
                 if cst.display != .None && cnode.tag != "head" && cnode.tag != "script" && cnode.tag != "style" && cnode.tag != "title" && cnode.tag != "meta" && cnode.tag != "link" {
-                    let (cbox, nid2) = build_node_box(doc, styles, img_map, cid, active_href, mut next_id)
+                    let (cbox, nid2) = build_node_box(doc, styles, before_styles, after_styles, img_map, cid, active_href, mut next_id)
                     next_id = nid2
                     children.push(move cbox)
                 }
@@ -339,6 +424,16 @@ fn build_node_box(
                 }
             }
             i = i + 1u64
+        }
+        // Inject synthetic ::after pseudo-element as last child
+        if after_styles.lookup(node_id) is .Some(ast) {
+            if ast.display != .None {
+                if ast.content is .Some(atxt) {
+                    let (pbox, nid_a) = new_pseudo_box("::after", node_id, ast, atxt, active_href, mut next_id)
+                    next_id = nid_a
+                    children.push(move pbox)
+                }
+            }
         }
     }
 
@@ -420,13 +515,614 @@ pub fn collect_box_text(b: LayoutBox) -> str {
     out
 }
 
+fn is_out_of_flow(st: libcss.ComputedStyle) -> bool {
+    st.position == .Absolute || st.position == .Fixed
+}
+
+@derive(Copy)
+struct GridPlacement {
+    col: u64
+    row: u64
+    col_span: u64
+    row_span: u64
+    placed: bool
+}
+
+fn grid_is_occupied(occ: Vec<bool>, cols: u64, row: u64, col: u64) -> bool {
+    let idx = row * cols + col
+    if idx < occ.len() { occ[idx] } else { false }
+}
+
+fn grid_ensure_rows(mut occ: Vec<bool>, cols: u64, needed_rows: u64) {
+    let needed = needed_rows * cols
+    if occ.len() < needed {
+        occ.reserve(needed - occ.len())
+        while occ.len() < needed {
+            occ.push(false)
+        }
+    }
+}
+
+fn grid_area_free(occ: Vec<bool>, cols: u64, r: u64, c: u64, rs: u64, cs: u64) -> bool {
+    if c + cs > cols {
+        return false
+    }
+    let rr = r
+    while rr < r + rs {
+        let cc = c
+        while cc < c + cs {
+            if grid_is_occupied(occ, cols, rr, cc) {
+                return false
+            }
+            cc = cc + 1u64
+        }
+        rr = rr + 1u64
+    }
+    true
+}
+
+fn grid_mark_area(mut occ: Vec<bool>, cols: u64, r: u64, c: u64, rs: u64, cs: u64) {
+    grid_ensure_rows(mut occ, cols, r + rs)
+    let rr = r
+    while rr < r + rs {
+        let cc = c
+        while cc < c + cs {
+            let idx = rr * cols + cc
+            if idx < occ.len() {
+                occ[idx] = true
+            }
+            cc = cc + 1u64
+        }
+        rr = rr + 1u64
+    }
+}
+
+fn grid_rebuild_occupancy(placements: Vec<GridPlacement>, cols: u64) -> Vec<bool> {
+    let occ: Vec<bool> = []
+    for pl in placements {
+        if pl.placed {
+            grid_mark_area(mut occ, cols, pl.row, pl.col, pl.row_span, pl.col_span)
+        }
+    }
+    occ
+}
+
+fn grid_track_def(defs: Vec<libcss.GridTrack>, idx: u64) -> libcss.GridTrack {
+    if idx < defs.len() {
+        defs[idx]
+    } else {
+        libcss.GridTrack.auto()
+    }
+}
+
+fn grid_fixed_val(kind: libcss.GridTrackKind, val: f64, basis: f64) -> Option<f64> {
+    match kind {
+        .Px => .Some(val),
+        .Percent => .Some(basis * val / 100.0),
+        _ => .None,
+    }
+}
+
+fn resolve_grid_col_sizes(
+    defs: Vec<libcss.GridTrack>,
+    num_cols: u64,
+    avail_w: f64,
+    col_gap: f64,
+    children: Vec<LayoutBox>,
+    placements: Vec<GridPlacement>,
+) -> Vec<f64> {
+    let total_gap = if num_cols > 1u64 { col_gap * (num_cols - 1u64).to_f64() } else { 0.0 }
+    let inner_w = max_f64(0.0, avail_w - total_gap)
+    let sizes: Vec<f64> = []
+    let is_fr: Vec<bool> = []
+    let fr_weights: Vec<f64> = []
+    let min_sizes: Vec<f64> = []
+    let fixed_used = 0.0f64
+    let total_fr = 0.0f64
+
+    let c = 0u64
+    while c < num_cols {
+        let tr = grid_track_def(defs, c)
+        let auto_w = 0.0f64
+        let i = 0u64
+        while i < children.len() {
+            let pl = placements[i]
+            if pl.placed && pl.col == c && pl.col_span == 1u64 {
+                auto_w = max_f64(auto_w, measure_box_intrinsic_width(children[i]))
+            }
+            i = i + 1u64
+        }
+        match tr.kind {
+            .Px => {
+                sizes.push(tr.value)
+                is_fr.push(false)
+                fr_weights.push(0.0)
+                min_sizes.push(tr.value)
+                fixed_used = fixed_used + tr.value
+            },
+            .Percent => {
+                let px = inner_w * tr.value / 100.0
+                sizes.push(px)
+                is_fr.push(false)
+                fr_weights.push(0.0)
+                min_sizes.push(px)
+                fixed_used = fixed_used + px
+            },
+            .Fr => {
+                sizes.push(0.0)
+                is_fr.push(true)
+                fr_weights.push(max_f64(tr.value, 0.0))
+                min_sizes.push(0.0)
+                total_fr = total_fr + max_f64(tr.value, 0.0)
+            },
+            .Auto => {
+                sizes.push(auto_w)
+                is_fr.push(false)
+                fr_weights.push(0.0)
+                min_sizes.push(auto_w)
+                fixed_used = fixed_used + auto_w
+            },
+            .MinMax => {
+                let mn = match grid_fixed_val(tr.min_kind, tr.min_value, inner_w) {
+                    .Some(v) => v,
+                    .None => auto_w,
+                }
+                if tr.max_kind == .Fr {
+                    let fw = max_f64(tr.max_value, 0.0)
+                    sizes.push(mn)
+                    is_fr.push(true)
+                    fr_weights.push(fw)
+                    min_sizes.push(mn)
+                    total_fr = total_fr + fw
+                } else {
+                    let mx = match grid_fixed_val(tr.max_kind, tr.max_value, inner_w) {
+                        .Some(v) => max_f64(v, mn),
+                        .None => max_f64(auto_w, mn),
+                    }
+                    sizes.push(mx)
+                    is_fr.push(false)
+                    fr_weights.push(0.0)
+                    min_sizes.push(mn)
+                    fixed_used = fixed_used + mx
+                }
+            },
+        }
+        c = c + 1u64
+    }
+
+    if total_fr > 0.0 {
+        // First check if any MinMax(min, kfr) track's min exceeds its proportional share
+        let locked: Vec<bool> = []
+        c = 0u64
+        while c < num_cols {
+            locked.push(!is_fr[c])
+            c = c + 1u64
+        }
+        let iter = 0u64
+        while iter < 4u64 {
+            let rem_fr = 0.0f64
+            let locked_sum = 0.0f64
+            c = 0u64
+            while c < num_cols {
+                if locked[c] {
+                    locked_sum = locked_sum + sizes[c]
+                } else {
+                    rem_fr = rem_fr + fr_weights[c]
+                }
+                c = c + 1u64
+            }
+            if rem_fr <= 0.0 { break }
+            let rem_space = max_f64(0.0, inner_w - locked_sum)
+            let any_clamped = false
+            c = 0u64
+            while c < num_cols {
+                if !locked[c] {
+                    let share = rem_space * (fr_weights[c] / rem_fr)
+                    if share < min_sizes[c] {
+                        sizes[c] = min_sizes[c]
+                        locked[c] = true
+                        any_clamped = true
+                    } else {
+                        sizes[c] = share
+                    }
+                }
+                c = c + 1u64
+            }
+            if !any_clamped { break }
+            iter = iter + 1u64
+        }
+    }
+    sizes
+}
+
+fn layout_grid_children(
+    mut b: LayoutBox,
+    cx: f64,
+    cy: f64,
+    cw: f64,
+    explicit_h: Option<f64>,
+    vw: f64,
+    vh: f64,
+    child_cb: libgfx.Rect,
+) -> f64 {
+    let n = b.children.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    let col_gap = max_f64(0.0, b.style.column_gap)
+    let row_gap = max_f64(0.0, b.style.row_gap)
+    let num_cols = max_f64(1.0, b.style.grid_template_columns.len().to_f64()).to_u64()
+
+    // Initialize placement array; skip out-of-flow items (absolute/fixed).
+    let placements: Vec<GridPlacement> = []
+    let i = 0u64
+    while i < n {
+        let cs = std.num.max(b.children[i].style.grid_col_span, 1u32).to_u64()
+        let rs = std.num.max(b.children[i].style.grid_row_span, 1u32).to_u64()
+        if b.children[i].style.grid_col_start > 0i32 && b.children[i].style.grid_col_end > b.children[i].style.grid_col_start {
+            cs = (b.children[i].style.grid_col_end - b.children[i].style.grid_col_start).to_u64()
+        }
+        if b.children[i].style.grid_row_start > 0i32 && b.children[i].style.grid_row_end > b.children[i].style.grid_row_start {
+            rs = (b.children[i].style.grid_row_end - b.children[i].style.grid_row_start).to_u64()
+        }
+        if !is_out_of_flow(b.children[i].style) {
+            let need_cols = if b.children[i].style.grid_col_start > 0i32 {
+                (b.children[i].style.grid_col_start - 1i32).to_u64() + cs
+            } else {
+                cs
+            }
+            if need_cols > num_cols {
+                num_cols = need_cols
+            }
+        }
+        placements.push(GridPlacement { col: 0u64, row: 0u64, col_span: cs, row_span: rs, placed: false })
+        i = i + 1u64
+    }
+
+    let occ: Vec<bool> = []
+    // Pass 1: explicit positions (both col & row, or explicit col, or explicit row)
+    i = 0u64
+    while i < n {
+        if !is_out_of_flow(b.children[i].style) {
+            let cst = b.children[i].style
+            let cs = placements[i].col_span
+            let rs = placements[i].row_span
+            let has_col = cst.grid_col_start > 0i32
+            let has_row = cst.grid_row_start > 0i32
+            if has_col && has_row {
+                let col = (cst.grid_col_start - 1i32).to_u64()
+                let row = (cst.grid_row_start - 1i32).to_u64()
+                placements[i] = GridPlacement { col, row, col_span: cs, row_span: rs, placed: true }
+                grid_mark_area(mut occ, num_cols, row, col, rs, cs)
+            } else if has_col {
+                let col = (cst.grid_col_start - 1i32).to_u64()
+                let row = 0u64
+                while !grid_area_free(occ, num_cols, row, col, rs, cs) {
+                    row = row + 1u64
+                }
+                placements[i] = GridPlacement { col, row, col_span: cs, row_span: rs, placed: true }
+                grid_mark_area(mut occ, num_cols, row, col, rs, cs)
+            } else if has_row {
+                let row = (cst.grid_row_start - 1i32).to_u64()
+                let col = 0u64
+                while col + cs <= num_cols && !grid_area_free(occ, num_cols, row, col, rs, cs) {
+                    col = col + 1u64
+                }
+                if col + cs > num_cols {
+                    num_cols = col + cs
+                    occ = grid_rebuild_occupancy(placements, num_cols)
+                }
+                placements[i] = GridPlacement { col, row, col_span: cs, row_span: rs, placed: true }
+                grid_mark_area(mut occ, num_cols, row, col, rs, cs)
+            }
+        }
+        i = i + 1u64
+    }
+
+    // Pass 2: auto-place remaining in-flow items row-major
+    let cur_r = 0u64
+    let cur_c = 0u64
+    i = 0u64
+    while i < n {
+        if !is_out_of_flow(b.children[i].style) && !placements[i].placed {
+            let cs = placements[i].col_span
+            let rs = placements[i].row_span
+            let r = cur_r
+            let c = cur_c
+            loop (found: bool = false) {
+                if found { break }
+                if c + cs > num_cols {
+                    r = r + 1u64
+                    c = 0u64
+                    continue(false)
+                }
+                if grid_area_free(occ, num_cols, r, c, rs, cs) {
+                    placements[i] = GridPlacement { col: c, row: r, col_span: cs, row_span: rs, placed: true }
+                    grid_mark_area(mut occ, num_cols, r, c, rs, cs)
+                    cur_r = r
+                    cur_c = c + cs
+                    if cur_c >= num_cols {
+                        cur_r = r + 1u64
+                        cur_c = 0u64
+                    }
+                    continue(true)
+                }
+                c = c + 1u64
+                continue(false)
+            }
+        }
+        i = i + 1u64
+    }
+
+    // Determine number of rows
+    let num_rows = b.style.grid_template_rows.len()
+    i = 0u64
+    while i < n {
+        let pl = placements[i]
+        if pl.placed && pl.row + pl.row_span > num_rows {
+            num_rows = pl.row + pl.row_span
+        }
+        i = i + 1u64
+    }
+    if num_rows == 0u64 {
+        return 0.0
+    }
+
+    // Size columns
+    let col_w = resolve_grid_col_sizes(b.style.grid_template_columns, num_cols, cw, col_gap, b.children, placements)
+    let col_x: Vec<f64> = []
+    let x_acc = cx
+    let c = 0u64
+    while c < num_cols {
+        col_x.push(x_acc)
+        x_acc = x_acc + col_w[c] + col_gap
+        c = c + 1u64
+    }
+
+    // First lay out each in-flow item at its spanned column width
+    i = 0u64
+    while i < n {
+        let pl = placements[i]
+        if pl.placed {
+            let span_w = 0.0f64
+            let cc = pl.col
+            while cc < pl.col + pl.col_span && cc < num_cols {
+                span_w = span_w + col_w[cc]
+                if cc + 1u64 < pl.col + pl.col_span {
+                    span_w = span_w + col_gap
+                }
+                cc = cc + 1u64
+            }
+            layout_box_with_cb(mut b.children[i], col_x[pl.col], cy, span_w, vw, vh, child_cb)
+        }
+        i = i + 1u64
+    }
+
+    // Size rows from explicit track defs + single-row items + multi-row span overflow
+    let row_h: Vec<f64> = []
+    let row_fr: Vec<f64> = []
+    let total_row_fr = 0.0f64
+    let fixed_row_h = 0.0f64
+    let r_basis = match explicit_h { .Some(eh) => eh, .None => 0.0 }
+    let r = 0u64
+    while r < num_rows {
+        let tr = grid_track_def(b.style.grid_template_rows, r)
+        let base_h = 0.0f64
+        let rf = 0.0f64
+        match tr.kind {
+            .Px => { base_h = tr.value },
+            .Percent => { base_h = r_basis * tr.value / 100.0 },
+            .Fr => { rf = max_f64(tr.value, 0.0) },
+            .MinMax => {
+                base_h = match grid_fixed_val(tr.min_kind, tr.min_value, r_basis) {
+                    .Some(v) => v,
+                    .None => 0.0,
+                }
+                if tr.max_kind == .Fr {
+                    rf = max_f64(tr.max_value, 0.0)
+                }
+            },
+            .Auto => {},
+        }
+        // Grow to fit single-row items placed in this row
+        i = 0u64
+        while i < n {
+            let pl = placements[i]
+            if pl.placed && pl.row == r && pl.row_span == 1u64 {
+                base_h = max_f64(base_h, b.children[i].margin_box.h)
+            }
+            i = i + 1u64
+        }
+        row_h.push(base_h)
+        row_fr.push(rf)
+        total_row_fr = total_row_fr + rf
+        if rf <= 0.0 {
+            fixed_row_h = fixed_row_h + base_h
+        }
+        r = r + 1u64
+    }
+
+    // Handle multi-row spanning items that exceed sum of spanned row heights
+    i = 0u64
+    while i < n {
+        let pl = placements[i]
+        if pl.placed && pl.row_span > 1u64 {
+            let spanned = 0.0f64
+            let rr = pl.row
+            while rr < pl.row + pl.row_span && rr < num_rows {
+                spanned = spanned + row_h[rr]
+                if rr + 1u64 < pl.row + pl.row_span {
+                    spanned = spanned + row_gap
+                }
+                rr = rr + 1u64
+            }
+            let need = b.children[i].margin_box.h
+            if need > spanned {
+                let extra = (need - spanned) / pl.row_span.to_f64()
+                rr = pl.row
+                while rr < pl.row + pl.row_span && rr < num_rows {
+                    row_h[rr] = row_h[rr] + extra
+                    rr = rr + 1u64
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    // Distribute remaining height to fr rows if container has an explicit height
+    if total_row_fr > 0.0 {
+        if explicit_h is .Some(eh) {
+            let total_rgap = if num_rows > 1u64 { row_gap * (num_rows - 1u64).to_f64() } else { 0.0 }
+            let free_h = max_f64(0.0, eh - total_rgap - fixed_row_h)
+            r = 0u64
+            while r < num_rows {
+                if row_fr[r] > 0.0 {
+                    row_h[r] = max_f64(row_h[r], free_h * (row_fr[r] / total_row_fr))
+                }
+                r = r + 1u64
+            }
+        }
+    }
+
+    // Compute row y positions
+    let row_y: Vec<f64> = []
+    let y_acc = cy
+    r = 0u64
+    while r < num_rows {
+        row_y.push(y_acc)
+        y_acc = y_acc + row_h[r] + row_gap
+        r = r + 1u64
+    }
+
+    // Position and align every placed item
+    i = 0u64
+    while i < n {
+        let pl = placements[i]
+        if pl.placed {
+            let cell_h = 0.0f64
+            let rr = pl.row
+            while rr < pl.row + pl.row_span && rr < num_rows {
+                cell_h = cell_h + row_h[rr]
+                if rr + 1u64 < pl.row + pl.row_span {
+                    cell_h = cell_h + row_gap
+                }
+                rr = rr + 1u64
+            }
+            let ch = b.children[i].margin_box.h
+            let target_x = col_x[pl.col]
+            let target_y = row_y[pl.row]
+            let dy_align = match b.style.align_items {
+                .Center => (cell_h - ch) / 2.0,
+                .FlexEnd => cell_h - ch,
+                .Stretch | .FlexStart => 0.0,
+            }
+            let dx = target_x - b.children[i].margin_box.x
+            let dy = target_y + dy_align - b.children[i].margin_box.y
+            if dx != 0.0 || dy != 0.0 {
+                shift_box(mut b.children[i], dx, dy)
+            }
+            if b.style.align_items == .Stretch {
+                let mt = b.children[i].style.margin.top
+                let mb = b.children[i].style.margin.bottom
+                let target_bh = max_f64(0.0, cell_h - mt - mb)
+                if b.children[i].border_box.h < target_bh {
+                    let pt = b.children[i].style.padding.top + b.children[i].style.border_width.top
+                    let pb = b.children[i].style.padding.bottom + b.children[i].style.border_width.bottom
+                    b.children[i].border_box.h = target_bh
+                    b.children[i].content_box.h = max_f64(0.0, target_bh - pt - pb)
+                    b.children[i].margin_box.h = cell_h
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    let total_h = y_acc - cy
+    if num_rows > 0u64 {
+        total_h = max_f64(0.0, total_h - row_gap)
+    }
+    total_h
+}
+
+fn apply_relative_offset(mut b: LayoutBox, basis_w: f64, basis_h: f64, vw: f64, vh: f64) {
+    if b.style.position != .Relative {
+        return
+    }
+    let fs = if b.style.font_size > 1.0 { b.style.font_size } else { 16.0 }
+    let dx = match resolve_len(b.style.left, basis_w, fs, vw, vh) {
+        .Some(lv) => lv,
+        .None => match resolve_len(b.style.right, basis_w, fs, vw, vh) {
+            .Some(rv) => 0.0 - rv,
+            .None => 0.0,
+        },
+    }
+    let dy = match resolve_len(b.style.top, basis_h, fs, vw, vh) {
+        .Some(tv) => tv,
+        .None => match resolve_len(b.style.bottom, basis_h, fs, vw, vh) {
+            .Some(bv) => 0.0 - bv,
+            .None => 0.0,
+        },
+    }
+    if dx != 0.0 || dy != 0.0 {
+        shift_box(mut b, dx, dy)
+    }
+}
+
+fn layout_out_of_flow_child(mut child: LayoutBox, ref_rect: libgfx.Rect, vw: f64, vh: f64) {
+    let fs = if child.style.font_size > 1.0 { child.style.font_size } else { 16.0 }
+    let left_opt = resolve_len(child.style.left, ref_rect.w, fs, vw, vh)
+    let right_opt = resolve_len(child.style.right, ref_rect.w, fs, vw, vh)
+    let top_opt = resolve_len(child.style.top, ref_rect.h, fs, vw, vh)
+    let bottom_opt = resolve_len(child.style.bottom, ref_rect.h, fs, vw, vh)
+
+    let avail_w = match left_opt {
+        .Some(lv) => match right_opt {
+            .Some(rv) => max_f64(0.0, ref_rect.w - lv - rv),
+            .None => max_f64(0.0, ref_rect.w - lv),
+        },
+        .None => match right_opt {
+            .Some(rv) => max_f64(0.0, ref_rect.w - rv),
+            .None => ref_rect.w,
+        },
+    }
+
+    // Measure and lay out with resolved available width
+    layout_box_with_cb(mut child, 0.0, 0.0, avail_w, vw, vh, ref_rect)
+
+    let px = match left_opt {
+        .Some(lv) => ref_rect.x + lv,
+        .None => match right_opt {
+            .Some(rv) => ref_rect.x + ref_rect.w - rv - child.border_box.w - child.style.margin.right,
+            .None => ref_rect.x,
+        },
+    }
+    let py = match top_opt {
+        .Some(tv) => ref_rect.y + tv,
+        .None => match bottom_opt {
+            .Some(bv) => ref_rect.y + ref_rect.h - bv - child.border_box.h - child.style.margin.bottom,
+            .None => ref_rect.y,
+        },
+    }
+    let dx = px - child.margin_box.x
+    let dy = py - child.margin_box.y
+    if dx != 0.0 || dy != 0.0 {
+        shift_box(mut child, dx, dy)
+    }
+}
+
 pub fn layout_box(mut b: LayoutBox, x: f64, y: f64, avail_w: f64, vw: f64, vh: f64) {
+    let vp_rect = libgfx.Rect { x: 0.0, y: 0.0, w: vw, h: vh }
+    layout_box_with_cb(mut b, x, y, avail_w, vw, vh, vp_rect)
+}
+
+fn layout_box_with_cb(mut b: LayoutBox, x: f64, y: f64, avail_w: f64, vw: f64, vh: f64, cb_rect: libgfx.Rect) {
     let m = b.style.margin
     let p = b.style.padding
     let bw = b.style.border_width
     let fs = if b.style.font_size > 1.0 { b.style.font_size } else { 16.0 }
     let lh = if b.style.line_height > fs { b.style.line_height } else { fs * 1.4 }
     let bold = b.style.font_weight >= 600u16
+    let is_border_box = b.style.box_sizing_border_box
 
     if b.kind == .TextRun {
         let preserve = is_preserve_ws(b.style)
@@ -458,7 +1154,7 @@ pub fn layout_box(mut b: LayoutBox, x: f64, y: f64, avail_w: f64, vw: f64, vh: f
 
     let explicit_w = resolve_len(b.style.width, avail_w, fs, vw, vh)
     let box_border_w = match explicit_w {
-        .Some(ew) => ew + horiz_extra,
+        .Some(ew) => if is_border_box { max_f64(ew, horiz_extra) } else { ew + horiz_extra },
         .None => if b.kind == .Button {
             let lbl = collect_box_text(b)
             libgfx.measure_text_width(lbl, fs, bold) + horiz_extra + 16.0
@@ -473,16 +1169,18 @@ pub fn layout_box(mut b: LayoutBox, x: f64, y: f64, avail_w: f64, vw: f64, vh: f
 
     match resolve_len(b.style.max_width, avail_w, fs, vw, vh) {
         .Some(mw) => {
-            if box_border_w > mw + horiz_extra {
-                box_border_w = mw + horiz_extra
+            let cap = if is_border_box { mw } else { mw + horiz_extra }
+            if box_border_w > cap {
+                box_border_w = cap
             }
         },
         .None => {},
     }
     match resolve_len(b.style.min_width, avail_w, fs, vw, vh) {
         .Some(mnw) => {
-            if box_border_w < mnw + horiz_extra {
-                box_border_w = mnw + horiz_extra
+            let flr = if is_border_box { mnw } else { mnw + horiz_extra }
+            if box_border_w < flr {
+                box_border_w = flr
             }
         },
         .None => {},
@@ -501,11 +1199,27 @@ pub fn layout_box(mut b: LayoutBox, x: f64, y: f64, avail_w: f64, vw: f64, vh: f
     let cy = by + bw.top + p.top
     let cw = max_f64(0.0, box_border_w - horiz_extra)
 
+    let explicit_h = resolve_len(b.style.height, vh, fs, vw, vh)
+    let explicit_content_h: Option<f64> = match explicit_h {
+        .Some(eh) => .Some(if is_border_box { max_f64(0.0, eh - vert_extra) } else { eh }),
+        .None => .None,
+    }
+
+    let child_cb = if b.style.position != .Static {
+        libgfx.Rect {
+            x: bx + bw.left,
+            y: by + bw.top,
+            w: max_f64(0.0, box_border_w - bw.left - bw.right),
+            h: match explicit_h { .Some(eh) => eh, .None => cb_rect.h },
+        }
+    } else {
+        cb_rect
+    }
+
     let content_h = 0.0f64
 
     if b.kind == .Image {
-        let eh = resolve_len(b.style.height, vh, fs, vw, vh)
-        content_h = match eh { .Some(hv) => hv, .None => 100.0 }
+        content_h = match explicit_content_h { .Some(hv) => hv, .None => 100.0 }
     } else if b.kind == .Input {
         content_h = max_f64(lh, 24.0)
     } else if b.kind == .Button {
@@ -514,40 +1228,65 @@ pub fn layout_box(mut b: LayoutBox, x: f64, y: f64, avail_w: f64, vw: f64, vh: f
         let child_y = cy
         let i = 0u64
         while i < b.children.len() {
-            layout_box(mut b.children[i], cx + 8.0, child_y, max_f64(0.0, cw - 16.0), vw, vh)
-            child_y = child_y + b.children[i].margin_box.h
+            if !is_out_of_flow(b.children[i].style) {
+                layout_box_with_cb(mut b.children[i], cx + 8.0, child_y, max_f64(0.0, cw - 16.0), vw, vh, child_cb)
+                apply_relative_offset(mut b.children[i], cw, cb_rect.h, vw, vh)
+                child_y = child_y + b.children[i].margin_box.h
+            }
+            i = i + 1u64
+        }
+    } else if b.kind == .Grid {
+        content_h = layout_grid_children(mut b, cx, cy, cw, explicit_content_h, vw, vh, child_cb)
+        let i = 0u64
+        while i < b.children.len() {
+            if !is_out_of_flow(b.children[i].style) {
+                apply_relative_offset(mut b.children[i], cw, content_h, vw, vh)
+            }
             i = i + 1u64
         }
     } else if b.kind == .Flex {
-        let gap = max_f64(0.0, b.style.gap)
+        let gap = max_f64(0.0, if b.style.flex_direction == .Column { b.style.row_gap } else { b.style.column_gap })
         let n = b.children.len()
-        if n > 0u64 {
+        // Collect indices of in-flow children
+        let flow_idx: Vec<u64> = []
+        let fi = 0u64
+        while fi < n {
+            if !is_out_of_flow(b.children[fi].style) {
+                flow_idx.push(fi)
+            }
+            fi = fi + 1u64
+        }
+        let fn_count = flow_idx.len()
+        if fn_count > 0u64 {
             match b.style.flex_direction {
                 .Column => {
                     let cur_y = cy
                     let i = 0u64
-                    while i < n {
-                        layout_box(mut b.children[i], cx, cur_y, cw, vw, vh)
-                        cur_y = cur_y + b.children[i].margin_box.h
-                        if i + 1u64 < n { cur_y = cur_y + gap }
+                    while i < fn_count {
+                        let ci = flow_idx[i]
+                        layout_box_with_cb(mut b.children[ci], cx, cur_y, cw, vw, vh, child_cb)
+                        cur_y = cur_y + b.children[ci].margin_box.h
+                        if i + 1u64 < fn_count { cur_y = cur_y + gap }
+                        apply_relative_offset(mut b.children[ci], cw, cb_rect.h, vw, vh)
                         i = i + 1u64
                     }
                     content_h = cur_y - cy
                 },
                 .Row => {
-                    let total_gap = gap * (n - 1u64).to_f64()
+                    let total_gap = gap * (fn_count - 1u64).to_f64()
                     let rem_w = max_f64(0.0, cw - total_gap)
                     let total_grow = 0.0f64
                     let fixed_sum = 0.0f64
                     let i = 0u64
-                    while i < n {
-                        let grow = b.children[i].style.flex_grow
+                    while i < fn_count {
+                        let ci = flow_idx[i]
+                        let grow = b.children[ci].style.flex_grow
                         if grow > 0.0 {
                             total_grow = total_grow + grow
                         } else {
-                            let iw = measure_box_intrinsic_width(b.children[i])
-                            let cw_opt = resolve_len(b.children[i].style.width, cw, b.children[i].style.font_size, vw, vh)
-                            let child_w = match cw_opt { .Some(v) => v, .None => min_f64(iw, rem_w / n.to_f64()) }
+                            let iw = measure_box_intrinsic_width(b.children[ci])
+                            let cw_opt = resolve_len(b.children[ci].style.width, cw, b.children[ci].style.font_size, vw, vh)
+                            let child_w = match cw_opt { .Some(v) => v, .None => min_f64(iw, rem_w / fn_count.to_f64()) }
                             fixed_sum = fixed_sum + child_w
                         }
                         i = i + 1u64
@@ -556,14 +1295,15 @@ pub fn layout_box(mut b: LayoutBox, x: f64, y: f64, avail_w: f64, vw: f64, vh: f
                     let widths: Vec<f64> = []
                     let used_w = total_gap
                     i = 0u64
-                    while i < n {
-                        let grow = b.children[i].style.flex_grow
+                    while i < fn_count {
+                        let ci = flow_idx[i]
+                        let grow = b.children[ci].style.flex_grow
                         let child_w = if grow > 0.0 && total_grow > 0.0 {
                             grow_pool * (grow / total_grow)
                         } else {
-                            let iw = measure_box_intrinsic_width(b.children[i])
-                            let cw_opt = resolve_len(b.children[i].style.width, cw, b.children[i].style.font_size, vw, vh)
-                            match cw_opt { .Some(v) => v, .None => min_f64(iw, rem_w / n.to_f64()) }
+                            let iw = measure_box_intrinsic_width(b.children[ci])
+                            let cw_opt = resolve_len(b.children[ci].style.width, cw, b.children[ci].style.font_size, vw, vh)
+                            match cw_opt { .Some(v) => v, .None => min_f64(iw, rem_w / fn_count.to_f64()) }
                         }
                         widths.push(child_w)
                         used_w = used_w + child_w
@@ -577,12 +1317,12 @@ pub fn layout_box(mut b: LayoutBox, x: f64, y: f64, avail_w: f64, vw: f64, vh: f
                         .Center => { start_x = cx + free_w / 2.0 },
                         .FlexEnd => { start_x = cx + free_w },
                         .SpaceBetween => {
-                            if n > 1u64 {
-                                extra_gap = gap + free_w / (n - 1u64).to_f64()
+                            if fn_count > 1u64 {
+                                extra_gap = gap + free_w / (fn_count - 1u64).to_f64()
                             }
                         },
                         .SpaceAround => {
-                            let step = free_w / n.to_f64()
+                            let step = free_w / fn_count.to_f64()
                             start_x = cx + step / 2.0
                             extra_gap = gap + step
                         },
@@ -590,30 +1330,33 @@ pub fn layout_box(mut b: LayoutBox, x: f64, y: f64, avail_w: f64, vw: f64, vh: f
                     let cur_x = start_x
                     let max_h = 0.0f64
                     i = 0u64
-                    while i < n {
+                    while i < fn_count {
+                        let ci = flow_idx[i]
                         let child_w = widths[i]
-                        layout_box(mut b.children[i], cur_x, cy, child_w, vw, vh)
-                        max_h = max_f64(max_h, b.children[i].margin_box.h)
+                        layout_box_with_cb(mut b.children[ci], cur_x, cy, child_w, vw, vh, child_cb)
+                        max_h = max_f64(max_h, b.children[ci].margin_box.h)
                         cur_x = cur_x + child_w + extra_gap
                         i = i + 1u64
                     }
                     // Align items vertically
                     i = 0u64
-                    while i < n {
-                        let ch = b.children[i].margin_box.h
+                    while i < fn_count {
+                        let ci = flow_idx[i]
+                        let ch = b.children[ci].margin_box.h
                         let dy = match b.style.align_items {
                             .Center => (max_h - ch) / 2.0,
                             .FlexEnd => max_h - ch,
                             .Stretch | .FlexStart => 0.0,
                         }
                         if dy > 0.0 {
-                            shift_box(mut b.children[i], 0.0, dy)
+                            shift_box(mut b.children[ci], 0.0, dy)
                         }
-                        if b.style.align_items == .Stretch && b.children[i].border_box.h < max_h - b.children[i].style.margin.top - b.children[i].style.margin.bottom {
-                            let target_h = max_h - b.children[i].style.margin.top - b.children[i].style.margin.bottom
-                            b.children[i].border_box.h = target_h
-                            b.children[i].margin_box.h = max_h
+                        if b.style.align_items == .Stretch && b.children[ci].border_box.h < max_h - b.children[ci].style.margin.top - b.children[ci].style.margin.bottom {
+                            let target_h = max_h - b.children[ci].style.margin.top - b.children[ci].style.margin.bottom
+                            b.children[ci].border_box.h = target_h
+                            b.children[ci].margin_box.h = max_h
                         }
+                        apply_relative_offset(mut b.children[ci], cw, max_h, vw, vh)
                         i = i + 1u64
                     }
                     content_h = max_h
@@ -621,15 +1364,25 @@ pub fn layout_box(mut b: LayoutBox, x: f64, y: f64, avail_w: f64, vw: f64, vh: f
             }
         }
     } else if b.kind == .TableRow {
-        let n = b.children.len()
-        if n > 0u64 {
-            let cell_w = cw / n.to_f64()
+        let flow_idx: Vec<u64> = []
+        let fi = 0u64
+        while fi < b.children.len() {
+            if !is_out_of_flow(b.children[fi].style) {
+                flow_idx.push(fi)
+            }
+            fi = fi + 1u64
+        }
+        let fn_count = flow_idx.len()
+        if fn_count > 0u64 {
+            let cell_w = cw / fn_count.to_f64()
             let cur_x = cx
             let max_h = 0.0f64
             let i = 0u64
-            while i < n {
-                layout_box(mut b.children[i], cur_x, cy, cell_w, vw, vh)
-                max_h = max_f64(max_h, b.children[i].margin_box.h)
+            while i < fn_count {
+                let ci = flow_idx[i]
+                layout_box_with_cb(mut b.children[ci], cur_x, cy, cell_w, vw, vh, child_cb)
+                max_h = max_f64(max_h, b.children[ci].margin_box.h)
+                apply_relative_offset(mut b.children[ci], cw, cb_rect.h, vw, vh)
                 cur_x = cur_x + cell_w
                 i = i + 1u64
             }
@@ -642,6 +1395,10 @@ pub fn layout_box(mut b: LayoutBox, x: f64, y: f64, avail_w: f64, vw: f64, vh: f
         let line_h = 0.0f64
         let i = 0u64
         while i < b.children.len() {
+            if is_out_of_flow(b.children[i].style) {
+                i = i + 1u64
+                continue
+            }
             let ckind = b.children[i].kind
             let is_inline_child = ckind == .TextRun || ckind == .Inline || ckind == .Button || ckind == .Input
             if b.kind == .Inline && is_inline_child {
@@ -651,9 +1408,10 @@ pub fn layout_box(mut b: LayoutBox, x: f64, y: f64, avail_w: f64, vw: f64, vh: f
                     cur_y = cur_y + line_h
                     line_h = 0.0
                 }
-                layout_box(mut b.children[i], cur_x, cur_y, max_f64(0.0, cx + cw - cur_x), vw, vh)
+                layout_box_with_cb(mut b.children[i], cur_x, cur_y, max_f64(0.0, cx + cw - cur_x), vw, vh, child_cb)
                 cur_x = cur_x + b.children[i].margin_box.w
                 line_h = max_f64(line_h, b.children[i].margin_box.h)
+                apply_relative_offset(mut b.children[i], cw, cb_rect.h, vw, vh)
             } else {
                 if line_h > 0.0 {
                     cur_y = cur_y + line_h
@@ -661,8 +1419,9 @@ pub fn layout_box(mut b: LayoutBox, x: f64, y: f64, avail_w: f64, vw: f64, vh: f
                     cur_x = cx
                 }
                 let indent = if b.kind == .ListItem { 20.0 } else { 0.0 }
-                layout_box(mut b.children[i], cx + indent, cur_y, max_f64(0.0, cw - indent), vw, vh)
+                layout_box_with_cb(mut b.children[i], cx + indent, cur_y, max_f64(0.0, cw - indent), vw, vh, child_cb)
                 cur_y = cur_y + b.children[i].margin_box.h
+                apply_relative_offset(mut b.children[i], cw, cb_rect.h, vw, vh)
             }
             i = i + 1u64
         }
@@ -672,12 +1431,24 @@ pub fn layout_box(mut b: LayoutBox, x: f64, y: f64, avail_w: f64, vw: f64, vh: f
         content_h = cur_y - cy
     }
 
-    match resolve_len(b.style.height, vh, fs, vw, vh) {
+    match explicit_content_h {
         .Some(eh) => { content_h = max_f64(content_h, eh) },
         .None => {},
     }
     match resolve_len(b.style.min_height, vh, fs, vw, vh) {
-        .Some(mh) => { content_h = max_f64(content_h, mh) },
+        .Some(mh) => {
+            let eff_mh = if is_border_box { max_f64(0.0, mh - vert_extra) } else { mh }
+            content_h = max_f64(content_h, eff_mh)
+        },
+        .None => {},
+    }
+    match resolve_len(b.style.max_height, vh, fs, vw, vh) {
+        .Some(mxh) => {
+            let eff_mxh = if is_border_box { max_f64(0.0, mxh - vert_extra) } else { mxh }
+            if content_h > eff_mxh {
+                content_h = eff_mxh
+            }
+        },
         .None => {},
     }
 
@@ -685,6 +1456,29 @@ pub fn layout_box(mut b: LayoutBox, x: f64, y: f64, avail_w: f64, vw: f64, vh: f
     b.content_box = libgfx.Rect { x: cx, y: cy, w: cw, h: content_h }
     b.border_box = libgfx.Rect { x: bx, y: by, w: box_border_w, h: border_h }
     b.margin_box = libgfx.Rect { x, y, w: avail_w, h: m.top + border_h + m.bottom }
+
+    // Lay out out-of-flow (absolute / fixed) children now that this box's border_box is known
+    let vp_rect = libgfx.Rect { x: 0.0, y: 0.0, w: vw, h: vh }
+    let abs_cb = if b.style.position != .Static {
+        libgfx.Rect {
+            x: bx + bw.left,
+            y: by + bw.top,
+            w: max_f64(0.0, box_border_w - bw.left - bw.right),
+            h: max_f64(0.0, border_h - bw.top - bw.bottom),
+        }
+    } else {
+        cb_rect
+    }
+    let oi = 0u64
+    while oi < b.children.len() {
+        let cpos = b.children[oi].style.position
+        if cpos == .Fixed {
+            layout_out_of_flow_child(mut b.children[oi], vp_rect, vw, vh)
+        } else if cpos == .Absolute {
+            layout_out_of_flow_child(mut b.children[oi], abs_cb, vw, vh)
+        }
+        oi = oi + 1u64
+    }
 }
 
 pub fn collect_hit_boxes(b: LayoutBox, mut hits: Vec<HitBox>, mut hrefs: Vec<str>) {

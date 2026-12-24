@@ -598,6 +598,9 @@ fn parse_length_val(raw: str, font_size: f64, root_font_size: f64, viewport_w: f
     if s.is_empty() {
         return .None
     }
+    if is_math_func(s) {
+        return parse_math_length(raw, font_size, root_font_size, viewport_w, viewport_h)
+    }
     if s == "auto" {
         return .Some(Length.auto())
     }
@@ -644,9 +647,12 @@ fn parse_px_edge(raw: str, font_size: f64, root_font_size: f64, viewport_w: f64,
     if s == "medium" { return .Some(3.0f64) }
     if s == "thick" { return .Some(5.0f64) }
     if s == "none" { return .Some(0.0f64) }
-    if parse_length_val(s, font_size, root_font_size, viewport_w, viewport_h) is .Some(len) {
+    if parse_length_val(raw, font_size, root_font_size, viewport_w, viewport_h) is .Some(len) {
         if len.unit is .Px {
             return .Some(len.value)
+        }
+        if len.unit is .Calc {
+            return .Some(len.value + viewport_w * len.pct / 100.0f64)
         }
         if len.unit is .Percent {
             return .Some(0.0f64)
@@ -921,7 +927,344 @@ fn expand_declaration(decl: Declaration, mut out: Vec<Declaration>) {
         }
         return
     }
+    if prop == "gap" {
+        let toks = split_ascii_ws(val)
+        if toks.len() >= 2u64 {
+            push_expanded(mut out, "row-gap", toks[0u64], imp)
+            push_expanded(mut out, "column-gap", toks[1u64], imp)
+            push_expanded(mut out, "gap-base", toks[0u64], imp)
+            return
+        }
+        if toks.len() == 1u64 {
+            push_expanded(mut out, "row-gap", toks[0u64], imp)
+            push_expanded(mut out, "column-gap", toks[0u64], imp)
+            push_expanded(mut out, "gap-base", toks[0u64], imp)
+            return
+        }
+        return
+    }
     out.push(Declaration { property: move prop, value: move val, important: imp })
+}
+
+// ---------- Grid track & placement helpers ----------
+
+fn parse_single_grid_track(
+    raw: str,
+    font_size: f64,
+    root_font_size: f64,
+    viewport_w: f64,
+    viewport_h: f64
+) -> Option<GridTrack> {
+    let s = ascii_lower(trim_ascii(raw))
+    if s.is_empty() {
+        return .None
+    }
+    if s == "auto" || s == "min-content" || s == "max-content" || s == "fit-content" {
+        return .Some(GridTrack.auto())
+    }
+    if s.ends_with("fr") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 2u64)) else { return .None }
+        return .Some(GridTrack.fr(max_f64(v, 0.0f64)))
+    }
+    if s.starts_with("minmax(") && s.ends_with(")") {
+        let inner = substr_safe(s, 7u64, s.len() - 1u64)
+        let parts = split_top_level(inner, 44u8)
+        if parts.len() == 2u64 {
+            let mn = match parse_single_grid_track(parts[0u64], font_size, root_font_size, viewport_w, viewport_h) {
+                .Some(t) => t,
+                .None => GridTrack.auto(),
+            }
+            let mx = match parse_single_grid_track(parts[1u64], font_size, root_font_size, viewport_w, viewport_h) {
+                .Some(t) => t,
+                .None => GridTrack.auto(),
+            }
+            return .Some(GridTrack.minmax(mn.kind, mn.value, mx.kind, mx.value))
+        }
+        return .None
+    }
+    if parse_length_val(raw, font_size, root_font_size, viewport_w, viewport_h) is .Some(l) {
+        match l.unit {
+            .Px => return .Some(GridTrack.px(max_f64(l.value, 0.0f64))),
+            .Percent => return .Some(GridTrack.percent(max_f64(l.value, 0.0f64))),
+            .Calc => return .Some(GridTrack.px(max_f64(l.value + viewport_w * l.pct / 100.0f64, 0.0f64))),
+            _ => return .Some(GridTrack.auto()),
+        }
+    }
+    .None
+}
+
+pub fn parse_grid_tracks(
+    raw: str,
+    font_size: f64,
+    root_font_size: f64,
+    viewport_w: f64,
+    viewport_h: f64
+) -> Vec<GridTrack> {
+    let out: Vec<GridTrack> = Vec.new()
+    let trimmed = trim_ascii(raw)
+    if trimmed.is_empty() || ascii_lower(trimmed) == "none" {
+        return out
+    }
+    let toks = split_ascii_ws(trimmed)
+    for tok in toks {
+        let low = ascii_lower(tok)
+        if low.starts_with("repeat(") && low.ends_with(")") {
+            let inner = substr_safe(tok, 7u64, tok.len() - 1u64)
+            let comma = find_char_top_level(inner, 44u8)
+            if comma is .Some(cpos) {
+                let count_str = ascii_lower(trim_ascii(substr_safe(inner, 0u64, cpos)))
+                let pattern_str = trim_ascii(substr_safe(inner, cpos + 1u64, inner.len()))
+                let count_opt: Option<u64> = if count_str == "auto-fill" || count_str == "auto-fit" {
+                    .Some(1u64)
+                } else {
+                    match parse_f64_opt(count_str) {
+                        .Some(cv) => {
+                            let clamped = clamp_f64(cv, 1.0f64, 128.0f64)
+                            .Some(clamped.to_u64())
+                        }
+                        .None => .None,
+                    }
+                }
+                if count_opt is .Some(cnt) {
+                    let sub_tracks = parse_grid_tracks(pattern_str, font_size, root_font_size, viewport_w, viewport_h)
+                    let r = 0u64
+                    while r < cnt {
+                        for st in sub_tracks {
+                            out.push(st)
+                        }
+                        r = r + 1u64
+                    }
+                }
+            }
+            continue
+        }
+        if parse_single_grid_track(tok, font_size, root_font_size, viewport_w, viewport_h) is .Some(tr) {
+            out.push(tr)
+        }
+    }
+    out
+}
+
+fn parse_grid_line_i32(raw: str) -> Option<i32> {
+    let s = trim_ascii(raw)
+    if parse_f64_opt(s) is .Some(v) {
+        return .Some(v.to_i32())
+    }
+    .None
+}
+
+fn parse_grid_span_u32(raw: str) -> Option<u32> {
+    let low = ascii_lower(trim_ascii(raw))
+    if low.starts_with("span") {
+        let rest = trim_ascii(substr_safe(low, 4u64, low.len()))
+        if parse_f64_opt(rest) is .Some(v) {
+            let clamped = clamp_f64(v, 1.0f64, 128.0f64)
+            return .Some(clamped.to_u32())
+        }
+    }
+    .None
+}
+
+// Returns (start, end, span).
+pub fn parse_grid_placement(raw: str) -> (i32, i32, u32) {
+    let s = trim_ascii(raw)
+    let low = ascii_lower(s)
+    if low.is_empty() || low == "auto" {
+        return (0i32, 0i32, 1u32)
+    }
+    let parts = split_top_level(s, 47u8)
+    if parts.len() >= 2u64 {
+        let p0 = trim_ascii(parts[0u64])
+        let p1 = trim_ascii(parts[1u64])
+        let start = if ascii_lower(p0) == "auto" {
+            0i32
+        } else {
+            match parse_grid_line_i32(p0) { .Some(v) => v, .None => 0i32 }
+        }
+        if parse_grid_span_u32(p1) is .Some(sp) {
+            return (start, 0i32, sp)
+        }
+        if ascii_lower(p1) == "auto" {
+            return (start, 0i32, 1u32)
+        }
+        if parse_grid_line_i32(p1) is .Some(end_v) {
+            let sp = if start > 0i32 && end_v > start {
+                (end_v - start).to_u32()
+            } else {
+                1u32
+            }
+            return (start, end_v, sp)
+        }
+        return (start, 0i32, 1u32)
+    }
+    if parse_grid_span_u32(s) is .Some(sp) {
+        return (0i32, 0i32, sp)
+    }
+    if parse_grid_line_i32(s) is .Some(start) {
+        return (start, 0i32, 1u32)
+    }
+    (0i32, 0i32, 1u32)
+}
+
+fn parse_content_value(raw: str) -> Option<str> {
+    let t = trim_ascii(raw)
+    let low = ascii_lower(t)
+    if low.is_empty() || low == "none" || low == "normal" {
+        return .None
+    }
+    let n = t.len()
+    if n >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(n - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            let out = std.bytes.Bytes.with_capacity(n - 2u64)
+            loop (i: u64 = 1u64) {
+                if i + 1u64 >= n { break }
+                let b = t.byte(i)
+                if b == 92u8 && i + 2u64 < n {
+                    let nxt = t.byte(i + 1u64)
+                    if nxt == 110u8 { out.push_byte(10u8) }
+                    else if nxt == 116u8 { out.push_byte(9u8) }
+                    else { out.push_byte(nxt) }
+                    continue(i + 2u64)
+                }
+                out.push_byte(b)
+                continue(i + 1u64)
+            }
+            let decoded = try { out.to_str()? } catch { std.Malformed { .. } => substr_safe(t, 1u64, n - 1u64) }
+            return .Some(move decoded)
+        }
+    }
+    .None
+}
+
+// ---------- Pseudo-element selector splitting ----------
+
+fn split_selector_pseudo_element(raw: str) -> (str, Option<str>) {
+    let s = trim_ascii(raw)
+    let low = ascii_lower(s)
+    if low.ends_with("::before") {
+        let base = trim_ascii(substr_safe(s, 0u64, s.len() - 8u64))
+        return (if base.is_empty() { "*" } else { base }, .Some("before"))
+    }
+    if low.ends_with("::after") {
+        let base = trim_ascii(substr_safe(s, 0u64, s.len() - 7u64))
+        return (if base.is_empty() { "*" } else { base }, .Some("after"))
+    }
+    if low.ends_with(":before") {
+        let base = trim_ascii(substr_safe(s, 0u64, s.len() - 7u64))
+        return (if base.is_empty() { "*" } else { base }, .Some("before"))
+    }
+    if low.ends_with(":after") {
+        let base = trim_ascii(substr_safe(s, 0u64, s.len() - 6u64))
+        return (if base.is_empty() { "*" } else { base }, .Some("after"))
+    }
+    (s, .None)
+}
+
+// ---------- Cascade layers ordering ----------
+
+fn split_layer_segments(name: str) -> Vec<str> {
+    let segs: Vec<str> = Vec.new()
+    let n = name.len()
+    loop (i: u64 = 0u64, st: u64 = 0u64) {
+        if i >= n {
+            segs.push(substr_safe(name, st, n))
+            break
+        }
+        if name.byte(i) == 46u8 {
+            segs.push(substr_safe(name, st, i))
+            continue(i + 1u64, i + 1u64)
+        }
+        continue(i + 1u64, st)
+    }
+    segs
+}
+
+fn record_first_seen(mut seen: Map<str, u32>, next_id: u32, name: str) -> u32 {
+    if name.is_empty() {
+        return next_id
+    }
+    let cur = next_id
+    let n = name.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        if name.byte(i) == 46u8 {
+            let prefix = substr_safe(name, 0u64, i)
+            if !prefix.is_empty() && seen.lookup(prefix).is_none() {
+                seen.insert(move prefix, cur)
+                cur = cur + 1u32
+            }
+        }
+        continue(i + 1u64)
+    }
+    if seen.lookup(name).is_none() {
+        seen.insert(name.clone(), cur)
+        cur = cur + 1u32
+    }
+    cur
+}
+
+fn layer_comes_before(a: str, b: str, seen: Map<str, u32>) -> bool {
+    let sa = split_layer_segments(a)
+    let sb = split_layer_segments(b)
+    let min_len = if sa.len() < sb.len() { sa.len() } else { sb.len() }
+    let pa = ""
+    let pb = ""
+    let i = 0u64
+    while i < min_len {
+        pa = if i == 0u64 { sa[i].clone() } else { "$pa.${sa[i]}" }
+        pb = if i == 0u64 { sb[i].clone() } else { "$pb.${sb[i]}" }
+        if sa[i] != sb[i] {
+            let ia = match seen.lookup(pa) { .Some(v) => v, .None => 0u32 }
+            let ib = match seen.lookup(pb) { .Some(v) => v, .None => 0u32 }
+            return ia < ib
+        }
+        i = i + 1u64
+    }
+    // Strict prefix (parent layer) wins normal cascade over its sublayer, so sublayer comes BEFORE parent.
+    sa.len() > sb.len()
+}
+
+fn build_layer_rank_map(author_sheets: Vec<Stylesheet>) -> Map<str, u32> {
+    let seen: Map<str, u32> = Map.new()
+    let unique: Vec<str> = Vec.new()
+    let next_id = 1u32
+    for sheet in author_sheets {
+        for lname in sheet.layer_order {
+            if !lname.is_empty() && seen.lookup(lname).is_none() {
+                next_id = record_first_seen(mut seen, next_id, lname)
+            }
+        }
+        for rule in sheet.rules {
+            if !rule.layer.is_empty() && seen.lookup(rule.layer).is_none() {
+                next_id = record_first_seen(mut seen, next_id, rule.layer)
+            }
+        }
+    }
+    seen.for_each { k, _v =>
+        unique.push(k.clone())
+    }
+    // Insertion sort unique layer names by CSS Cascade 5 layer precedence (earlier -> later).
+    let n = unique.len()
+    let i = 1u64
+    while i < n {
+        let key = unique[i].clone()
+        let j = i
+        while j > 0u64 && layer_comes_before(key, unique[j - 1u64], seen) {
+            unique[j] = unique[j - 1u64].clone()
+            j = j - 1u64
+        }
+        unique[j] = move key
+        i = i + 1u64
+    }
+    let ranks: Map<str, u32> = Map.new()
+    let idx = 0u64
+    while idx < n {
+        ranks.insert(unique[idx].clone(), (idx + 1u64).to_u32())
+        idx = idx + 1u64
+    }
+    ranks
 }
 
 // ---------- Cascade entries ----------
@@ -929,7 +1272,7 @@ fn expand_declaration(decl: Declaration, mut out: Vec<Declaration>) {
 struct MatchedDecl {
     property: str
     value: str
-    priority: (u8, u32, u32, u32, u64)
+    priority: (u8, u32, u32, u32, u32, u64)
 }
 
 fn cascade_rank(important: bool, origin: u8) -> u8 {
@@ -942,12 +1285,35 @@ fn cascade_rank(important: bool, origin: u8) -> u8 {
     origin
 }
 
-fn priority_ge(a: (u8, u32, u32, u32, u64), b: (u8, u32, u32, u32, u64)) -> bool {
+fn cascade_layer_tier(important: bool, origin: u8, layer_name: str, layer_ranks: Map<str, u32>) -> u32 {
+    if origin != 1u8 {
+        return 0u32
+    }
+    let max_tier = 4294967295u32
+    if layer_name.is_empty() {
+        // Normal unlayered beats all layered normal; !important unlayered loses to all layered !important.
+        return if important { 0u32 } else { max_tier }
+    }
+    let r = match layer_ranks.lookup(layer_name) {
+        .Some(v) => v,
+        .None => 1u32,
+    }
+    if important {
+        // Earlier layer (smaller r) beats later layer (larger r) and unlayered (0).
+        if r >= max_tier { 1u32 } else { max_tier - r }
+    } else {
+        // Later layer (larger r) beats earlier layer (smaller r).
+        r
+    }
+}
+
+fn priority_ge(a: (u8, u32, u32, u32, u32, u64), b: (u8, u32, u32, u32, u32, u64)) -> bool {
     if a.0 != b.0 { return a.0 > b.0 }
     if a.1 != b.1 { return a.1 > b.1 }
     if a.2 != b.2 { return a.2 > b.2 }
     if a.3 != b.3 { return a.3 > b.3 }
-    a.4 >= b.4
+    if a.4 != b.4 { return a.4 > b.4 }
+    a.5 >= b.5
 }
 
 fn record_winner(mut winners: Map<str, MatchedDecl>, move decl: MatchedDecl) {
@@ -966,6 +1332,8 @@ fn collect_sheet_matches(
     root_elem_id: Option<u64>,
     sheet: Stylesheet,
     origin: u8,
+    target_pseudo: str,
+    layer_ranks: Map<str, u32>,
     order_in: u64,
     mut winners: Map<str, MatchedDecl>
 ) -> u64 {
@@ -973,7 +1341,19 @@ fn collect_sheet_matches(
     for rule in sheet.rules {
         let best_spec: Option<(u32, u32, u32)> = .None
         for sel in rule.selectors {
-            if matches_selector(doc, node_id, root_elem_id, sel) {
+            let (base_sel, pe_opt) = split_selector_pseudo_element(sel)
+            let matches_target = if target_pseudo.is_empty() {
+                pe_opt.is_none()
+            } else {
+                match pe_opt {
+                    .Some(pe) => pe == target_pseudo,
+                    .None => false,
+                }
+            }
+            if !matches_target {
+                continue
+            }
+            if matches_selector(doc, node_id, root_elem_id, base_sel) {
                 let sp = specificity(sel)
                 if best_spec is .Some(prev) {
                     best_spec = .Some(max_spec(prev, sp))
@@ -988,7 +1368,8 @@ fn collect_sheet_matches(
                 expand_declaration(raw_decl, mut expanded)
                 for d in expanded {
                     let rank = cascade_rank(d.important, origin)
-                    let prio = (rank, sp.0, sp.1, sp.2, order)
+                    let tier = cascade_layer_tier(d.important, origin, rule.layer, layer_ranks)
+                    let prio = (rank, tier, sp.0, sp.1, sp.2, order)
                     order = order + 1u64
                     record_winner(mut winners, MatchedDecl {
                         property: move d.property
@@ -1021,6 +1402,8 @@ fn apply_declaration(
                 "inline-block" => { style.display = .InlineBlock }
                 "flex" => { style.display = .Flex }
                 "inline-flex" => { style.display = .InlineFlex }
+                "grid" => { style.display = .Grid }
+                "inline-grid" => { style.display = .InlineGrid }
                 "none" => { style.display = .None }
                 "list-item" => { style.display = .ListItem }
                 "table" => { style.display = .Table }
@@ -1064,6 +1447,57 @@ fn apply_declaration(
             if parse_length_val(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(l) {
                 style.min_height = l
             }
+        }
+        "max-height" => {
+            if low == "none" {
+                style.max_height = Length.auto()
+            } else if parse_length_val(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(l) {
+                style.max_height = l
+            }
+        }
+        "top" => {
+            if parse_length_val(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(l) {
+                style.top = l
+            }
+        }
+        "right" => {
+            if parse_length_val(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(l) {
+                style.right = l
+            }
+        }
+        "bottom" => {
+            if parse_length_val(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(l) {
+                style.bottom = l
+            }
+        }
+        "left" => {
+            if parse_length_val(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(l) {
+                style.left = l
+            }
+        }
+        "z-index" => {
+            if low == "auto" {
+                style.z_index = .None
+            } else if parse_f64_opt(low) is .Some(v) {
+                style.z_index = .Some(v.to_i32())
+            }
+        }
+        "box-sizing" => {
+            if low == "border-box" {
+                style.box_sizing_border_box = true
+            } else if low == "content-box" {
+                style.box_sizing_border_box = false
+            }
+        }
+        "isolation" => {
+            if low == "isolate" {
+                style.isolation_isolate = true
+            } else if low == "auto" {
+                style.isolation_isolate = false
+            }
+        }
+        "content" => {
+            style.content = parse_content_value(val)
         }
         "margin-top" => {
             if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
@@ -1199,6 +1633,8 @@ fn apply_declaration(
                     style.font_size = max_f64(l.value, 0.0f64)
                 } else if l.unit is .Percent {
                     style.font_size = max_f64(parent_font_size * l.value / 100.0f64, 0.0f64)
+                } else if l.unit is .Calc {
+                    style.font_size = max_f64(l.value + parent_font_size * l.pct / 100.0f64, 0.0f64)
                 }
             }
         }
@@ -1292,9 +1728,71 @@ fn apply_declaration(
                 _ => {}
             }
         }
-        "gap" => {
+        "gap-base" => {
             if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
                 style.gap = max_f64(v, 0.0f64)
+            }
+        }
+        "row-gap" => {
+            if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.row_gap = max_f64(v, 0.0f64)
+            }
+        }
+        "column-gap" => {
+            if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.column_gap = max_f64(v, 0.0f64)
+            }
+        }
+        "grid-template-columns" => {
+            style.grid_template_columns = parse_grid_tracks(val, style.font_size, root_font_size, viewport_w, viewport_h)
+        }
+        "grid-template-rows" => {
+            style.grid_template_rows = parse_grid_tracks(val, style.font_size, root_font_size, viewport_w, viewport_h)
+        }
+        "grid-column" => {
+            let (s, e, sp) = parse_grid_placement(val)
+            style.grid_col_start = s
+            style.grid_col_end = e
+            style.grid_col_span = sp
+        }
+        "grid-column-start" => {
+            if parse_grid_span_u32(val) is .Some(sp) {
+                style.grid_col_span = sp
+            } else if parse_grid_line_i32(val) is .Some(v) {
+                style.grid_col_start = v
+            }
+        }
+        "grid-column-end" => {
+            if parse_grid_span_u32(val) is .Some(sp) {
+                style.grid_col_span = sp
+            } else if parse_grid_line_i32(val) is .Some(v) {
+                style.grid_col_end = v
+                if style.grid_col_start > 0i32 && v > style.grid_col_start {
+                    style.grid_col_span = (v - style.grid_col_start).to_u32()
+                }
+            }
+        }
+        "grid-row" => {
+            let (s, e, sp) = parse_grid_placement(val)
+            style.grid_row_start = s
+            style.grid_row_end = e
+            style.grid_row_span = sp
+        }
+        "grid-row-start" => {
+            if parse_grid_span_u32(val) is .Some(sp) {
+                style.grid_row_span = sp
+            } else if parse_grid_line_i32(val) is .Some(v) {
+                style.grid_row_start = v
+            }
+        }
+        "grid-row-end" => {
+            if parse_grid_span_u32(val) is .Some(sp) {
+                style.grid_row_span = sp
+            } else if parse_grid_line_i32(val) is .Some(v) {
+                style.grid_row_end = v
+                if style.grid_row_start > 0i32 && v > style.grid_row_start {
+                    style.grid_row_span = (v - style.grid_row_start).to_u32()
+                }
             }
         }
         "flex-grow" => {
@@ -1361,6 +1859,7 @@ fn resolve_node(
     root_elem_id: Option<u64>,
     ua_sheet: Stylesheet,
     author_sheets: Vec<Stylesheet>,
+    layer_ranks: Map<str, u32>,
     viewport_w: f64,
     viewport_h: f64,
     parent_style: ComputedStyle,
@@ -1376,7 +1875,7 @@ fn resolve_node(
         let children = doc.nodes[idx].children.clone()
         for cid in children {
             resolve_node(
-                doc, cid, root_elem_id, ua_sheet, author_sheets,
+                doc, cid, root_elem_id, ua_sheet, author_sheets, layer_ranks,
                 viewport_w, viewport_h, parent_style, parent_vars,
                 root_font_size, mut out
             )
@@ -1388,11 +1887,11 @@ fn resolve_node(
     let order = 0u64
 
     // 1. UA stylesheet (origin = 0)
-    order = collect_sheet_matches(doc, node_id, root_elem_id, ua_sheet, 0u8, order, mut winners)
+    order = collect_sheet_matches(doc, node_id, root_elem_id, ua_sheet, 0u8, "", layer_ranks, order, mut winners)
 
     // 2. Author stylesheets (origin = 1)
     for sheet in author_sheets {
-        order = collect_sheet_matches(doc, node_id, root_elem_id, sheet, 1u8, order, mut winners)
+        order = collect_sheet_matches(doc, node_id, root_elem_id, sheet, 1u8, "", layer_ranks, order, mut winners)
     }
 
     // 3. Inline style attribute (origin = 2)
@@ -1403,7 +1902,7 @@ fn resolve_node(
             expand_declaration(raw_decl, mut expanded)
             for d in expanded {
                 let rank = cascade_rank(d.important, 2u8)
-                let prio = (rank, 0u32, 0u32, 0u32, order)
+                let prio = (rank, 0u32, 0u32, 0u32, 0u32, order)
                 order = order + 1u64
                 record_winner(mut winners, MatchedDecl {
                     property: move d.property
@@ -1472,7 +1971,7 @@ fn resolve_node(
 
     for cid in children {
         resolve_node(
-            doc, cid, root_elem_id, ua_sheet, author_sheets,
+            doc, cid, root_elem_id, ua_sheet, author_sheets, layer_ranks,
             viewport_w, viewport_h, style_for_children, elem_vars,
             eff_root_fs, mut out
         )
@@ -1487,13 +1986,91 @@ pub fn resolve_styles(
 ) -> Map<u64, ComputedStyle> {
     let ua_sheet = default_ua_stylesheet()
     let root_elem_id = find_root_element_id(doc)
+    let layer_ranks = build_layer_rank_map(author_sheets)
     let out: Map<u64, ComputedStyle> = Map.new()
     let initial_style = ComputedStyle.default()
     let initial_vars: Map<str, str> = Map.new()
     resolve_node(
-        doc, doc.root, root_elem_id, ua_sheet, author_sheets,
+        doc, doc.root, root_elem_id, ua_sheet, author_sheets, layer_ranks,
         viewport_w, viewport_h, initial_style, initial_vars,
         16.0f64, mut out
     )
     out
+}
+
+fn resolve_pseudo_for_element(
+    doc: libhtml.Document,
+    node_id: u64,
+    root_elem_id: Option<u64>,
+    author_sheets: Vec<Stylesheet>,
+    layer_ranks: Map<str, u32>,
+    target_pseudo: str,
+    elem_style: ComputedStyle,
+    root_font_size: f64,
+    viewport_w: f64,
+    viewport_h: f64
+) -> Option<ComputedStyle> {
+    let winners: Map<str, MatchedDecl> = Map.new()
+    let order = 0u64
+    for sheet in author_sheets {
+        order = collect_sheet_matches(doc, node_id, root_elem_id, sheet, 1u8, target_pseudo, layer_ranks, order, mut winners)
+    }
+    if winners.len() == 0u64 {
+        return .None
+    }
+    let vars: Map<str, str> = Map.new()
+    winners.for_each { k, md =>
+        if k.starts_with("--") {
+            vars.insert(k.clone(), md.value.clone())
+        }
+    }
+    let style = ComputedStyle.inherit_from(elem_style)
+    if winners.get_view("font-size") is .Some(fs_md) {
+        let resolved_fs = resolve_var_expr(fs_md.value, vars, 0u32)
+        apply_declaration(mut style, "font-size", resolved_fs, elem_style.font_size, elem_style.font_weight, root_font_size, viewport_w, viewport_h)
+    }
+    winners.for_each { k, md =>
+        if k != "font-size" && !k.starts_with("--") {
+            let resolved = resolve_var_expr(md.value, vars, 0u32)
+            apply_declaration(mut style, k, resolved, elem_style.font_size, elem_style.font_weight, root_font_size, viewport_w, viewport_h)
+        }
+    }
+    .Some(move style)
+}
+
+pub fn resolve_pseudo_styles(
+    doc: libhtml.Document,
+    author_sheets: Vec<Stylesheet>,
+    parent_styles: Map<u64, ComputedStyle>,
+    viewport_w: f64,
+    viewport_h: f64
+) -> (Map<u64, ComputedStyle>, Map<u64, ComputedStyle>) {
+    let before_out: Map<u64, ComputedStyle> = Map.new()
+    let after_out: Map<u64, ComputedStyle> = Map.new()
+    let root_elem_id = find_root_element_id(doc)
+    let layer_ranks = build_layer_rank_map(author_sheets)
+    let root_fs = match root_elem_id {
+        .Some(rid) => match parent_styles.get_view(rid) {
+            .Some(rst) => rst.font_size,
+            .None => 16.0f64,
+        },
+        .None => 16.0f64,
+    }
+    for node in doc.nodes {
+        if !(node.kind is .Element) {
+            continue
+        }
+        let nid = node.id
+        let elem_style = match parent_styles.lookup(nid) {
+            .Some(st) => st,
+            .None => ComputedStyle.default(),
+        }
+        if resolve_pseudo_for_element(doc, nid, root_elem_id, author_sheets, layer_ranks, "before", elem_style, root_fs, viewport_w, viewport_h) is .Some(bst) {
+            before_out.insert(nid, move bst)
+        }
+        if resolve_pseudo_for_element(doc, nid, root_elem_id, author_sheets, layer_ranks, "after", elem_style, root_fs, viewport_w, viewport_h) is .Some(ast) {
+            after_out.insert(nid, move ast)
+        }
+    }
+    (move before_out, move after_out)
 }

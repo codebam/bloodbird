@@ -1,0 +1,379 @@
+namespace libcss;
+
+// CSS math function evaluator: calc(), min(), max(), clamp().
+// Reduces expressions to linear pairs (px, pct) so layout resolves % against container size.
+
+@derive(Copy)
+struct CalcVal {
+    px: f64
+    pct: f64
+    is_scalar: bool
+    valid: bool
+}
+
+fn calc_invalid() -> CalcVal {
+    CalcVal { px: 0.0f64, pct: 0.0f64, is_scalar: false, valid: false }
+}
+
+fn calc_px(v: f64) -> CalcVal {
+    CalcVal { px: v, pct: 0.0f64, is_scalar: false, valid: true }
+}
+
+fn calc_pct(v: f64) -> CalcVal {
+    CalcVal { px: 0.0f64, pct: v, is_scalar: false, valid: true }
+}
+
+fn calc_scalar(v: f64) -> CalcVal {
+    CalcVal { px: v, pct: 0.0f64, is_scalar: true, valid: true }
+}
+
+struct CalcState {
+    src: str
+    pos: u64
+    font_size: f64
+    root_font_size: f64
+    viewport_w: f64
+    viewport_h: f64
+}
+
+fn calc_skip_ws(mut st: CalcState) {
+    let n = st.src.len()
+    loop (i: u64 = st.pos) {
+        if i >= n {
+            st.pos = n
+            break
+        }
+        if !is_ascii_ws(st.src.byte(i)) {
+            st.pos = i
+            break
+        }
+        continue(i + 1u64)
+    }
+}
+
+fn calc_peek(st: CalcState) -> Option<u8> {
+    if st.pos < st.src.len() {
+        .Some(st.src.byte(st.pos))
+    } else {
+        .None
+    }
+}
+
+fn calc_cmp_val(a: CalcVal, basis: f64) -> f64 {
+    a.px + basis * a.pct / 100.0f64
+}
+
+fn calc_parse_expr(mut st: CalcState) -> CalcVal {
+    let left = calc_parse_term(mut st)
+    if !left.valid {
+        return left
+    }
+    loop (acc: CalcVal = left) {
+        calc_skip_ws(mut st)
+        let .Some(b) = calc_peek(st) else { break acc }
+        if b == 43u8 {
+            // +
+            st.pos = st.pos + 1u64
+            let rhs = calc_parse_term(mut st)
+            if !rhs.valid { break calc_invalid() }
+            if acc.is_scalar && rhs.is_scalar {
+                continue(calc_scalar(acc.px + rhs.px))
+            }
+            continue(CalcVal {
+                px: acc.px + rhs.px
+                pct: acc.pct + rhs.pct
+                is_scalar: false
+                valid: true
+            })
+        }
+        if b == 45u8 {
+            // -
+            st.pos = st.pos + 1u64
+            let rhs = calc_parse_term(mut st)
+            if !rhs.valid { break calc_invalid() }
+            if acc.is_scalar && rhs.is_scalar {
+                continue(calc_scalar(acc.px - rhs.px))
+            }
+            continue(CalcVal {
+                px: acc.px - rhs.px
+                pct: acc.pct - rhs.pct
+                is_scalar: false
+                valid: true
+            })
+        }
+        break acc
+    }
+}
+
+fn calc_parse_term(mut st: CalcState) -> CalcVal {
+    let left = calc_parse_factor(mut st)
+    if !left.valid {
+        return left
+    }
+    loop (acc: CalcVal = left) {
+        calc_skip_ws(mut st)
+        let .Some(b) = calc_peek(st) else { break acc }
+        if b == 42u8 {
+            // *
+            st.pos = st.pos + 1u64
+            let rhs = calc_parse_factor(mut st)
+            if !rhs.valid { break calc_invalid() }
+            if acc.is_scalar && rhs.is_scalar {
+                continue(calc_scalar(acc.px * rhs.px))
+            }
+            if acc.is_scalar {
+                continue(CalcVal {
+                    px: acc.px * rhs.px
+                    pct: acc.px * rhs.pct
+                    is_scalar: false
+                    valid: true
+                })
+            }
+            if rhs.is_scalar {
+                continue(CalcVal {
+                    px: acc.px * rhs.px
+                    pct: acc.pct * rhs.px
+                    is_scalar: false
+                    valid: true
+                })
+            }
+            break calc_invalid()
+        }
+        if b == 47u8 {
+            // /
+            st.pos = st.pos + 1u64
+            let rhs = calc_parse_factor(mut st)
+            if !rhs.valid || !rhs.is_scalar || abs_f64(rhs.px) < 0.0000001f64 {
+                break calc_invalid()
+            }
+            if acc.is_scalar {
+                continue(calc_scalar(acc.px / rhs.px))
+            }
+            continue(CalcVal {
+                px: acc.px / rhs.px
+                pct: acc.pct / rhs.px
+                is_scalar: false
+                valid: true
+            })
+        }
+        break acc
+    }
+}
+
+fn calc_parse_func_args(mut st: CalcState) -> Vec<CalcVal> {
+    let args: Vec<CalcVal> = Vec.new()
+    calc_skip_ws(mut st)
+    if calc_peek(st) == .Some(41u8) {
+        st.pos = st.pos + 1u64
+        return args
+    }
+    loop (done: bool = false) {
+        if done { break }
+        let v = calc_parse_expr(mut st)
+        if !v.valid {
+            return Vec.new()
+        }
+        args.push(v)
+        calc_skip_ws(mut st)
+        let .Some(b) = calc_peek(st) else {
+            return Vec.new()
+        }
+        if b == 44u8 {
+            st.pos = st.pos + 1u64
+            continue(false)
+        }
+        if b == 41u8 {
+            st.pos = st.pos + 1u64
+            continue(true)
+        }
+        return Vec.new()
+    }
+    args
+}
+
+fn calc_parse_factor(mut st: CalcState) -> CalcVal {
+    calc_skip_ws(mut st)
+    let .Some(b) = calc_peek(st) else {
+        return calc_invalid()
+    }
+    if b == 43u8 {
+        st.pos = st.pos + 1u64
+        return calc_parse_factor(mut st)
+    }
+    if b == 45u8 {
+        st.pos = st.pos + 1u64
+        let v = calc_parse_factor(mut st)
+        if !v.valid { return v }
+        return CalcVal {
+            px: 0.0f64 - v.px
+            pct: 0.0f64 - v.pct
+            is_scalar: v.is_scalar
+            valid: true
+        }
+    }
+    if b == 40u8 {
+        st.pos = st.pos + 1u64
+        let v = calc_parse_expr(mut st)
+        calc_skip_ws(mut st)
+        if calc_peek(st) != .Some(41u8) {
+            return calc_invalid()
+        }
+        st.pos = st.pos + 1u64
+        return v
+    }
+    // Check math functions: calc(, min(, max(, clamp(
+    if is_ascii_alpha(b) {
+        let start = st.pos
+        let end = loop (i: u64 = start) {
+            if i >= st.src.len() { break st.src.len() }
+            if !is_ident_char(st.src.byte(i)) { break i }
+            continue(i + 1u64)
+        }
+        let name = ascii_lower(substr_safe(st.src, start, end))
+        if end < st.src.len() && st.src.byte(end) == 40u8 {
+            st.pos = end + 1u64
+            if name == "calc" {
+                let v = calc_parse_expr(mut st)
+                calc_skip_ws(mut st)
+                if calc_peek(st) != .Some(41u8) {
+                    return calc_invalid()
+                }
+                st.pos = st.pos + 1u64
+                return v
+            }
+            if name == "min" {
+                let args = calc_parse_func_args(mut st)
+                if args.is_empty() { return calc_invalid() }
+                let best = args[0u64]
+                let best_v = calc_cmp_val(best, st.viewport_w)
+                for idx in 1..args.len() {
+                    let av = calc_cmp_val(args[idx], st.viewport_w)
+                    if av < best_v {
+                        best = args[idx]
+                        best_v = av
+                    }
+                }
+                return best
+            }
+            if name == "max" {
+                let args = calc_parse_func_args(mut st)
+                if args.is_empty() { return calc_invalid() }
+                let best = args[0u64]
+                let best_v = calc_cmp_val(best, st.viewport_w)
+                for idx in 1..args.len() {
+                    let av = calc_cmp_val(args[idx], st.viewport_w)
+                    if av > best_v {
+                        best = args[idx]
+                        best_v = av
+                    }
+                }
+                return best
+            }
+            if name == "clamp" {
+                let args = calc_parse_func_args(mut st)
+                if args.len() != 3u64 { return calc_invalid() }
+                let lo = args[0u64]
+                let mid = args[1u64]
+                let hi = args[2u64]
+                let lo_v = calc_cmp_val(lo, st.viewport_w)
+                let mid_v = calc_cmp_val(mid, st.viewport_w)
+                let hi_v = calc_cmp_val(hi, st.viewport_w)
+                // CSS clamp(MIN, VAL, MAX) = max(MIN, min(VAL, MAX))
+                if mid_v > hi_v {
+                    if lo_v > hi_v { return lo }
+                    return hi
+                }
+                if mid_v < lo_v { return lo }
+                return mid
+            }
+        }
+        return calc_invalid()
+    }
+    // Parse number + optional unit
+    if is_ascii_digit(b) || b == 46u8 {
+        let start = st.pos
+        let num_end = loop (i: u64 = start, seen_dot: bool = false) {
+            if i >= st.src.len() { break st.src.len() }
+            let ch = st.src.byte(i)
+            if is_ascii_digit(ch) {
+                continue(i + 1u64, seen_dot)
+            }
+            if ch == 46u8 && !seen_dot {
+                continue(i + 1u64, true)
+            }
+            break i
+        }
+        let num_str = substr_safe(st.src, start, num_end)
+        let .Some(num) = parse_f64_opt(num_str) else {
+            return calc_invalid()
+        }
+        st.pos = num_end
+        if st.pos < st.src.len() && st.src.byte(st.pos) == 37u8 {
+            st.pos = st.pos + 1u64
+            return calc_pct(num)
+        }
+        // Optional ASCII unit letters
+        let u_start = st.pos
+        let u_end = loop (i: u64 = u_start) {
+            if i >= st.src.len() { break st.src.len() }
+            if !is_ascii_alpha(st.src.byte(i)) { break i }
+            continue(i + 1u64)
+        }
+        if u_end > u_start {
+            let unit = ascii_lower(substr_safe(st.src, u_start, u_end))
+            st.pos = u_end
+            if unit == "px" { return calc_px(num) }
+            if unit == "rem" { return calc_px(num * st.root_font_size) }
+            if unit == "em" { return calc_px(num * st.font_size) }
+            if unit == "vw" { return calc_px(num * st.viewport_w / 100.0f64) }
+            if unit == "vh" { return calc_px(num * st.viewport_h / 100.0f64) }
+            if unit == "pt" { return calc_px(num * 4.0f64 / 3.0f64) }
+            return calc_invalid()
+        }
+        return calc_scalar(num)
+    }
+    calc_invalid()
+}
+
+pub fn is_math_func(raw: str) -> bool {
+    let low = ascii_lower(trim_ascii(raw))
+    low.starts_with("calc(") || low.starts_with("min(") || low.starts_with("max(") || low.starts_with("clamp(")
+}
+
+pub fn parse_math_length(
+    raw: str,
+    font_size: f64,
+    root_font_size: f64,
+    viewport_w: f64,
+    viewport_h: f64
+) -> Option<Length> {
+    let s = trim_ascii(raw)
+    if !is_math_func(s) {
+        return .None
+    }
+    let st = CalcState {
+        src: s
+        pos: 0u64
+        font_size
+        root_font_size
+        viewport_w
+        viewport_h
+    }
+    let v = calc_parse_expr(mut st)
+    if !v.valid {
+        return .None
+    }
+    calc_skip_ws(mut st)
+    if st.pos < st.src.len() {
+        return .None
+    }
+    let has_px = abs_f64(v.px) >= 0.000001f64
+    let has_pct = abs_f64(v.pct) >= 0.000001f64
+    if has_pct && has_px {
+        return .Some(Length.calc(v.px, v.pct))
+    }
+    if has_pct {
+        return .Some(Length.percent(v.pct))
+    }
+    .Some(Length.px(v.px))
+}

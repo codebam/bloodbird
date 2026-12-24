@@ -236,3 +236,216 @@ test "var chaining shorthands pseudos and important precedence" {
     // 2em at 16px = 32px
     assert abs_f64(s_d.padding.top - 32.0f64) < 0.01f64
 }
+
+test "cascade layers normal and important precedence and nesting" {
+    let nodes: Vec<libhtml.DomNode> = Vec.new()
+    nodes.push(make_doc_node(0u64, [1u64]))
+    nodes.push(make_elem(1u64, "html", Vec.new(), .Some(0u64), [2u64]))
+    nodes.push(make_elem(2u64, "body", Vec.new(), .Some(1u64), [3u64, 4u64, 5u64, 6u64]))
+    nodes.push(make_elem(3u64, "div", [attr("class", "a")], .Some(2u64), Vec.new()))
+    nodes.push(make_elem(4u64, "div", [attr("class", "b")], .Some(2u64), Vec.new()))
+    nodes.push(make_elem(5u64, "div", [attr("class", "c")], .Some(2u64), Vec.new()))
+    nodes.push(make_elem(6u64, "div", [attr("class", "d")], .Some(2u64), Vec.new()))
+
+    let doc = libhtml.Document {
+        nodes: move nodes
+        root: 0u64
+        doctype: "html"
+        quirks_mode: false
+    }
+
+    let css = "
+    @layer base, theme, utils;
+    @layer theme {
+        .a { color: #00ff00; }
+        .b { color: #00ff00; }
+        .c { color: #00ff00 !important; }
+    }
+    @layer base {
+        .a { color: #ff0000; }
+        .c { color: #ff0000 !important; }
+        .d { color: #111111; }
+    }
+    @layer base.sub {
+        .d { color: #999999; }
+    }
+    @layer {
+        .a { color: #0000ff; }
+    }
+    .b { color: #123456; }
+    .c { color: #ffffff !important; }
+    "
+    let sheet = parse_stylesheet(css)
+    let sheets: Vec<libcss.Stylesheet> = Vec.new()
+    sheets.push(move sheet)
+    let styles = resolve_styles(doc, sheets, 1000.0f64, 600.0f64)
+
+    // .a: anonymous @layer declared after theme -> blue beats theme green and base red
+    let .Some(sa) = styles.get_view(3u64) else { assert false; return }
+    assert sa.color == Color.rgb(0u8, 0u8, 255u8)
+
+    // .b: unlayered normal beats layered normal -> #123456
+    let .Some(sb) = styles.get_view(4u64) else { assert false; return }
+    assert sb.color == Color.rgb(0x12u8, 0x34u8, 0x56u8)
+
+    // .c: !important reverses layer order -> earlier layer base (#ff0000) beats theme and unlayered
+    let .Some(sc) = styles.get_view(5u64) else { assert false; return }
+    assert sc.color == Color.rgb(255u8, 0u8, 0u8)
+
+    // .d: parent layer base beats sublayer base.sub for normal declarations -> #111111
+    let .Some(sd) = styles.get_view(6u64) else { assert false; return }
+    assert sd.color == Color.rgb(0x11u8, 0x11u8, 0x11u8)
+}
+
+test "calc min max clamp math functions" {
+    let nodes: Vec<libhtml.DomNode> = Vec.new()
+    nodes.push(make_doc_node(0u64, [1u64]))
+    nodes.push(make_elem(1u64, "html", Vec.new(), .Some(0u64), [2u64]))
+    nodes.push(make_elem(2u64, "body", Vec.new(), .Some(1u64), [3u64, 4u64, 5u64]))
+    nodes.push(make_elem(3u64, "div", [attr("class", "mix")], .Some(2u64), Vec.new()))
+    nodes.push(make_elem(4u64, "div", [attr("class", "pure")], .Some(2u64), Vec.new()))
+    nodes.push(make_elem(5u64, "div", [attr("class", "fns")], .Some(2u64), Vec.new()))
+
+    let doc = libhtml.Document {
+        nodes: move nodes
+        root: 0u64
+        doctype: "html"
+        quirks_mode: false
+    }
+
+    let css = "
+    :root { font-size: 16px; }
+    .mix { width: calc(50% - 20px); height: calc((100% + 40px) / 2); }
+    .pure { width: calc(10px + 2 * 15px + calc(1rem + 4px)); padding-left: calc(10vw - 20px); font-size: calc(100% + 4px); }
+    .fns { width: min(300px, 50vw); min-width: max(80px, 5vw); max-width: clamp(100px, 25vw, 400px); }
+    "
+    let sheet = parse_stylesheet_for_viewport(css, 1000.0f64, 600.0f64, false)
+    let sheets: Vec<libcss.Stylesheet> = Vec.new()
+    sheets.push(move sheet)
+    let styles = resolve_styles(doc, sheets, 1000.0f64, 600.0f64)
+
+    let .Some(sm) = styles.get_view(3u64) else { assert false; return }
+    assert sm.width.unit == .Calc
+    assert abs_f64(sm.width.pct - 50.0f64) < 0.01f64
+    assert abs_f64(sm.width.value - (-20.0f64)) < 0.01f64
+    assert sm.height.unit == .Calc
+    assert abs_f64(sm.height.pct - 50.0f64) < 0.01f64
+    assert abs_f64(sm.height.value - 20.0f64) < 0.01f64
+
+    let .Some(sp) = styles.get_view(4u64) else { assert false; return }
+    assert Length.eq(sp.width, Length.px(60.0f64))
+    assert abs_f64(sp.padding.left - 80.0f64) < 0.01f64
+    assert abs_f64(sp.font_size - 20.0f64) < 0.01f64
+
+    let .Some(sf) = styles.get_view(5u64) else { assert false; return }
+    assert Length.eq(sf.width, Length.px(300.0f64))
+    assert Length.eq(sf.min_width, Length.px(80.0f64))
+    assert Length.eq(sf.max_width, Length.px(250.0f64))
+}
+
+test "grid tracks placement gaps and display grid" {
+    let nodes: Vec<libhtml.DomNode> = Vec.new()
+    nodes.push(make_doc_node(0u64, [1u64]))
+    nodes.push(make_elem(1u64, "html", Vec.new(), .Some(0u64), [2u64]))
+    nodes.push(make_elem(2u64, "body", Vec.new(), .Some(1u64), [3u64]))
+    nodes.push(make_elem(3u64, "div", [attr("class", "g")], .Some(2u64), [4u64, 5u64]))
+    nodes.push(make_elem(4u64, "div", [attr("class", "i1")], .Some(3u64), Vec.new()))
+    nodes.push(make_elem(5u64, "div", [attr("class", "i2")], .Some(3u64), Vec.new()))
+
+    let doc = libhtml.Document {
+        nodes: move nodes
+        root: 0u64
+        doctype: "html"
+        quirks_mode: false
+    }
+
+    let css = "
+    .g { display: grid; grid-template-columns: 100px repeat(2, 1fr) minmax(80px, 2fr); grid-template-rows: 50px auto; gap: 10px 20px; }
+    .i1 { grid-column: 1 / 3; grid-row: 2; }
+    .i2 { grid-column: span 2; grid-row: 1 / span 2; }
+    "
+    let sheet = parse_stylesheet(css)
+    let sheets: Vec<libcss.Stylesheet> = Vec.new()
+    sheets.push(move sheet)
+    let styles = resolve_styles(doc, sheets, 1000.0f64, 600.0f64)
+
+    let .Some(sg) = styles.get_view(3u64) else { assert false; return }
+    assert sg.display == .Grid
+    assert sg.grid_template_columns.len() == 4u64
+    assert sg.grid_template_columns[0u64].kind == .Px
+    assert abs_f64(sg.grid_template_columns[0u64].value - 100.0f64) < 0.01f64
+    assert sg.grid_template_columns[1u64].kind == .Fr
+    assert sg.grid_template_columns[2u64].kind == .Fr
+    assert sg.grid_template_columns[3u64].kind == .MinMax
+    assert sg.grid_template_columns[3u64].min_kind == .Px
+    assert abs_f64(sg.grid_template_columns[3u64].min_value - 80.0f64) < 0.01f64
+    assert sg.grid_template_columns[3u64].max_kind == .Fr
+    assert abs_f64(sg.grid_template_columns[3u64].max_value - 2.0f64) < 0.01f64
+    assert sg.grid_template_rows.len() == 2u64
+    assert abs_f64(sg.row_gap - 10.0f64) < 0.01f64
+    assert abs_f64(sg.column_gap - 20.0f64) < 0.01f64
+
+    let .Some(si1) = styles.get_view(4u64) else { assert false; return }
+    assert si1.grid_col_start == 1i32
+    assert si1.grid_col_end == 3i32
+    assert si1.grid_col_span == 2u32
+    assert si1.grid_row_start == 2i32
+
+    let .Some(si2) = styles.get_view(5u64) else { assert false; return }
+    assert si2.grid_col_span == 2u32
+    assert si2.grid_row_start == 1i32
+    assert si2.grid_row_span == 2u32
+}
+
+test "pseudo elements before and after and supports and positioning" {
+    let nodes: Vec<libhtml.DomNode> = Vec.new()
+    nodes.push(make_doc_node(0u64, [1u64]))
+    nodes.push(make_elem(1u64, "html", Vec.new(), .Some(0u64), [2u64]))
+    nodes.push(make_elem(2u64, "body", Vec.new(), .Some(1u64), [3u64]))
+    nodes.push(make_elem(3u64, "div", [attr("class", "badge")], .Some(2u64), Vec.new()))
+
+    let doc = libhtml.Document {
+        nodes: move nodes
+        root: 0u64
+        doctype: "html"
+        quirks_mode: false
+    }
+
+    let css = "
+    .badge { position: relative; z-index: 42; top: 10px; left: 20px; box-sizing: border-box; isolation: isolate; }
+    .badge::before { content: \">> \"; color: #ff0000; }
+    .badge:after { content: \" <<\"; color: #0000ff; }
+    @supports (display: grid) and (not (unknown-prop: 1)) {
+        .badge { opacity: 0.75; }
+    }
+    @supports (display: imaginary-layout) or (fake-prop: yes) {
+        .badge { opacity: 0.1; }
+    }
+    @supports not (fake-prop: yes) {
+        .badge { border-radius: 6px; }
+    }
+    "
+    let sheet = parse_stylesheet(css)
+    let sheets: Vec<libcss.Stylesheet> = Vec.new()
+    sheets.push(sheet.clone())
+    let styles = resolve_styles(doc, sheets, 800.0f64, 600.0f64)
+    let (before_st, after_st) = resolve_pseudo_styles(doc, sheets, styles, 800.0f64, 600.0f64)
+
+    let .Some(sb) = styles.get_view(3u64) else { assert false; return }
+    assert sb.position == .Relative
+    assert sb.z_index == .Some(42i32)
+    assert Length.eq(sb.top, Length.px(10.0f64))
+    assert Length.eq(sb.left, Length.px(20.0f64))
+    assert sb.box_sizing_border_box == true
+    assert sb.isolation_isolate == true
+    assert abs_f64(sb.opacity - 0.75f64) < 0.01f64
+    assert abs_f64(sb.border_radius - 6.0f64) < 0.01f64
+
+    let .Some(bef) = before_st.get_view(3u64) else { assert false; return }
+    assert bef.content == .Some(">> ")
+    assert bef.color == Color.rgb(255u8, 0u8, 0u8)
+
+    let .Some(aft) = after_st.get_view(3u64) else { assert false; return }
+    assert aft.content == .Some(" <<")
+    assert aft.color == Color.rgb(0u8, 0u8, 255u8)
+}

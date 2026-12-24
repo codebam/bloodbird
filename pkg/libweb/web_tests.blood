@@ -42,3 +42,189 @@ test "render_png emits valid PNG file" {
         assert bytes[3] == 71u8
     }
 }
+
+fn find_box_by_text(b: LayoutBox, needle: str) -> Option<LayoutBox> {
+    if b.kind != .TextRun {
+        let i = 0u64
+        while i < b.children.len() {
+            if b.children[i].kind == .TextRun && b.children[i].text == needle {
+                return .Some(b.clone())
+            }
+            if find_box_by_text(b.children[i], needle) is .Some(found) {
+                return .Some(move found)
+            }
+            i = i + 1u64
+        }
+    }
+    .None
+}
+
+fn find_box_by_tag(b: LayoutBox, tag: str) -> Option<LayoutBox> {
+    if b.tag == tag {
+        return .Some(b.clone())
+    }
+    let i = 0u64
+    while i < b.children.len() {
+        if find_box_by_tag(b.children[i], tag) is .Some(found) {
+            return .Some(move found)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn approx(a: f64, b: f64) -> bool {
+    let d = a - b
+    let ad = if d < 0.0 { 0.0 - d } else { d }
+    ad < 0.5
+}
+
+test "css grid 1fr 2fr repeat spanning and gaps" {
+    let html = "<html><head><style>
+        body { margin: 0; padding: 0; }
+        .g1 { display: grid; width: 320px; grid-template-columns: 1fr 2fr; column-gap: 20px; row-gap: 10px; }
+        .g2 { display: grid; width: 320px; grid-template-columns: repeat(3, 1fr); column-gap: 10px; row-gap: 10px; }
+        .span2 { grid-column: 1 / 3; }
+    </style></head><body>
+        <div class=\"g1\">
+            <div>A</div>
+            <div>B</div>
+        </div>
+        <div class=\"g2\">
+            <div class=\"span2\">S</div>
+            <div>X</div>
+            <div>Y</div>
+        </div>
+    </body></html>"
+    let p = Page.load_html("about:grid", html, 800.0, 600.0)
+    let .Some(ba) = find_box_by_text(p.layout, "A") else { assert false; return }
+    let .Some(bb) = find_box_by_text(p.layout, "B") else { assert false; return }
+    // inner width = 320 - 20 gap = 300 -> 1fr = 100, 2fr = 200
+    assert approx(ba.border_box.w, 100.0)
+    assert approx(bb.border_box.w, 200.0)
+    assert approx(bb.border_box.x, 120.0)
+
+    let .Some(bs) = find_box_by_text(p.layout, "S") else { assert false; return }
+    let .Some(bx) = find_box_by_text(p.layout, "X") else { assert false; return }
+    let .Some(by) = find_box_by_text(p.layout, "Y") else { assert false; return }
+    // g2: 320 - 20 = 300 -> 100 each; S spans cols 1..3 = 100 + 10 + 100 = 210
+    assert approx(bs.border_box.w, 210.0)
+    assert approx(bx.border_box.w, 100.0)
+    assert approx(bx.border_box.x, 220.0)
+    // Y wraps to row 2, col 1
+    assert approx(by.border_box.x, 0.0)
+    assert by.border_box.y > bs.border_box.y
+}
+
+test "calc width and box sizing border box" {
+    let html = "<html><head><style>
+        body { margin: 0; padding: 0; }
+        .wrap { width: 400px; }
+        .calcbox { width: calc(50% - 20px); height: 40px; }
+        .bbox { box-sizing: border-box; width: 200px; height: 100px; padding: 20px; border: 5px solid #000; }
+        .cbox { box-sizing: content-box; width: 200px; height: 100px; padding: 20px; border: 5px solid #000; }
+    </style></head><body>
+        <div class=\"wrap\">
+            <div class=\"calcbox\">C</div>
+            <div class=\"bbox\">BB</div>
+            <div class=\"cbox\">CB</div>
+        </div>
+    </body></html>"
+    let p = Page.load_html("about:calc", html, 800.0, 600.0)
+    let .Some(bc) = find_box_by_text(p.layout, "C") else { assert false; return }
+    // 50% of 400 - 20 = 180
+    assert approx(bc.border_box.w, 180.0)
+
+    let .Some(b_bb) = find_box_by_text(p.layout, "BB") else { assert false; return }
+    // border-box: outer border_box is 200x100, content_box is 150x50
+    assert approx(b_bb.border_box.w, 200.0)
+    assert approx(b_bb.border_box.h, 100.0)
+    assert approx(b_bb.content_box.w, 150.0)
+    assert approx(b_bb.content_box.h, 50.0)
+
+    let .Some(b_cb) = find_box_by_text(p.layout, "CB") else { assert false; return }
+    // content-box: content_box is 200x100, border_box is 250x150
+    assert approx(b_cb.content_box.w, 200.0)
+    assert approx(b_cb.content_box.h, 100.0)
+    assert approx(b_cb.border_box.w, 250.0)
+    assert approx(b_cb.border_box.h, 150.0)
+}
+
+test "before and after pseudo elements generate boxes and text" {
+    let html = "<html><head><style>
+        body { margin: 0; padding: 0; }
+        .msg::before { content: \"START:\"; color: #ff0000; }
+        .msg::after { content: \":END\"; color: #0000ff; }
+    </style></head><body><div class=\"msg\">MID</div></body></html>"
+    let p = Page.load_html("about:pseudo", html, 400.0, 200.0)
+    let txt = p.dump_text()
+    assert txt.contains("START:")
+    assert txt.contains("MID")
+    assert txt.contains(":END")
+    assert find_box_by_tag(p.layout, "::before").is_some()
+    assert find_box_by_tag(p.layout, "::after").is_some()
+}
+
+test "position relative and absolute layout" {
+    let html = "<html><head><style>
+        body { margin: 0; padding: 0; }
+        .rel { position: relative; top: 15px; left: 25px; width: 100px; height: 40px; }
+        .sib { width: 100px; height: 40px; }
+        .container { position: relative; width: 300px; height: 200px; padding: 10px; border: 2px solid #000; }
+        .abs { position: absolute; top: 30px; left: 40px; width: 50px; height: 50px; }
+    </style></head><body>
+        <div class=\"rel\">R</div>
+        <div class=\"sib\">S</div>
+        <div class=\"container\"><div class=\"abs\">ABS</div></div>
+    </body></html>"
+    let p = Page.load_html("about:pos", html, 800.0, 600.0)
+    let .Some(br) = find_box_by_text(p.layout, "R") else { assert false; return }
+    let .Some(bs) = find_box_by_text(p.layout, "S") else { assert false; return }
+    // .rel shifted by (+25, +15), sibling still at y=40 (unaffected!)
+    assert approx(br.border_box.x, 25.0)
+    assert approx(br.border_box.y, 15.0)
+    assert approx(bs.border_box.x, 0.0)
+    assert approx(bs.border_box.y, 40.0)
+
+    let .Some(babs) = find_box_by_text(p.layout, "ABS") else { assert false; return }
+    // .container starts at y=80, border-top=2, border-left=2 -> padding_box at (2, 82)
+    // .abs at (2+40, 82+30) = (42, 112)
+    assert approx(babs.border_box.x, 42.0)
+    assert approx(babs.border_box.y, 112.0)
+}
+
+test "z index stacking order verified on framebuffer pixels" {
+    let html = "<html><head><style>
+        body { margin: 0; padding: 0; background-color: #ffffff; }
+        .stage { position: relative; width: 200px; height: 200px; isolation: isolate; }
+        .neg { position: absolute; top: 0; left: 0; width: 100px; height: 100px; background-color: #0000ff; z-index: -1; }
+        .flow { width: 80px; height: 80px; background-color: #00ff00; }
+        .mid { position: absolute; top: 10px; left: 10px; width: 60px; height: 60px; background-color: #ffff00; z-index: 1; }
+        .top { position: absolute; top: 20px; left: 20px; width: 40px; height: 40px; background-color: #ff0000; z-index: 10; }
+    </style></head><body>
+        <div class=\"stage\">
+            <div class=\"top\"></div>
+            <div class=\"mid\"></div>
+            <div class=\"flow\"></div>
+            <div class=\"neg\"></div>
+        </div>
+    </body></html>"
+    let p = Page.load_html("about:z", html, 200.0, 200.0)
+    let fb = p.render_framebuffer()
+
+    // (90, 90): only .neg (blue) covers it
+    let p_neg = fb.get_pixel(90i32, 90i32)
+    assert p_neg.r == 0u8 && p_neg.g == 0u8 && p_neg.b == 255u8
+
+    // (5, 5): .flow (green) beats .neg (blue)
+    let p_flow = fb.get_pixel(5i32, 5i32)
+    assert p_flow.r == 0u8 && p_flow.g == 255u8 && p_flow.b == 0u8
+
+    // (15, 15): .mid (yellow, z=1) beats .flow (green)
+    let p_mid = fb.get_pixel(15i32, 15i32)
+    assert p_mid.r == 255u8 && p_mid.g == 255u8 && p_mid.b == 0u8
+
+    // (30, 30): .top (red, z=10) beats .mid (yellow, z=1) even though listed earlier in DOM
+    let p_top = fb.get_pixel(30i32, 30i32)
+    assert p_top.r == 255u8 && p_top.g == 0u8 && p_top.b == 0u8
+}

@@ -5,11 +5,93 @@ fn to_gfx_color(c: libcss.Color) -> libgfx.Rgba {
     libgfx.Rgba { r: c.r, g: c.g, b: c.b, a: c.a }
 }
 
-pub fn paint_layout_tree(root: LayoutBox, mut dl: libgfx.DisplayList) {
-    paint_box(root, mut dl)
+pub fn establishes_stacking_context(st: libcss.ComputedStyle) -> bool {
+    (st.position != .Static && st.z_index.is_some())
+        || st.opacity < 0.9999
+        || st.isolation_isolate
 }
 
-fn paint_box(b: LayoutBox, mut dl: libgfx.DisplayList) {
+fn effective_z_index(st: libcss.ComputedStyle) -> i32 {
+    match st.z_index {
+        .Some(z) => z,
+        .None => 0i32,
+    }
+}
+
+fn is_positioned_or_sc(st: libcss.ComputedStyle) -> bool {
+    st.position != .Static || establishes_stacking_context(st)
+}
+
+@derive(Copy)
+struct StackEntry {
+    z: i32
+    order: u64
+    box_id: u64
+}
+
+fn sort_stack_entries(mut entries: Vec<StackEntry>) {
+    let n = entries.len()
+    let i = 1u64
+    while i < n {
+        let key = entries[i]
+        let j = i
+        while j > 0u64 && (entries[j - 1u64].z > key.z || (entries[j - 1u64].z == key.z && entries[j - 1u64].order > key.order)) {
+            entries[j] = entries[j - 1u64]
+            j = j - 1u64
+        }
+        entries[j] = key
+        i = i + 1u64
+    }
+}
+
+fn collect_stack_entries(
+    b: LayoutBox,
+    is_root: bool,
+    mut neg: Vec<StackEntry>,
+    mut zero: Vec<StackEntry>,
+    mut pos: Vec<StackEntry>,
+    mut order: u64,
+) {
+    if !is_root && is_positioned_or_sc(b.style) {
+        let z = effective_z_index(b.style)
+        let entry = StackEntry { z, order, box_id: b.id }
+        order = order + 1u64
+        if z < 0i32 && establishes_stacking_context(b.style) {
+            neg.push(entry)
+        } else if z > 0i32 && establishes_stacking_context(b.style) {
+            pos.push(entry)
+        } else {
+            zero.push(entry)
+        }
+        return
+    }
+    let i = 0u64
+    while i < b.children.len() {
+        collect_stack_entries(b.children[i], false, mut neg, mut zero, mut pos, mut order)
+        i = i + 1u64
+    }
+}
+
+fn paint_stack_entry_by_id(b: LayoutBox, target_id: u64, mut dl: libgfx.DisplayList) -> bool {
+    if b.id == target_id {
+        paint_stacking_context(b, mut dl)
+        return true
+    }
+    let i = 0u64
+    while i < b.children.len() {
+        if paint_stack_entry_by_id(b.children[i], target_id, mut dl) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn paint_layout_tree(root: LayoutBox, mut dl: libgfx.DisplayList) {
+    paint_stacking_context(root, mut dl)
+}
+
+fn paint_box_self(b: LayoutBox, mut dl: libgfx.DisplayList) -> bool {
     let bb = b.border_box
     let cb = b.content_box
     let st = b.style
@@ -47,7 +129,7 @@ fn paint_box(b: LayoutBox, mut dl: libgfx.DisplayList) {
     if b.kind == .Hr {
         let line_color = if st.border_color.a > 0u8 { to_gfx_color(st.border_color) } else { libgfx.Rgba.rgb(120u8, 128u8, 138u8) }
         dl.push(.DrawLine { x1: bb.x, y1: bb.y + 1.0, x2: bb.x + bb.w, y2: bb.y + 1.0, color: line_color, thickness: 1.0 })
-        return
+        return true
     }
 
     if b.kind == .ListItem {
@@ -77,7 +159,7 @@ fn paint_box(b: LayoutBox, mut dl: libgfx.DisplayList) {
                 })
             }
         }
-        return
+        return true
     }
 
     if b.kind == .Input {
@@ -95,7 +177,7 @@ fn paint_box(b: LayoutBox, mut dl: libgfx.DisplayList) {
                 underline: false,
             })
         }
-        return
+        return true
     }
 
     if b.kind == .TextRun {
@@ -124,12 +206,67 @@ fn paint_box(b: LayoutBox, mut dl: libgfx.DisplayList) {
             })
             ly = ly + lh
         }
+        return true
+    }
+
+    false
+}
+
+fn paint_in_flow_only(b: LayoutBox, is_root: bool, mut dl: libgfx.DisplayList) {
+    if !is_root && is_positioned_or_sc(b.style) {
+        return
+    }
+    if !is_root {
+        let is_leaf = paint_box_self(b, mut dl)
+        if is_leaf {
+            return
+        }
+    }
+    let i = 0u64
+    while i < b.children.len() {
+        paint_in_flow_only(b.children[i], false, mut dl)
+        i = i + 1u64
+    }
+}
+
+fn paint_stacking_context(root: LayoutBox, mut dl: libgfx.DisplayList) {
+    // 1. Background and borders of the stacking context root itself
+    let is_leaf = paint_box_self(root, mut dl)
+    if is_leaf {
         return
     }
 
+    // Collect descendant positioned boxes / child stacking contexts
+    let neg: Vec<StackEntry> = []
+    let zero: Vec<StackEntry> = []
+    let pos: Vec<StackEntry> = []
+    let order = 0u64
+    collect_stack_entries(root, true, mut neg, mut zero, mut pos, mut order)
+
+    sort_stack_entries(mut neg)
+    sort_stack_entries(mut pos)
+
+    // 2. Negative z-index stacking contexts (ascending: e.g. -10 before -1)
     let i = 0u64
-    while i < b.children.len() {
-        paint_box(b.children[i], mut dl)
+    while i < neg.len() {
+        let _ok = paint_stack_entry_by_id(root, neg[i].box_id, mut dl)
+        i = i + 1u64
+    }
+
+    // 3. In-flow non-positioned descendants
+    paint_in_flow_only(root, true, mut dl)
+
+    // 4. Positioned / z-index: 0 / auto stacking contexts (tree order)
+    i = 0u64
+    while i < zero.len() {
+        let _ok = paint_stack_entry_by_id(root, zero[i].box_id, mut dl)
+        i = i + 1u64
+    }
+
+    // 5. Positive z-index stacking contexts (ascending: e.g. 1 before 10)
+    i = 0u64
+    while i < pos.len() {
+        let _ok = paint_stack_entry_by_id(root, pos[i].box_id, mut dl)
         i = i + 1u64
     }
 }
@@ -194,7 +331,7 @@ fn dump_text_node(b: LayoutBox, mut out: std.bytes.Bytes) {
         out.push_str("[img: ${b.text}]")
         return
     }
-    let is_block = b.kind == .Block || b.kind == .Flex || b.kind == .ListItem || b.kind == .TableRow
+    let is_block = b.kind == .Block || b.kind == .Flex || b.kind == .Grid || b.kind == .ListItem || b.kind == .TableRow
     let i = 0u64
     while i < b.children.len() {
         dump_text_node(b.children[i], mut out)

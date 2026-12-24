@@ -29,6 +29,8 @@ pub enum Display {
     InlineBlock
     Flex
     InlineFlex
+    Grid
+    InlineGrid
     None
     ListItem
     Table
@@ -113,44 +115,89 @@ pub enum LengthUnit {
     Auto
     Vw
     Vh
+    Calc
 }
 
 @derive(Copy)
 pub struct Length {
     pub value: f64
     pub unit: LengthUnit
+    pub pct: f64
 }
 
 pub fn Length.auto() -> Length {
-    Length { value: 0.0f64, unit: .Auto }
+    Length { value: 0.0f64, unit: .Auto, pct: 0.0f64 }
 }
 
 pub fn Length.px(v: f64) -> Length {
-    Length { value: v, unit: .Px }
+    Length { value: v, unit: .Px, pct: 0.0f64 }
 }
 
 pub fn Length.em(v: f64) -> Length {
-    Length { value: v, unit: .Em }
+    Length { value: v, unit: .Em, pct: 0.0f64 }
 }
 
 pub fn Length.rem(v: f64) -> Length {
-    Length { value: v, unit: .Rem }
+    Length { value: v, unit: .Rem, pct: 0.0f64 }
 }
 
 pub fn Length.percent(v: f64) -> Length {
-    Length { value: v, unit: .Percent }
+    Length { value: v, unit: .Percent, pct: 0.0f64 }
 }
 
 pub fn Length.vw(v: f64) -> Length {
-    Length { value: v, unit: .Vw }
+    Length { value: v, unit: .Vw, pct: 0.0f64 }
 }
 
 pub fn Length.vh(v: f64) -> Length {
-    Length { value: v, unit: .Vh }
+    Length { value: v, unit: .Vh, pct: 0.0f64 }
+}
+
+pub fn Length.calc(px: f64, pct: f64) -> Length {
+    Length { value: px, unit: .Calc, pct }
 }
 
 pub fn Length.eq(a: Length, b: Length) -> bool {
-    a.unit == b.unit && abs_f64(a.value - b.value) < 0.0001f64
+    a.unit == b.unit && abs_f64(a.value - b.value) < 0.0001f64 && abs_f64(a.pct - b.pct) < 0.0001f64
+}
+
+@derive(Copy, Eq)
+pub enum GridTrackKind {
+    Auto
+    Px
+    Percent
+    Fr
+    MinMax
+}
+
+@derive(Copy)
+pub struct GridTrack {
+    pub kind: GridTrackKind
+    pub value: f64
+    pub min_kind: GridTrackKind
+    pub min_value: f64
+    pub max_kind: GridTrackKind
+    pub max_value: f64
+}
+
+pub fn GridTrack.auto() -> GridTrack {
+    GridTrack { kind: .Auto, value: 0.0f64, min_kind: .Auto, min_value: 0.0f64, max_kind: .Auto, max_value: 0.0f64 }
+}
+
+pub fn GridTrack.px(v: f64) -> GridTrack {
+    GridTrack { kind: .Px, value: v, min_kind: .Px, min_value: v, max_kind: .Px, max_value: v }
+}
+
+pub fn GridTrack.percent(v: f64) -> GridTrack {
+    GridTrack { kind: .Percent, value: v, min_kind: .Percent, min_value: v, max_kind: .Percent, max_value: v }
+}
+
+pub fn GridTrack.fr(v: f64) -> GridTrack {
+    GridTrack { kind: .Fr, value: v, min_kind: .Auto, min_value: 0.0f64, max_kind: .Fr, max_value: v }
+}
+
+pub fn GridTrack.minmax(min_k: GridTrackKind, min_v: f64, max_k: GridTrackKind, max_v: f64) -> GridTrack {
+    GridTrack { kind: .MinMax, value: 0.0f64, min_kind: min_k, min_value: min_v, max_kind: max_k, max_value: max_v }
 }
 
 @derive(Copy)
@@ -184,6 +231,7 @@ pub struct ComputedStyle {
     pub min_width: Length
     pub max_width: Length
     pub min_height: Length
+    pub max_height: Length
     pub margin: Edges
     pub margin_left_auto: bool
     pub margin_right_auto: bool
@@ -204,11 +252,29 @@ pub struct ComputedStyle {
     pub justify_content: JustifyContent
     pub align_items: AlignItems
     pub gap: f64
+    pub row_gap: f64
+    pub column_gap: f64
     pub flex_grow: f64
     pub white_space: WhiteSpace
     pub overflow: Overflow
     pub opacity: f64
     pub list_style_type: str
+    pub z_index: Option<i32>
+    pub top: Length
+    pub right: Length
+    pub bottom: Length
+    pub left: Length
+    pub box_sizing_border_box: bool
+    pub isolation_isolate: bool
+    pub content: Option<str>
+    pub grid_template_columns: Vec<GridTrack>
+    pub grid_template_rows: Vec<GridTrack>
+    pub grid_col_start: i32
+    pub grid_col_end: i32
+    pub grid_col_span: u32
+    pub grid_row_start: i32
+    pub grid_row_end: i32
+    pub grid_row_span: u32
 }
 
 pub fn ComputedStyle.default() -> ComputedStyle {
@@ -220,6 +286,7 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         min_width: Length.px(0.0f64)
         max_width: Length.auto()
         min_height: Length.px(0.0f64)
+        max_height: Length.auto()
         margin: Edges.zero()
         margin_left_auto: false
         margin_right_auto: false
@@ -240,11 +307,29 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         justify_content: .FlexStart
         align_items: .Stretch
         gap: 0.0f64
+        row_gap: 0.0f64
+        column_gap: 0.0f64
         flex_grow: 0.0f64
         white_space: .Normal
         overflow: .Visible
         opacity: 1.0f64
         list_style_type: "disc"
+        z_index: .None
+        top: Length.auto()
+        right: Length.auto()
+        bottom: Length.auto()
+        left: Length.auto()
+        box_sizing_border_box: false
+        isolation_isolate: false
+        content: .None
+        grid_template_columns: Vec.new()
+        grid_template_rows: Vec.new()
+        grid_col_start: 0i32
+        grid_col_end: 0i32
+        grid_col_span: 1u32
+        grid_row_start: 0i32
+        grid_row_end: 0i32
+        grid_row_span: 1u32
     }
 }
 
@@ -257,6 +342,7 @@ pub fn ComputedStyle.inherit_from(parent: ComputedStyle) -> ComputedStyle {
         min_width: Length.px(0.0f64)
         max_width: Length.auto()
         min_height: Length.px(0.0f64)
+        max_height: Length.auto()
         margin: Edges.zero()
         margin_left_auto: false
         margin_right_auto: false
@@ -277,11 +363,29 @@ pub fn ComputedStyle.inherit_from(parent: ComputedStyle) -> ComputedStyle {
         justify_content: .FlexStart
         align_items: .Stretch
         gap: 0.0f64
+        row_gap: 0.0f64
+        column_gap: 0.0f64
         flex_grow: 0.0f64
         white_space: parent.white_space
         overflow: .Visible
         opacity: 1.0f64
         list_style_type: parent.list_style_type.clone()
+        z_index: .None
+        top: Length.auto()
+        right: Length.auto()
+        bottom: Length.auto()
+        left: Length.auto()
+        box_sizing_border_box: false
+        isolation_isolate: false
+        content: .None
+        grid_template_columns: Vec.new()
+        grid_template_rows: Vec.new()
+        grid_col_start: 0i32
+        grid_col_end: 0i32
+        grid_col_span: 1u32
+        grid_row_start: 0i32
+        grid_row_end: 0i32
+        grid_row_span: 1u32
     }
 }
 
@@ -294,12 +398,14 @@ pub struct Declaration {
 pub struct Rule {
     pub selectors: Vec<str>
     pub declarations: Vec<Declaration>
+    pub layer: str
 }
 
 pub struct Stylesheet {
     pub rules: Vec<Rule>
+    pub layer_order: Vec<str>
 }
 
 pub fn Stylesheet.empty() -> Stylesheet {
-    Stylesheet { rules: Vec.new() }
+    Stylesheet { rules: Vec.new(), layer_order: Vec.new() }
 }

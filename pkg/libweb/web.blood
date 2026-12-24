@@ -143,6 +143,7 @@ fn pick_bg_color(doc: libhtml.Document, styles: Map<u64, libcss.ComputedStyle>) 
 
 fn rebuild_render_state(mut p: Page) {
     let styles = libcss.resolve_styles(p.doc, p.author_sheets, p.viewport_w, p.viewport_h)
+    let (before_styles, after_styles) = libcss.resolve_pseudo_styles(p.doc, p.author_sheets, styles, p.viewport_w, p.viewport_h)
     let bg = pick_bg_color(p.doc, styles)
     let root_id = match p.doc.body() {
         .Some(bid) => bid,
@@ -151,7 +152,7 @@ fn rebuild_render_state(mut p: Page) {
             .None => p.doc.root,
         },
     }
-    let (tree, _nid) = build_layout_tree(p.doc, styles, p.img_map, root_id, 0u64)
+    let (tree, _nid) = build_layout_tree_with_pseudos(p.doc, styles, before_styles, after_styles, p.img_map, root_id, 0u64)
     layout_box(mut tree, 0.0, 0.0, p.viewport_w, p.viewport_w, p.viewport_h)
 
     let hits: Vec<HitBox> = []

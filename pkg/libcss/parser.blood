@@ -294,11 +294,216 @@ fn eval_media_query_list(query: str, viewport_w: f64, viewport_h: f64, dark_mode
     false
 }
 
+fn register_layer_name(mut layer_order: Vec<str>, name: str) {
+    if name.is_empty() {
+        return
+    }
+    // Per CSS Cascade 5, registering "a.b" implicitly registers "a" first if absent.
+    let n = name.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        if name.byte(i) == 46u8 {
+            let prefix = substr_safe(name, 0u64, i)
+            let exists = for existing in layer_order {
+                if existing == prefix {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !exists && !prefix.is_empty() {
+                layer_order.push(move prefix)
+            }
+        }
+        continue(i + 1u64)
+    }
+    for existing in layer_order {
+        if existing == name {
+            return
+        }
+    }
+    layer_order.push(name.clone())
+}
+
+fn join_layer_name(parent: str, child: str) -> str {
+    if parent.is_empty() {
+        child.clone()
+    } else if child.is_empty() {
+        parent.clone()
+    } else {
+        "$parent.$child"
+    }
+}
+
+fn is_supported_property(prop: str, val: str) -> bool {
+    if prop.is_empty() || val.is_empty() {
+        return false
+    }
+    if prop.starts_with("--") {
+        return true
+    }
+    let low_v = ascii_lower(trim_ascii(val))
+    match prop {
+        "display" => {
+            low_v == "block" || low_v == "inline" || low_v == "inline-block"
+                || low_v == "flex" || low_v == "inline-flex"
+                || low_v == "grid" || low_v == "inline-grid"
+                || low_v == "none" || low_v == "list-item"
+                || low_v == "table" || low_v == "table-row" || low_v == "table-cell"
+        }
+        "position" => {
+            low_v == "static" || low_v == "relative" || low_v == "absolute" || low_v == "fixed"
+        }
+        "box-sizing" => {
+            low_v == "border-box" || low_v == "content-box"
+        }
+        "isolation" => {
+            low_v == "isolate" || low_v == "auto"
+        }
+        "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
+        | "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
+        | "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left"
+        | "top" | "right" | "bottom" | "left"
+        | "border" | "border-width" | "border-top" | "border-right" | "border-bottom" | "border-left"
+        | "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width"
+        | "border-color" | "border-radius"
+        | "color" | "background" | "background-color"
+        | "font" | "font-size" | "font-weight" | "font-style" | "font-family" | "line-height"
+        | "text-align" | "text-decoration" | "text-decoration-line"
+        | "flex" | "flex-direction" | "flex-grow" | "justify-content" | "align-items"
+        | "gap" | "row-gap" | "column-gap"
+        | "grid-template-columns" | "grid-template-rows"
+        | "grid-column" | "grid-row"
+        | "grid-column-start" | "grid-column-end" | "grid-row-start" | "grid-row-end"
+        | "z-index" | "content" | "opacity" | "overflow" | "white-space"
+        | "list-style" | "list-style-type" => true
+        _ => false
+    }
+}
+
+struct SupportsParser {
+    src: str
+    pos: u64
+}
+
+fn sup_skip_ws(mut sp: SupportsParser) {
+    let n = sp.src.len()
+    loop (i: u64 = sp.pos) {
+        if i >= n {
+            sp.pos = n
+            break
+        }
+        if !is_ascii_ws(sp.src.byte(i)) {
+            sp.pos = i
+            break
+        }
+        continue(i + 1u64)
+    }
+}
+
+fn sup_read_word(mut sp: SupportsParser) -> str {
+    let start = sp.pos
+    let n = sp.src.len()
+    let end = loop (i: u64 = start) {
+        if i >= n { break n }
+        if !is_ident_char(sp.src.byte(i)) { break i }
+        continue(i + 1u64)
+    }
+    sp.pos = end
+    ascii_lower(substr_safe(sp.src, start, end))
+}
+
+fn sup_peek_word(sp: SupportsParser) -> str {
+    let copy = SupportsParser { src: sp.src.clone(), pos: sp.pos }
+    sup_skip_ws(mut copy)
+    sup_read_word(mut copy)
+}
+
+fn sup_eval_or(mut sp: SupportsParser) -> bool {
+    let lhs = sup_eval_and(mut sp)
+    loop (acc: bool = lhs) {
+        sup_skip_ws(mut sp)
+        if sup_peek_word(sp) == "or" {
+            let _w = sup_read_word(mut sp)
+            let rhs = sup_eval_and(mut sp)
+            continue(acc || rhs)
+        }
+        break acc
+    }
+}
+
+fn sup_eval_and(mut sp: SupportsParser) -> bool {
+    let lhs = sup_eval_not(mut sp)
+    loop (acc: bool = lhs) {
+        sup_skip_ws(mut sp)
+        if sup_peek_word(sp) == "and" {
+            let _w = sup_read_word(mut sp)
+            let rhs = sup_eval_not(mut sp)
+            continue(acc && rhs)
+        }
+        break acc
+    }
+}
+
+fn sup_eval_not(mut sp: SupportsParser) -> bool {
+    sup_skip_ws(mut sp)
+    if sup_peek_word(sp) == "not" {
+        let _w = sup_read_word(mut sp)
+        return !sup_eval_atom(mut sp)
+    }
+    sup_eval_atom(mut sp)
+}
+
+fn sup_eval_atom(mut sp: SupportsParser) -> bool {
+    sup_skip_ws(mut sp)
+    let n = sp.src.len()
+    if sp.pos >= n {
+        return false
+    }
+    if sp.src.byte(sp.pos) == 40u8 {
+        let close = find_matching_paren(sp.src, sp.pos)
+        let inner = trim_ascii(substr_safe(sp.src, sp.pos + 1u64, close))
+        sp.pos = if close < n { close + 1u64 } else { n }
+        // Distinguish nested condition "(not ...)" or "((...))" from "(prop: val)"
+        let inner_low = ascii_lower(inner)
+        if inner_low.starts_with("(") || inner_low.starts_with("not ") || inner_low.starts_with("not(") {
+            return eval_supports_condition(inner)
+        }
+        if find_char_top_level(inner, 58u8) is .Some(cpos) {
+            let raw_prop = trim_ascii(substr_safe(inner, 0u64, cpos))
+            let prop = if raw_prop.starts_with("--") { raw_prop } else { ascii_lower(raw_prop) }
+            let val = trim_ascii(substr_safe(inner, cpos + 1u64, inner.len()))
+            return is_supported_property(prop, val)
+        }
+        return false
+    }
+    // Unknown token like selector(...)
+    let _w = sup_read_word(mut sp)
+    sup_skip_ws(mut sp)
+    if sp.pos < n && sp.src.byte(sp.pos) == 40u8 {
+        let close = find_matching_paren(sp.src, sp.pos)
+        sp.pos = if close < n { close + 1u64 } else { n }
+    }
+    false
+}
+
+pub fn eval_supports_condition(cond: str) -> bool {
+    let s = trim_ascii(cond)
+    if s.is_empty() {
+        return false
+    }
+    let sp = SupportsParser { src: s, pos: 0u64 }
+    sup_eval_or(mut sp)
+}
+
 fn parse_rules_into(
     cleaned: str,
     viewport_w: f64,
     viewport_h: f64,
     dark_mode: bool,
+    current_layer: str,
+    mut layer_order: Vec<str>,
+    mut anon_counter: u64,
     mut rules: Vec<Rule>
 ) {
     let n = cleaned.len()
@@ -320,7 +525,22 @@ fn parse_rules_into(
         let delim_ch = delim.1
         let prelude = trim_ascii(substr_safe(cleaned, start, delim_pos))
         if delim_ch == 59u8 {
-            // Statement at-rule (@import, @charset, @namespace, etc.) or stray declaration
+            // Handle @layer a, b, c; statement rules
+            let low = ascii_lower(prelude)
+            if low.starts_with("@layer") {
+                let is_layer_kw = low.len() == 6u64 || is_ascii_ws(low.byte(6u64))
+                if is_layer_kw {
+                    let names_raw = trim_ascii(substr_safe(prelude, 6u64, prelude.len()))
+                    let names = split_top_level(names_raw, 44u8)
+                    for nm in names {
+                        let t = trim_ascii(nm)
+                        if !t.is_empty() {
+                            let full = join_layer_name(current_layer, t)
+                            register_layer_name(mut layer_order, full)
+                        }
+                    }
+                }
+            }
             continue(delim_pos + 1u64)
         }
         if delim_ch == 123u8 {
@@ -332,10 +552,27 @@ fn parse_rules_into(
                 if low.starts_with("@media") {
                     let query = trim_ascii(substr_safe(prelude, 6u64, prelude.len()))
                     if eval_media_query_list(query, viewport_w, viewport_h, dark_mode) {
-                        parse_rules_into(body, viewport_w, viewport_h, dark_mode, mut rules)
+                        parse_rules_into(body, viewport_w, viewport_h, dark_mode, current_layer, mut layer_order, mut anon_counter, mut rules)
                     }
+                } else if low.starts_with("@supports") {
+                    let cond = trim_ascii(substr_safe(prelude, 9u64, prelude.len()))
+                    if eval_supports_condition(cond) {
+                        parse_rules_into(body, viewport_w, viewport_h, dark_mode, current_layer, mut layer_order, mut anon_counter, mut rules)
+                    }
+                } else if low.starts_with("@layer") {
+                    let raw_name = trim_ascii(substr_safe(prelude, 6u64, prelude.len()))
+                    let layer_name = if raw_name.is_empty() {
+                        let idx = anon_counter
+                        anon_counter = anon_counter + 1u64
+                        "__anon_${idx}"
+                    } else {
+                        raw_name
+                    }
+                    let full_layer = join_layer_name(current_layer, layer_name)
+                    register_layer_name(mut layer_order, full_layer)
+                    parse_rules_into(body, viewport_w, viewport_h, dark_mode, full_layer, mut layer_order, mut anon_counter, mut rules)
                 }
-                // Unsupported block at-rules (@font-face, @keyframes, @supports, etc.) are skipped cleanly
+                // Unsupported block at-rules (@font-face, @keyframes, etc.) are skipped cleanly
                 continue(next_pos)
             }
             let raw_sels = split_top_level(prelude, 44u8)
@@ -352,6 +589,7 @@ fn parse_rules_into(
                     rules.push(Rule {
                         selectors: move selectors
                         declarations: move decls
+                        layer: current_layer.clone()
                     })
                 }
             }
@@ -365,8 +603,10 @@ fn parse_rules_into(
 pub fn parse_stylesheet_for_viewport(css: str, viewport_w: f64, viewport_h: f64, dark_mode: bool) -> Stylesheet {
     let cleaned = strip_css_comments(css)
     let rules: Vec<Rule> = Vec.new()
-    parse_rules_into(cleaned, viewport_w, viewport_h, dark_mode, mut rules)
-    Stylesheet { rules: move rules }
+    let layer_order: Vec<str> = Vec.new()
+    let anon_counter = 0u64
+    parse_rules_into(cleaned, viewport_w, viewport_h, dark_mode, "", mut layer_order, mut anon_counter, mut rules)
+    Stylesheet { rules: move rules, layer_order: move layer_order }
 }
 
 pub fn parse_stylesheet(css: str) -> Stylesheet {
