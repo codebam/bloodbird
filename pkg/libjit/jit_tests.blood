@@ -1,0 +1,402 @@
+/// Unit tests for x86-64 assembler encodings, native execution, IR JIT, and Wasm JIT.
+namespace libjit
+
+fn unwrap_bytes(move r: Result<Vec<u8>, str>) -> Vec<u8> {
+    match r {
+        .Ok(b) => move b
+        .Err(_) => Vec.new()
+    }
+}
+
+fn push_u8s(mut dst: Vec<u8>, src: [u8]) {
+    for b in src {
+        dst.push(b)
+    }
+}
+
+fn emit_wasm_section(mut out: Vec<u8>, id: u8, payload: [u8]) {
+    out.push(id)
+    out.push(payload.len().to_u8())
+    push_u8s(mut out, payload)
+}
+
+/// Builds a minimal Wasm module exporting a single `i64 -> i64` function named `"f"`.
+fn build_wasm_i64_1(extra_locals: u8, body: [u8]) -> Vec<u8> {
+    let m: Vec<u8> = Vec.new()
+    // magic + version 1
+    push_u8s(mut m, [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8])
+    // Type section: 1 functype (i64) -> (i64)
+    emit_wasm_section(mut m, 1u8, [0x01u8, 0x60u8, 0x01u8, 0x7Eu8, 0x01u8, 0x7Eu8])
+    // Function section: 1 func of type 0
+    emit_wasm_section(mut m, 3u8, [0x01u8, 0x00u8])
+    // Export section: "f" -> func 0
+    emit_wasm_section(mut m, 7u8, [0x01u8, 0x01u8, 0x66u8, 0x00u8, 0x00u8])
+    // Code section: 1 body
+    let code_body: Vec<u8> = Vec.new()
+    if extra_locals > 0u8 {
+        code_body.push(0x01u8) // 1 local decl group
+        code_body.push(extra_locals)
+        code_body.push(0x7Eu8) // i64
+    } else {
+        code_body.push(0x00u8) // 0 local decl groups
+    }
+    push_u8s(mut code_body, body)
+    code_body.push(0x0Bu8) // end
+    let code_sec: Vec<u8> = Vec.new()
+    code_sec.push(0x01u8) // 1 body
+    code_sec.push(code_body.len().to_u8())
+    push_u8s(mut code_sec, code_body)
+    emit_wasm_section(mut m, 10u8, code_sec)
+    move m
+}
+
+/// Builds a minimal Wasm module exporting a single `(i32, i32) -> i32` function named `"add"`.
+fn build_wasm_i32_add() -> Vec<u8> {
+    let m: Vec<u8> = Vec.new()
+    push_u8s(mut m, [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8])
+    emit_wasm_section(mut m, 1u8, [0x01u8, 0x60u8, 0x02u8, 0x7Fu8, 0x7Fu8, 0x01u8, 0x7Fu8])
+    emit_wasm_section(mut m, 3u8, [0x01u8, 0x00u8])
+    emit_wasm_section(mut m, 7u8, [0x01u8, 0x03u8, 0x61u8, 0x64u8, 0x64u8, 0x00u8, 0x00u8])
+    emit_wasm_section(mut m, 10u8, [0x01u8, 0x07u8, 0x00u8, 0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x6Au8, 0x0Bu8])
+    move m
+}
+
+test "asm encoding mov_ri64 and ret" {
+    let a = Assembler.new()
+    a.mov_ri64(.Rax, 42i64)
+    a.ret()
+    let b = unwrap_bytes(a.finish())
+    assert b.len() == 11u64
+    assert b[0u64] == 0x48u8
+    assert b[1u64] == 0xB8u8
+    assert b[2u64] == 42u8
+    assert b[9u64] == 0u8
+    assert b[10u64] == 0xC3u8
+}
+
+test "asm encoding rbp rsp r12 r13 memory operands" {
+    let a = Assembler.new()
+    // mov rax, [rbp + 0] -> 48 8B 45 00 (disp8=0 required for RBP)
+    a.mov_rm(.Rax, .Rbp, 0i32)
+    // mov rax, [r13 + 0] -> 49 8B 45 00 (disp8=0 required for R13)
+    a.mov_rm(.Rax, .R13, 0i32)
+    // mov rax, [rsp + 0] -> 48 8B 04 24 (SIB required for RSP)
+    a.mov_rm(.Rax, .Rsp, 0i32)
+    // mov [r12 + 8], r15 -> 4D 89 7C 24 08 (REX.WRB + SIB + disp8)
+    a.mov_mr(.R12, 8i32, .R15)
+    let b = unwrap_bytes(a.finish())
+    assert b.len() == 17u64
+    // [rbp + 0]
+    assert b[0u64] == 0x48u8
+    assert b[1u64] == 0x8Bu8
+    assert b[2u64] == 0x45u8
+    assert b[3u64] == 0x00u8
+    // [r13 + 0]
+    assert b[4u64] == 0x49u8
+    assert b[5u64] == 0x8Bu8
+    assert b[6u64] == 0x45u8
+    assert b[7u64] == 0x00u8
+    // [rsp + 0]
+    assert b[8u64] == 0x48u8
+    assert b[9u64] == 0x8Bu8
+    assert b[10u64] == 0x04u8
+    assert b[11u64] == 0x24u8
+    // [r12 + 8]
+    assert b[12u64] == 0x4Du8
+    assert b[13u64] == 0x89u8
+    assert b[14u64] == 0x7Cu8
+    assert b[15u64] == 0x24u8
+    assert b[16u64] == 0x08u8
+}
+
+test "asm encoding forward and backward label patching" {
+    let a = Assembler.new()
+    let start = a.new_label()
+    let done = a.new_label()
+    a.bind(start)
+    a.jmp_rel32(done) // 5 bytes: off 0..5, next_ip = 5, target = 10 -> +5
+    a.jmp_rel32(start) // 5 bytes: off 5..10, next_ip = 10, target = 0 -> -10 (0xFFFFFFF6)
+    a.bind(done)
+    a.ret()
+    let b = unwrap_bytes(a.finish())
+    assert b.len() == 11u64
+    assert b[0u64] == 0xE9u8
+    assert b[1u64] == 5u8
+    assert b[2u64] == 0u8
+    assert b[3u64] == 0u8
+    assert b[4u64] == 0u8
+    assert b[5u64] == 0xE9u8
+    assert b[6u64] == 0xF6u8
+    assert b[7u64] == 0xFFu8
+    assert b[8u64] == 0xFFu8
+    assert b[9u64] == 0xFFu8
+    assert b[10u64] == 0xC3u8
+}
+
+test "asm encoding setcc uses REX on SIL/DIL" {
+    let a = Assembler.new()
+    a.setcc(.Eq, .Rsi)
+    a.setcc(.Ne, .Rdi)
+    a.setcc(.Lt, .R8)
+    let b = unwrap_bytes(a.finish())
+    // setcc SIL: 40 0F 94 C6
+    assert b[0u64] == 0x40u8
+    assert b[1u64] == 0x0Fu8
+    assert b[2u64] == 0x94u8
+    assert b[3u64] == 0xC6u8
+    // setcc DIL: 40 0F 95 C7
+    assert b[4u64] == 0x40u8
+    assert b[5u64] == 0x0Fu8
+    assert b[6u64] == 0x95u8
+    assert b[7u64] == 0xC7u8
+    // setcc R8B: 41 0F 9C C0
+    assert b[8u64] == 0x41u8
+    assert b[9u64] == 0x0Fu8
+    assert b[10u64] == 0x9Cu8
+    assert b[11u64] == 0xC0u8
+}
+
+test "asm exec return constant" {
+    let a = Assembler.new()
+    a.mov_ri64(.Rax, 1234567890123i64)
+    a.ret()
+    let code = unwrap_bytes(a.finish())
+    provide { JitExec } {
+        assert run_i64_0(code) == 1234567890123i64
+    }
+}
+
+test "asm exec add sub imul neg" {
+    let a = Assembler.new()
+    // (a0 + a1) * (a0 - a1) negated = a1^2 - a0^2
+    a.mov_rr(.Rax, .Rdi)
+    a.add_rr(.Rax, .Rsi)
+    a.mov_rr(.Rcx, .Rdi)
+    a.sub_rr(.Rcx, .Rsi)
+    a.imul_rr(.Rax, .Rcx)
+    a.neg_r(.Rax)
+    a.ret()
+    let code = unwrap_bytes(a.finish())
+    // a0=10, a1=3 -> (13 * 7) negated = -91
+    provide { JitExec } {
+        assert run_i64_2(code, 10i64, 3i64) == -91i64
+    }
+}
+
+test "asm exec push pop and r8-r15 regs" {
+    let a = Assembler.new()
+    a.mov_rr(.R8, .Rdi)
+    a.push(.R8)
+    a.mov_rr(.R9, .Rsi)
+    a.add_rr(.R9, .Rdx)
+    a.pop(.Rax)
+    a.add_rr(.Rax, .R9)
+    a.ret()
+    let code = unwrap_bytes(a.finish())
+    provide { JitExec } {
+        assert run_i64_3(code, 100i64, 200i64, 300i64) == 600i64
+    }
+}
+
+test "ir exec div_s and rem_s" {
+    let div_ops: Vec<JitOp> = Vec.new()
+    div_ops.push(.LocalGet(0u64))
+    div_ops.push(.LocalGet(1u64))
+    div_ops.push(.DivS)
+    let rem_ops: Vec<JitOp> = Vec.new()
+    rem_ops.push(.LocalGet(0u64))
+    rem_ops.push(.LocalGet(1u64))
+    rem_ops.push(.RemS)
+    let div_code = unwrap_bytes(compile_ir_params(div_ops, 2u64, 2u64))
+    let rem_code = unwrap_bytes(compile_ir_params(rem_ops, 2u64, 2u64))
+    provide { JitExec } {
+        assert run_i64_2(div_code, -47i64, 5i64) == -9i64
+        assert run_i64_2(rem_code, -47i64, 5i64) == -2i64
+        assert run_i64_2(div_code, 100i64, 7i64) == 14i64
+        assert run_i64_2(rem_code, 100i64, 7i64) == 2i64
+    }
+}
+
+test "ir exec bitwise and or xor" {
+    let ops: Vec<JitOp> = Vec.new()
+    // ((a & b) | (a ^ b)) - (a & b) == a ^ b
+    ops.push(.LocalGet(0u64))
+    ops.push(.LocalGet(1u64))
+    ops.push(.And)
+    ops.push(.LocalGet(0u64))
+    ops.push(.LocalGet(1u64))
+    ops.push(.Xor)
+    ops.push(.Or)
+    ops.push(.LocalGet(0u64))
+    ops.push(.LocalGet(1u64))
+    ops.push(.And)
+    ops.push(.Sub)
+    let code = unwrap_bytes(compile_ir_params(ops, 2u64, 2u64))
+    provide { JitExec } {
+        assert run_i64_2(code, 0xF0F0i64, 0x0FF0i64) == 0xFF00i64
+        assert run_i64_2(code, 17i64, 25i64) == 8i64
+    }
+}
+
+test "ir exec shifts shl sar shr" {
+    let shl_ops: Vec<JitOp> = Vec.new()
+    shl_ops.push(.LocalGet(0u64))
+    shl_ops.push(.LocalGet(1u64))
+    shl_ops.push(.Shl)
+    let sar_ops: Vec<JitOp> = Vec.new()
+    sar_ops.push(.LocalGet(0u64))
+    sar_ops.push(.LocalGet(1u64))
+    sar_ops.push(.ShrS)
+    let shr_ops: Vec<JitOp> = Vec.new()
+    shr_ops.push(.LocalGet(0u64))
+    shr_ops.push(.LocalGet(1u64))
+    shr_ops.push(.ShrU)
+    let shl_code = unwrap_bytes(compile_ir_params(shl_ops, 2u64, 2u64))
+    let sar_code = unwrap_bytes(compile_ir_params(sar_ops, 2u64, 2u64))
+    let shr_code = unwrap_bytes(compile_ir_params(shr_ops, 2u64, 2u64))
+    provide { JitExec } {
+        assert run_i64_2(shl_code, 3i64, 4i64) == 48i64
+        assert run_i64_2(sar_code, -16i64, 2i64) == -4i64
+        assert run_i64_2(shr_code, -16i64, 60i64) == 15i64
+    }
+}
+
+test "ir exec comparisons eq ne lt le gt ge" {
+    let cases = [
+        (JitOp.Eq, 1i64, 0i64, 0i64),
+        (JitOp.Ne, 0i64, 1i64, 1i64),
+        (JitOp.LtS, 0i64, 1i64, 0i64),
+        (JitOp.LeS, 1i64, 1i64, 0i64),
+        (JitOp.GtS, 0i64, 0i64, 1i64),
+        (JitOp.GeS, 1i64, 0i64, 1i64),
+    ]
+    provide { JitExec } {
+        for c in cases {
+            let ops: Vec<JitOp> = Vec.new()
+            ops.push(.LocalGet(0u64))
+            ops.push(.LocalGet(1u64))
+            ops.push(c.0)
+            let code = unwrap_bytes(compile_ir_params(ops, 2u64, 2u64))
+            assert run_i64_2(code, 5i64, 5i64) == c.1
+            assert run_i64_2(code, -3i64, 5i64) == c.2
+            assert run_i64_2(code, 9i64, 5i64) == c.3
+        }
+    }
+}
+
+test "ir exec branch if else" {
+    let ops: Vec<JitOp> = Vec.new()
+    // if a0 < 0 { -a0 } else { a0 }
+    ops.push(.LocalGet(0u64))
+    ops.push(.ConstI64(0i64))
+    ops.push(.LtS)
+    ops.push(.If)
+    ops.push(.LocalGet(0u64))
+    ops.push(.Neg)
+    ops.push(.Else)
+    ops.push(.LocalGet(0u64))
+    ops.push(.End)
+    let code = unwrap_bytes(compile_ir(ops, 1u64))
+    provide { JitExec } {
+        assert run_i64_1(code, -77i64) == 77i64
+        assert run_i64_1(code, 42i64) == 42i64
+        assert run_i64_1(code, 0i64) == 0i64
+    }
+}
+
+test "ir exec loop sum 1 to 1000" {
+    let code = unwrap_bytes(compile_ir_params(sum_ir(), 1u64, 3u64))
+    provide { JitExec } {
+        assert run_i64_1(code, 0i64) == 0i64
+        assert run_i64_1(code, 10i64) == 55i64
+        assert run_i64_1(code, 1000i64) == 500500i64
+    }
+}
+
+test "ir exec recursive fib 10 and 20" {
+    let code = unwrap_bytes(compile_ir_params(fib_ir(), 1u64, 1u64))
+    provide { JitExec } {
+        assert run_i64_1(code, 0i64) == 0i64
+        assert run_i64_1(code, 1i64) == 1i64
+        assert run_i64_1(code, 10i64) == 55i64
+        assert run_i64_1(code, 20i64) == 6765i64
+    }
+}
+
+test "wasm jit compile and exec i32 add" {
+    let wasm = build_wasm_i32_add()
+    let code = unwrap_bytes(compile_wasm_i64_fn(wasm, "add"))
+    assert code.len() > 0u64
+    provide { JitExec } {
+        assert run_i64_2(code, 19i64, 23i64) == 42i64
+        assert run_i64_2(code, -100i64, 37i64) == -63i64
+    }
+}
+
+test "wasm jit compile and exec loop sum 1 to 1000" {
+    // (func (export "f") (param $n i64) (result i64) (local $i i64) (local $acc i64) ...)
+    let body = [
+        0x42u8, 0x01u8, // i64.const 1
+        0x21u8, 0x01u8, // local.set 1
+        0x42u8, 0x00u8, // i64.const 0
+        0x21u8, 0x02u8, // local.set 2
+        0x03u8, 0x40u8, // loop empty
+        0x20u8, 0x01u8, // local.get 1
+        0x20u8, 0x00u8, // local.get 0
+        0x57u8, // i64.le_s
+        0x04u8, 0x40u8, // if empty
+        0x20u8, 0x02u8, // local.get 2
+        0x20u8, 0x01u8, // local.get 1
+        0x7Cu8, // i64.add
+        0x21u8, 0x02u8, // local.set 2
+        0x20u8, 0x01u8, // local.get 1
+        0x42u8, 0x01u8, // i64.const 1
+        0x7Cu8, // i64.add
+        0x21u8, 0x01u8, // local.set 1
+        0x0Cu8, 0x01u8, // br 1 (loop)
+        0x0Bu8, // end if
+        0x0Bu8, // end loop
+        0x20u8, 0x02u8, // local.get 2
+    ]
+    let wasm = build_wasm_i64_1(2u8, body)
+    let code = unwrap_bytes(compile_wasm_i64_fn(wasm, "f"))
+    assert code.len() > 0u64
+    provide { JitExec } {
+        assert run_i64_1(code, 1000i64) == 500500i64
+    }
+}
+
+test "wasm jit compile and exec recursive fib" {
+    let body = [
+        0x20u8, 0x00u8, // local.get 0
+        0x42u8, 0x01u8, // i64.const 1
+        0x57u8, // i64.le_s
+        0x04u8, 0x40u8, // if empty
+        0x20u8, 0x00u8, // local.get 0
+        0x0Fu8, // return
+        0x0Bu8, // end if
+        0x20u8, 0x00u8, // local.get 0
+        0x42u8, 0x01u8, // i64.const 1
+        0x7Du8, // i64.sub
+        0x10u8, 0x00u8, // call 0
+        0x20u8, 0x00u8, // local.get 0
+        0x42u8, 0x02u8, // i64.const 2
+        0x7Du8, // i64.sub
+        0x10u8, 0x00u8, // call 0
+        0x7Cu8, // i64.add
+    ]
+    let wasm = build_wasm_i64_1(0u8, body)
+    let code = unwrap_bytes(compile_wasm_i64_fn(wasm, "f"))
+    assert code.len() > 0u64
+    provide { JitExec } {
+        assert run_i64_1(code, 10i64) == 55i64
+        assert run_i64_1(code, 20i64) == 6765i64
+    }
+}
+
+test "self benchmark output" {
+    provide { JitExec } {
+        let out = run_self_benchmark()
+        assert out == "jit: fib(20)=6765, sum(1000)=500500, arith(17,25)=433"
+    }
+}

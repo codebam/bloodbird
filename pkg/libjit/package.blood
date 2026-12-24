@@ -1,0 +1,13 @@
+/// x86-64 baseline JIT assembler, mmap/mprotect executor, and JS/Wasm compilers.
+Package {
+    name: "libjit"
+    src: "."
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["bloodbird_jit_*"]
+        linux: Link {
+            c_sources: ["jit_exec.c"]
+            c_flags: ["-std=c11"]
+        }
+    } }
+}

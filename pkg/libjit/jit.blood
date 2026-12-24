@@ -1,0 +1,940 @@
+/// Native x86-64 JIT execution bridge, IR compiler, and Wasm baseline compiler.
+namespace libjit
+
+pub fn version() -> str {
+    "0.1.0"
+}
+
+pub extern service JitExec {
+    fn run_i64_0(code: [u8]) -> i64 = "bloodbird_jit_run_i64_0"
+    fn run_i64_1(code: [u8], a0: i64) -> i64 = "bloodbird_jit_run_i64_1"
+    fn run_i64_2(code: [u8], a0: i64, a1: i64) -> i64 = "bloodbird_jit_run_i64_2"
+    fn run_i64_3(code: [u8], a0: i64, a1: i64, a2: i64) -> i64 = "bloodbird_jit_run_i64_3"
+}
+
+/// Maps page-aligned RW memory, copies machine code, flips to RX, calls `() -> i64`, and unmaps.
+pub fn run_i64_0(code: [u8]) -> i64 needs { JitExec } {
+    JitExec.run_i64_0(code)
+}
+
+/// Maps and executes `(i64) -> i64`.
+pub fn run_i64_1(code: [u8], a0: i64) -> i64 needs { JitExec } {
+    JitExec.run_i64_1(code, a0)
+}
+
+/// Maps and executes `(i64, i64) -> i64`.
+pub fn run_i64_2(code: [u8], a0: i64, a1: i64) -> i64 needs { JitExec } {
+    JitExec.run_i64_2(code, a0, a1)
+}
+
+/// Maps and executes `(i64, i64, i64) -> i64`.
+pub fn run_i64_3(code: [u8], a0: i64, a1: i64, a2: i64) -> i64 needs { JitExec } {
+    JitExec.run_i64_3(code, a0, a1, a2)
+}
+
+/// Stack-oriented baseline IR for JS expressions, loops, and recursive functions.
+@derive(Copy, Eq)
+pub enum JitOp {
+    ConstI64(i64)
+    LocalGet(u64)
+    LocalSet(u64)
+    LocalTee(u64)
+    Drop
+    Dup
+    Add
+    Sub
+    Mul
+    DivS
+    DivU
+    RemS
+    RemU
+    And
+    Or
+    Xor
+    Shl
+    ShrS
+    ShrU
+    Neg
+    Eq
+    Ne
+    LtS
+    LtU
+    LeS
+    LeU
+    GtS
+    GtU
+    GeS
+    GeU
+    Eqz
+    Block
+    Loop
+    If
+    Else
+    End
+    Br(u64)
+    BrIf(u64)
+    Return
+    CallSelf(u64)
+}
+
+@derive(Copy, Eq)
+enum CtrlKind {
+    Block
+    Loop
+    If
+}
+
+@derive(Copy)
+struct CtrlFrame {
+    kind: CtrlKind
+    start_label: Label
+    else_label: Label
+    end_label: Label
+    has_else: bool
+}
+
+fn align16(n: u64) -> u64 {
+    let rem = n % 16u64
+    if rem == 0u64 { n } else { n + (16u64 - rem) }
+}
+
+/// Local `idx` sits at `[rbp - (24 + idx * 8)]`, leaving `-8` for saved `r12` and `-16` for saved `r13`.
+fn local_disp(idx: u64) -> i32 {
+    let off = 24u64 + idx * 8u64
+    -(off.to_i32())
+}
+
+fn param_reg(idx: u64) -> Option<Reg> {
+    match idx {
+        0u64 => .Some(.Rdi)
+        1u64 => .Some(.Rsi)
+        2u64 => .Some(.Rdx)
+        3u64 => .Some(.Rcx)
+        4u64 => .Some(.R8)
+        5u64 => .Some(.R9)
+        _ => .None
+    }
+}
+
+fn emit_prologue(mut a: Assembler, fn_entry: Label, num_params: u64, num_locals: u64) -> Result<(), str> {
+    if num_params > 6u64 {
+        return .Err("JIT supports at most 6 register parameters")
+    }
+    if num_params > num_locals {
+        return .Err("num_params exceeds num_locals")
+    }
+    a.bind(fn_entry)
+    a.push(.Rbp)
+    a.mov_rr(.Rbp, .Rsp)
+    a.push(.R12)
+    a.push(.R13)
+    let frame_bytes = align16(num_locals * 8u64)
+    if frame_bytes > 0u64 {
+        a.sub_ri32(.Rsp, frame_bytes.to_i32())
+    }
+    // Store incoming register args into parameter locals.
+    loop (i: u64 = 0u64) {
+        if i >= num_params { break }
+        if param_reg(i) is .Some(r) {
+            a.mov_mr(.Rbp, local_disp(i), r)
+        }
+        continue(i + 1u64)
+    }
+    // Zero-initialize non-parameter locals.
+    if num_params < num_locals {
+        a.xor_rr(.Rax, .Rax)
+        loop (j: u64 = num_params) {
+            if j >= num_locals { break }
+            a.mov_mr(.Rbp, local_disp(j), .Rax)
+            continue(j + 1u64)
+        }
+    }
+    .Ok(())
+}
+
+fn emit_epilogue(mut a: Assembler, epilogue: Label) {
+    a.bind(epilogue)
+    a.lea_rm(.Rsp, .Rbp, -16i32)
+    a.pop(.R13)
+    a.pop(.R12)
+    a.pop(.Rbp)
+    a.ret()
+}
+
+fn emit_call_self(mut a: Assembler, fn_entry: Label, argc: u64) -> Result<(), str> {
+    if argc > 6u64 {
+        return .Err("recursive JIT call supports at most 6 arguments")
+    }
+    // Pop args in reverse order into SysV argument registers.
+    loop (k: u64 = argc) {
+        if k == 0u64 { break }
+        let idx = k - 1u64
+        if param_reg(idx) is .Some(r) {
+            a.pop(r)
+        }
+        continue(idx)
+    }
+    // Preserve RSP in callee-saved R12 and force 16-byte alignment before `call`.
+    a.mov_rr(.R12, .Rsp)
+    a.and_ri32(.Rsp, -16i32)
+    a.call_rel32(fn_entry)
+    a.mov_rr(.Rsp, .R12)
+    a.push(.Rax)
+    .Ok(())
+}
+
+fn emit_bin_cmp(mut a: Assembler, cond: Cond) {
+    a.pop(.Rcx)
+    a.pop(.Rax)
+    a.cmp_rr(.Rax, .Rcx)
+    a.setcc_i64(cond, .Rax)
+    a.push(.Rax)
+}
+
+fn emit_ir_op(
+    mut a: Assembler,
+    mut frames: Vec<CtrlFrame>,
+    fn_entry: Label,
+    epilogue: Label,
+    num_locals: u64,
+    op: JitOp,
+) -> Result<(), str> {
+    match op {
+        .ConstI64(v) => {
+            a.mov_ri64(.Rax, v)
+            a.push(.Rax)
+        }
+        .LocalGet(idx) => {
+            if idx >= num_locals { return .Err("local index out of bounds") }
+            a.mov_rm(.Rax, .Rbp, local_disp(idx))
+            a.push(.Rax)
+        }
+        .LocalSet(idx) => {
+            if idx >= num_locals { return .Err("local index out of bounds") }
+            a.pop(.Rax)
+            a.mov_mr(.Rbp, local_disp(idx), .Rax)
+        }
+        .LocalTee(idx) => {
+            if idx >= num_locals { return .Err("local index out of bounds") }
+            a.pop(.Rax)
+            a.mov_mr(.Rbp, local_disp(idx), .Rax)
+            a.push(.Rax)
+        }
+        .Drop => {
+            a.pop(.Rax)
+        }
+        .Dup => {
+            a.pop(.Rax)
+            a.push(.Rax)
+            a.push(.Rax)
+        }
+        .Add => {
+            a.pop(.Rcx)
+            a.pop(.Rax)
+            a.add_rr(.Rax, .Rcx)
+            a.push(.Rax)
+        }
+        .Sub => {
+            a.pop(.Rcx)
+            a.pop(.Rax)
+            a.sub_rr(.Rax, .Rcx)
+            a.push(.Rax)
+        }
+        .Mul => {
+            a.pop(.Rcx)
+            a.pop(.Rax)
+            a.imul_rr(.Rax, .Rcx)
+            a.push(.Rax)
+        }
+        .DivS => {
+            a.pop(.Rcx)
+            a.pop(.Rax)
+            a.cqo()
+            a.idiv_r(.Rcx)
+            a.push(.Rax)
+        }
+        .DivU => {
+            a.pop(.Rcx)
+            a.pop(.Rax)
+            a.xor_rr(.Rdx, .Rdx)
+            a.div_r(.Rcx)
+            a.push(.Rax)
+        }
+        .RemS => {
+            a.pop(.Rcx)
+            a.pop(.Rax)
+            a.cqo()
+            a.idiv_r(.Rcx)
+            a.push(.Rdx)
+        }
+        .RemU => {
+            a.pop(.Rcx)
+            a.pop(.Rax)
+            a.xor_rr(.Rdx, .Rdx)
+            a.div_r(.Rcx)
+            a.push(.Rdx)
+        }
+        .And => {
+            a.pop(.Rcx)
+            a.pop(.Rax)
+            a.and_rr(.Rax, .Rcx)
+            a.push(.Rax)
+        }
+        .Or => {
+            a.pop(.Rcx)
+            a.pop(.Rax)
+            a.or_rr(.Rax, .Rcx)
+            a.push(.Rax)
+        }
+        .Xor => {
+            a.pop(.Rcx)
+            a.pop(.Rax)
+            a.xor_rr(.Rax, .Rcx)
+            a.push(.Rax)
+        }
+        .Shl => {
+            a.pop(.Rcx)
+            a.pop(.Rax)
+            a.shl_cl(.Rax)
+            a.push(.Rax)
+        }
+        .ShrS => {
+            a.pop(.Rcx)
+            a.pop(.Rax)
+            a.sar_cl(.Rax)
+            a.push(.Rax)
+        }
+        .ShrU => {
+            a.pop(.Rcx)
+            a.pop(.Rax)
+            a.shr_cl(.Rax)
+            a.push(.Rax)
+        }
+        .Neg => {
+            a.pop(.Rax)
+            a.neg_r(.Rax)
+            a.push(.Rax)
+        }
+        .Eq => emit_bin_cmp(mut a, .Eq)
+        .Ne => emit_bin_cmp(mut a, .Ne)
+        .LtS => emit_bin_cmp(mut a, .Lt)
+        .LtU => emit_bin_cmp(mut a, .Below)
+        .LeS => emit_bin_cmp(mut a, .Le)
+        .LeU => emit_bin_cmp(mut a, .BelowEq)
+        .GtS => emit_bin_cmp(mut a, .Gt)
+        .GtU => emit_bin_cmp(mut a, .Above)
+        .GeS => emit_bin_cmp(mut a, .Ge)
+        .GeU => emit_bin_cmp(mut a, .AboveEq)
+        .Eqz => {
+            a.pop(.Rax)
+            a.cmp_ri32(.Rax, 0i32)
+            a.setcc_i64(.Eq, .Rax)
+            a.push(.Rax)
+        }
+        .Block => {
+            let end_l = a.new_label()
+            frames.push(CtrlFrame {
+                kind: .Block
+                start_label: end_l
+                else_label: end_l
+                end_label: end_l
+                has_else: false
+            })
+        }
+        .Loop => {
+            let start_l = a.new_label()
+            let end_l = a.new_label()
+            a.bind(start_l)
+            frames.push(CtrlFrame {
+                kind: .Loop
+                start_label: start_l
+                else_label: end_l
+                end_label: end_l
+                has_else: false
+            })
+        }
+        .If => {
+            let else_l = a.new_label()
+            let end_l = a.new_label()
+            a.pop(.Rax)
+            a.cmp_ri32(.Rax, 0i32)
+            a.jcc_rel32(.Eq, else_l)
+            frames.push(CtrlFrame {
+                kind: .If
+                start_label: else_l
+                else_label: else_l
+                end_label: end_l
+                has_else: false
+            })
+        }
+        .Else => {
+            let n = frames.len()
+            if n == 0u64 { return .Err("unexpected Else without If") }
+            let fr = frames[n - 1u64]
+            if fr.kind != .If { return .Err("Else does not match If") }
+            a.jmp_rel32(fr.end_label)
+            a.bind(fr.else_label)
+            frames[n - 1u64] = CtrlFrame { has_else: true, ..fr }
+        }
+        .End => {
+            let n = frames.len()
+            if n == 0u64 { return .Err("unexpected End") }
+            let fr = frames[n - 1u64]
+            frames.truncate(n - 1u64)
+            if fr.kind == .If && !fr.has_else {
+                a.bind(fr.else_label)
+            }
+            a.bind(fr.end_label)
+        }
+        .Br(depth) => {
+            let n = frames.len()
+            if depth >= n { return .Err("Br depth out of range") }
+            let fr = frames[n - 1u64 - depth]
+            let target = if fr.kind == .Loop { fr.start_label } else { fr.end_label }
+            a.jmp_rel32(target)
+        }
+        .BrIf(depth) => {
+            let n = frames.len()
+            if depth >= n { return .Err("BrIf depth out of range") }
+            let fr = frames[n - 1u64 - depth]
+            let target = if fr.kind == .Loop { fr.start_label } else { fr.end_label }
+            a.pop(.Rax)
+            a.cmp_ri32(.Rax, 0i32)
+            a.jcc_rel32(.Ne, target)
+        }
+        .Return => {
+            a.pop(.Rax)
+            a.jmp_rel32(epilogue)
+        }
+        .CallSelf(argc) => {
+            emit_call_self(mut a, fn_entry, argc)?
+        }
+    }
+    .Ok(())
+}
+
+/// Compiles `ops` with explicit parameter count (locals `0..num_params` loaded from SysV args).
+pub fn compile_ir_params(ops: [JitOp], num_params: u64, num_locals: u64) -> Result<Vec<u8>, str> {
+    let a = Assembler.new()
+    let fn_entry = a.new_label()
+    let epilogue = a.new_label()
+    emit_prologue(mut a, fn_entry, num_params, num_locals)?
+    let frames: Vec<CtrlFrame> = Vec.new()
+    let body_end = a.new_label()
+    frames.push(CtrlFrame {
+        kind: .Block
+        start_label: body_end
+        else_label: body_end
+        end_label: body_end
+        has_else: false
+    })
+    for op in ops {
+        emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, op)?
+    }
+    if frames.len() != 1u64 {
+        return .Err("unclosed block/loop/if in JIT IR")
+    }
+    a.bind(body_end)
+    a.pop(.Rax)
+    emit_epilogue(mut a, epilogue)
+    a.finish()
+}
+
+/// Compiles stack-based `JitOp` IR to native x86-64 machine code.
+/// Loads up to 3 register arguments into locals `0..min(num_locals, 3)`.
+pub fn compile_ir(ops: [JitOp], num_locals: u64) -> Result<Vec<u8>, str> {
+    let num_params = std.num.min(num_locals, 3u64)
+    compile_ir_params(ops, num_params, num_locals)
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Wasm binary parser + baseline x86-64 JIT compiler
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct WasmReader {
+    pos: u64
+}
+
+fn WasmReader.remaining(r: WasmReader, data: [u8]) -> u64 {
+    if r.pos >= data.len() { 0u64 } else { data.len() - r.pos }
+}
+
+fn WasmReader.read_u8(mut r: WasmReader, data: [u8]) -> Result<u8, str> {
+    if r.pos >= data.len() {
+        return .Err("unexpected EOF in Wasm binary")
+    }
+    let b = data[r.pos]
+    r.pos = r.pos + 1u64
+    .Ok(b)
+}
+
+@overflow(wrap)
+fn WasmReader.read_u32_leb(mut r: WasmReader, data: [u8]) -> Result<u32, str> {
+    let result = 0u32
+    let shift = 0u32
+    loop {
+        let b = r.read_u8(data)?
+        let low = (b & 0x7Fu8).to_u32()
+        result = result | (low << shift)
+        if (b & 0x80u8) == 0u8 {
+            return .Ok(result)
+        }
+        shift = shift + 7u32
+        if shift >= 35u32 {
+            return .Err("invalid u32 LEB128 in Wasm")
+        }
+    }
+}
+
+@overflow(wrap)
+fn WasmReader.read_i32_leb(mut r: WasmReader, data: [u8]) -> Result<i32, str> {
+    let result = 0u32
+    let shift = 0u32
+    let last = 0u8
+    loop {
+        let b = r.read_u8(data)?
+        last = b
+        let low = (b & 0x7Fu8).to_u32()
+        result = result | (low << shift)
+        shift = shift + 7u32
+        if (b & 0x80u8) == 0u8 { break }
+        if shift >= 35u32 {
+            return .Err("invalid i32 LEB128 in Wasm")
+        }
+    }
+    if shift < 32u32 && (last & 0x40u8) != 0u8 {
+        result = result | (0xFFFFFFFFu32 << shift)
+    }
+    .Ok(result.to_i32())
+}
+
+@overflow(wrap)
+fn WasmReader.read_i64_leb(mut r: WasmReader, data: [u8]) -> Result<i64, str> {
+    let result = 0u64
+    let shift = 0u64
+    let last = 0u8
+    loop {
+        let b = r.read_u8(data)?
+        last = b
+        let low = (b & 0x7Fu8).to_u64()
+        result = result | (low << shift)
+        shift = shift + 7u64
+        if (b & 0x80u8) == 0u8 { break }
+        if shift >= 70u64 {
+            return .Err("invalid i64 LEB128 in Wasm")
+        }
+    }
+    if shift < 64u64 && (last & 0x40u8) != 0u8 {
+        result = result | (0xFFFFFFFFFFFFFFFFu64 << shift)
+    }
+    .Ok(result.to_i64())
+}
+
+fn WasmReader.read_name(mut r: WasmReader, data: [u8]) -> Result<str, str> {
+    let n = r.read_u32_leb(data)?.to_u64()
+    if r.remaining(data) < n {
+        return .Err("Wasm name exceeds bounds")
+    }
+    let out: Vec<u8> = Vec.new()
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        out.push(data[r.pos + i])
+        continue(i + 1u64)
+    }
+    r.pos = r.pos + n
+    try {
+        .Ok(std.text.from_utf8(out)?)
+    } catch {
+        std.Malformed { .. } => .Err("invalid UTF-8 in Wasm export name")
+    }
+}
+
+@derive(Copy)
+struct WasmFuncType {
+    num_params: u64
+    num_results: u64
+}
+
+fn parse_wasm_type_section(data: [u8], start: u64, end: u64) -> Result<Vec<WasmFuncType>, str> {
+    let r = WasmReader { pos: start }
+    let count = r.read_u32_leb(data)?.to_u64()
+    let types: Vec<WasmFuncType> = Vec.new()
+    loop (i: u64 = 0u64) {
+        if i >= count { break }
+        let form = r.read_u8(data)?
+        if form != 0x60u8 { return .Err("expected Wasm functype 0x60") }
+        let np = r.read_u32_leb(data)?.to_u64()
+        loop (p: u64 = 0u64) {
+            if p >= np { break }
+            let _ = r.read_u8(data)?
+            continue(p + 1u64)
+        }
+        let nr = r.read_u32_leb(data)?.to_u64()
+        loop (q: u64 = 0u64) {
+            if q >= nr { break }
+            let _ = r.read_u8(data)?
+            continue(q + 1u64)
+        }
+        types.push(WasmFuncType { num_params: np, num_results: nr })
+        continue(i + 1u64)
+    }
+    if r.pos != end { return .Err("Wasm type section trailing bytes") }
+    .Ok(move types)
+}
+
+fn parse_wasm_func_section(data: [u8], start: u64, end: u64) -> Result<Vec<u64>, str> {
+    let r = WasmReader { pos: start }
+    let count = r.read_u32_leb(data)?.to_u64()
+    let funcs: Vec<u64> = Vec.new()
+    loop (i: u64 = 0u64) {
+        if i >= count { break }
+        funcs.push(r.read_u32_leb(data)?.to_u64())
+        continue(i + 1u64)
+    }
+    if r.pos != end { return .Err("Wasm func section trailing bytes") }
+    .Ok(move funcs)
+}
+
+fn parse_wasm_export_section(data: [u8], start: u64, end: u64, target: str) -> Result<Option<u64>, str> {
+    let r = WasmReader { pos: start }
+    let count = r.read_u32_leb(data)?.to_u64()
+    let found: Option<u64> = .None
+    loop (i: u64 = 0u64) {
+        if i >= count { break }
+        let name = r.read_name(data)?
+        let kind = r.read_u8(data)?
+        let idx = r.read_u32_leb(data)?.to_u64()
+        if kind == 0u8 && name == target {
+            found = .Some(idx)
+        }
+        continue(i + 1u64)
+    }
+    if r.pos != end { return .Err("Wasm export section trailing bytes") }
+    .Ok(found)
+}
+
+@derive(Copy)
+struct CodeSpan {
+    start: u64
+    end: u64
+}
+
+fn parse_wasm_code_section(data: [u8], start: u64, end: u64) -> Result<Vec<CodeSpan>, str> {
+    let r = WasmReader { pos: start }
+    let count = r.read_u32_leb(data)?.to_u64()
+    let spans: Vec<CodeSpan> = Vec.new()
+    loop (i: u64 = 0u64) {
+        if i >= count { break }
+        let sz = r.read_u32_leb(data)?.to_u64()
+        let bs = r.pos
+        let be = bs + sz
+        if be > end { return .Err("Wasm code body exceeds section") }
+        spans.push(CodeSpan { start: bs, end: be })
+        r.pos = be
+        continue(i + 1u64)
+    }
+    if r.pos != end { return .Err("Wasm code section trailing bytes") }
+    .Ok(move spans)
+}
+
+/// Compiles an exported `i32`/`i64` WebAssembly function to native x86-64 machine code.
+/// Supports Type/Function/Export/Code sections, locals, arithmetic, bitwise ops,
+/// comparisons, `block`/`loop`/`if`/`else`/`br`/`br_if`/`return`, and recursive self-`call`.
+pub fn compile_wasm_i64_fn(wasm_bytes: [u8], export_name: str) -> Result<Vec<u8>, str> {
+    if wasm_bytes.len() < 8u64 {
+        return .Err("Wasm binary too short")
+    }
+    if wasm_bytes[0u64] != 0x00u8 || wasm_bytes[1u64] != 0x61u8
+        || wasm_bytes[2u64] != 0x73u8 || wasm_bytes[3u64] != 0x6Du8 {
+        return .Err("invalid Wasm magic header")
+    }
+    if wasm_bytes[4u64] != 0x01u8 || wasm_bytes[5u64] != 0x00u8
+        || wasm_bytes[6u64] != 0x00u8 || wasm_bytes[7u64] != 0x00u8 {
+        return .Err("unsupported Wasm version")
+    }
+
+    let types: Vec<WasmFuncType> = Vec.new()
+    let funcs: Vec<u64> = Vec.new()
+    let export_idx: Option<u64> = .None
+    let bodies: Vec<CodeSpan> = Vec.new()
+
+    let r = WasmReader { pos: 8u64 }
+    loop {
+        if r.remaining(wasm_bytes) == 0u64 { break }
+        let sec_id = r.read_u8(wasm_bytes)?
+        let sec_len = r.read_u32_leb(wasm_bytes)?.to_u64()
+        let sec_start = r.pos
+        let sec_end = sec_start + sec_len
+        if sec_end > wasm_bytes.len() {
+            return .Err("Wasm section exceeds binary length")
+        }
+        match sec_id {
+            1u8 => { types = parse_wasm_type_section(wasm_bytes, sec_start, sec_end)? }
+            3u8 => { funcs = parse_wasm_func_section(wasm_bytes, sec_start, sec_end)? }
+            7u8 => { export_idx = parse_wasm_export_section(wasm_bytes, sec_start, sec_end, export_name)? }
+            10u8 => { bodies = parse_wasm_code_section(wasm_bytes, sec_start, sec_end)? }
+            _ => {}
+        }
+        r.pos = sec_end
+    }
+
+    let fn_idx = match export_idx {
+        .Some(i) => i
+        .None => return .Err("Wasm export '${export_name}' not found")
+    }
+    if fn_idx >= funcs.len() || fn_idx >= bodies.len() {
+        return .Err("Wasm export function index out of range")
+    }
+    let type_idx = funcs[fn_idx]
+    if type_idx >= types.len() {
+        return .Err("Wasm function type index out of range")
+    }
+    let ftype = types[type_idx]
+    let span = bodies[fn_idx]
+
+    let br = WasmReader { pos: span.start }
+    let local_groups = br.read_u32_leb(wasm_bytes)?.to_u64()
+    let extra_locals = 0u64
+    loop (g: u64 = 0u64) {
+        if g >= local_groups { break }
+        let cnt = br.read_u32_leb(wasm_bytes)?.to_u64()
+        let _ = br.read_u8(wasm_bytes)?
+        extra_locals = extra_locals + cnt
+        continue(g + 1u64)
+    }
+    let num_locals = ftype.num_params + extra_locals
+
+    let a = Assembler.new()
+    let fn_entry = a.new_label()
+    let epilogue = a.new_label()
+    emit_prologue(mut a, fn_entry, ftype.num_params, num_locals)?
+
+    let frames: Vec<CtrlFrame> = Vec.new()
+    let body_end = a.new_label()
+    frames.push(CtrlFrame {
+        kind: .Block
+        start_label: body_end
+        else_label: body_end
+        end_label: body_end
+        has_else: false
+    })
+
+    loop {
+        if br.pos >= span.end { break }
+        let opc = br.read_u8(wasm_bytes)?
+        match opc {
+            0x00u8 => a.ud2() // unreachable
+            0x01u8 => a.nop() // nop
+            0x02u8 => {
+                // block bt
+                let _ = br.read_u8(wasm_bytes)?
+                emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .Block)?
+            }
+            0x03u8 => {
+                // loop bt
+                let _ = br.read_u8(wasm_bytes)?
+                emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .Loop)?
+            }
+            0x04u8 => {
+                // if bt
+                let _ = br.read_u8(wasm_bytes)?
+                emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .If)?
+            }
+            0x05u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .Else)?
+            0x0Bu8 => {
+                emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .End)?
+                if frames.len() == 0u64 { break }
+            }
+            0x0Cu8 => {
+                let d = br.read_u32_leb(wasm_bytes)?.to_u64()
+                emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .Br(d))?
+            }
+            0x0Du8 => {
+                let d = br.read_u32_leb(wasm_bytes)?.to_u64()
+                emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .BrIf(d))?
+            }
+            0x0Fu8 => {
+                if ftype.num_results == 0u64 {
+                    a.xor_rr(.Rax, .Rax)
+                    a.jmp_rel32(epilogue)
+                } else {
+                    emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .Return)?
+                }
+            }
+            0x10u8 => {
+                let callee = br.read_u32_leb(wasm_bytes)?.to_u64()
+                if callee != fn_idx {
+                    return .Err("Wasm JIT only supports recursive self-calls")
+                }
+                emit_call_self(mut a, fn_entry, ftype.num_params)?
+            }
+            0x1Au8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .Drop)?
+            0x20u8 => {
+                let idx = br.read_u32_leb(wasm_bytes)?.to_u64()
+                emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .LocalGet(idx))?
+            }
+            0x21u8 => {
+                let idx = br.read_u32_leb(wasm_bytes)?.to_u64()
+                emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .LocalSet(idx))?
+            }
+            0x22u8 => {
+                let idx = br.read_u32_leb(wasm_bytes)?.to_u64()
+                emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .LocalTee(idx))?
+            }
+            0x41u8 => {
+                let v = br.read_i32_leb(wasm_bytes)?
+                emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .ConstI64(v.to_i64()))?
+            }
+            0x42u8 => {
+                let v = br.read_i64_leb(wasm_bytes)?
+                emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .ConstI64(v))?
+            }
+            0x45u8 | 0x50u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .Eqz)?
+            0x46u8 | 0x51u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .Eq)?
+            0x47u8 | 0x52u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .Ne)?
+            0x48u8 | 0x53u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .LtS)?
+            0x49u8 | 0x54u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .LtU)?
+            0x4Au8 | 0x55u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .GtS)?
+            0x4Bu8 | 0x56u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .GtU)?
+            0x4Cu8 | 0x57u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .LeS)?
+            0x4Du8 | 0x58u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .LeU)?
+            0x4Eu8 | 0x59u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .GeS)?
+            0x4Fu8 | 0x5Au8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .GeU)?
+            0x6Au8 | 0x7Cu8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .Add)?
+            0x6Bu8 | 0x7Du8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .Sub)?
+            0x6Cu8 | 0x7Eu8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .Mul)?
+            0x6Du8 | 0x7Fu8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .DivS)?
+            0x6Eu8 | 0x80u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .DivU)?
+            0x6Fu8 | 0x81u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .RemS)?
+            0x70u8 | 0x82u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .RemU)?
+            0x71u8 | 0x83u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .And)?
+            0x72u8 | 0x84u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .Or)?
+            0x73u8 | 0x85u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .Xor)?
+            0x74u8 | 0x86u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .Shl)?
+            0x75u8 | 0x87u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .ShrS)?
+            0x76u8 => {
+                // i32.shr_u: zero-extend operand before unsigned right shift
+                a.pop(.Rcx)
+                a.pop(.Rax)
+                a.mov_rr32(.Rax, .Rax)
+                a.shr_cl(.Rax)
+                a.push(.Rax)
+            }
+            0x88u8 => emit_ir_op(mut a, mut frames, fn_entry, epilogue, num_locals, .ShrU)?
+            0xA7u8 => {
+                // i32.wrap_i64
+                a.pop(.Rax)
+                a.movsxd_rr(.Rax, .Rax)
+                a.push(.Rax)
+            }
+            0xACu8 => {
+                // i64.extend_i32_s
+                a.pop(.Rax)
+                a.movsxd_rr(.Rax, .Rax)
+                a.push(.Rax)
+            }
+            0xADu8 => {
+                // i64.extend_i32_u
+                a.pop(.Rax)
+                a.mov_rr32(.Rax, .Rax)
+                a.push(.Rax)
+            }
+            _ => return .Err("unsupported Wasm opcode ${opc}")
+        }
+    }
+
+    if frames.len() != 0u64 {
+        return .Err("unclosed block/loop/if in Wasm function")
+    }
+    if ftype.num_results == 0u64 {
+        a.xor_rr(.Rax, .Rax)
+    } else {
+        a.pop(.Rax)
+    }
+    emit_epilogue(mut a, epilogue)
+    a.finish()
+}
+
+/// Builds the IR program for recursive Fibonacci: `if (n <= 1) return n; return fib(n-1) + fib(n-2)`.
+fn fib_ir() -> Vec<JitOp> {
+    let ops: Vec<JitOp> = Vec.new()
+    ops.push(.LocalGet(0u64))
+    ops.push(.ConstI64(1i64))
+    ops.push(.LeS)
+    ops.push(.If)
+    ops.push(.LocalGet(0u64))
+    ops.push(.Return)
+    ops.push(.End)
+    ops.push(.LocalGet(0u64))
+    ops.push(.ConstI64(1i64))
+    ops.push(.Sub)
+    ops.push(.CallSelf(1u64))
+    ops.push(.LocalGet(0u64))
+    ops.push(.ConstI64(2i64))
+    ops.push(.Sub)
+    ops.push(.CallSelf(1u64))
+    ops.push(.Add)
+    ops
+}
+
+/// Builds the IR program for `sum(1..=n)` using a loop.
+fn sum_ir() -> Vec<JitOp> {
+    let ops: Vec<JitOp> = Vec.new()
+    // local 0 = n, local 1 = i, local 2 = acc
+    ops.push(.ConstI64(1i64))
+    ops.push(.LocalSet(1u64))
+    ops.push(.ConstI64(0i64))
+    ops.push(.LocalSet(2u64))
+    ops.push(.Loop)
+    ops.push(.LocalGet(1u64))
+    ops.push(.LocalGet(0u64))
+    ops.push(.LeS)
+    ops.push(.If)
+    ops.push(.LocalGet(2u64))
+    ops.push(.LocalGet(1u64))
+    ops.push(.Add)
+    ops.push(.LocalSet(2u64))
+    ops.push(.LocalGet(1u64))
+    ops.push(.ConstI64(1i64))
+    ops.push(.Add)
+    ops.push(.LocalSet(1u64))
+    ops.push(.Br(1u64))
+    ops.push(.End)
+    ops.push(.End)
+    ops.push(.LocalGet(2u64))
+    ops
+}
+
+/// Builds the IR program for `a * b + (a ^ b)`.
+fn arith_ir() -> Vec<JitOp> {
+    let ops: Vec<JitOp> = Vec.new()
+    ops.push(.LocalGet(0u64))
+    ops.push(.LocalGet(1u64))
+    ops.push(.Mul)
+    ops.push(.LocalGet(0u64))
+    ops.push(.LocalGet(1u64))
+    ops.push(.Xor)
+    ops.push(.Add)
+    ops
+}
+
+/// Compiles and executes `fib(20)`, `sum(1..1000)`, and `arith(17, 25)` natively via mmap/mprotect.
+pub fn run_self_benchmark() -> str needs { JitExec } {
+    let fib_code = match compile_ir_params(fib_ir(), 1u64, 1u64) {
+        .Ok(c) => move c
+        .Err(e) => return "jit error (fib): $e"
+    }
+    let sum_code = match compile_ir_params(sum_ir(), 1u64, 3u64) {
+        .Ok(c) => move c
+        .Err(e) => return "jit error (sum): $e"
+    }
+    let arith_code = match compile_ir_params(arith_ir(), 2u64, 2u64) {
+        .Ok(c) => move c
+        .Err(e) => return "jit error (arith): $e"
+    }
+    let fib_res = run_i64_1(fib_code, 20i64)
+    let sum_res = run_i64_1(sum_code, 1000i64)
+    let arith_res = run_i64_2(arith_code, 17i64, 25i64)
+    "jit: fib(20)=$fib_res, sum(1000)=$sum_res, arith(17,25)=$arith_res"
+}

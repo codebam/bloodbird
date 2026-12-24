@@ -1,0 +1,598 @@
+/// SysV AMD64 x86-64 machine-code assembler with label patching.
+namespace libjit
+
+/// General-purpose x86-64 registers (encoding 0..15).
+@derive(Copy, Eq)
+pub enum Reg {
+    Rax
+    Rcx
+    Rdx
+    Rbx
+    Rsp
+    Rbp
+    Rsi
+    Rdi
+    R8
+    R9
+    R10
+    R11
+    R12
+    R13
+    R14
+    R15
+}
+
+pub fn Reg.code(r: Reg) -> u8 {
+    match r {
+        .Rax => 0u8
+        .Rcx => 1u8
+        .Rdx => 2u8
+        .Rbx => 3u8
+        .Rsp => 4u8
+        .Rbp => 5u8
+        .Rsi => 6u8
+        .Rdi => 7u8
+        .R8 => 8u8
+        .R9 => 9u8
+        .R10 => 10u8
+        .R11 => 11u8
+        .R12 => 12u8
+        .R13 => 13u8
+        .R14 => 14u8
+        .R15 => 15u8
+    }
+}
+
+/// Condition codes for Jcc / SETcc instructions.
+@derive(Copy, Eq)
+pub enum Cond {
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    Below
+    BelowEq
+    Above
+    AboveEq
+}
+
+pub fn Cond.code(c: Cond) -> u8 {
+    match c {
+        .Eq => 4u8
+        .Ne => 5u8
+        .Lt => 12u8
+        .Le => 14u8
+        .Gt => 15u8
+        .Ge => 13u8
+        .Below => 2u8
+        .BelowEq => 6u8
+        .Above => 7u8
+        .AboveEq => 3u8
+    }
+}
+
+/// Opaque jump/call target label managed by an `Assembler`.
+@derive(Copy, Eq)
+pub struct Label {
+    priv id: u64
+}
+
+@derive(Copy)
+struct Fixup {
+    label_id: u64
+    patch_off: u64
+    next_ip: u64
+}
+
+/// Incremental x86-64 machine-code buffer with forward and backward label fixups.
+pub struct Assembler {
+    priv code: Vec<u8>
+    priv targets: Vec<Option<u64>>
+    priv fixups: Vec<Fixup>
+}
+
+pub fn Assembler.new() -> Assembler {
+    Assembler {
+        code: Vec.new()
+        targets: Vec.new()
+        fixups: Vec.new()
+    }
+}
+
+pub fn Assembler.len(a: Assembler) -> u64 {
+    a.code.len()
+}
+
+pub fn Assembler.bytes(a: Assembler) -> Vec<u8> {
+    a.code.clone()
+}
+
+pub fn Assembler.new_label(mut a: Assembler) -> Label {
+    let id = a.targets.len()
+    a.targets.push(.None)
+    Label { id }
+}
+
+pub fn Assembler.bind(mut a: Assembler, label: Label) {
+    let pos = a.code.len()
+    a.targets[label.id] = .Some(pos)
+}
+
+@overflow(wrap)
+fn u32_byte(v: u32, shift: u32) -> u8 {
+    ((v >> shift) & 0xFFu32).to_u8()
+}
+
+@overflow(wrap)
+fn u64_byte(v: u64, shift: u64) -> u8 {
+    ((v >> shift) & 0xFFu64).to_u8()
+}
+
+fn i32_to_u32_bits(v: i32) -> u32 {
+    v.to_u32()
+}
+
+fn i64_to_u64_bits(v: i64) -> u64 {
+    v.to_u64()
+}
+
+fn encode_rex(w: bool, reg: u8, idx: u8, rm: u8) -> u8 {
+    let b = 0x40u8
+    let b1 = if w { b | 0x08u8 } else { b }
+    let b2 = if reg >= 8u8 { b1 | 0x04u8 } else { b1 }
+    let b3 = if idx >= 8u8 { b2 | 0x02u8 } else { b2 }
+    if rm >= 8u8 { b3 | 0x01u8 } else { b3 }
+}
+
+@overflow(wrap)
+fn encode_modrm(mod_bits: u8, reg: u8, rm: u8) -> u8 {
+    ((mod_bits & 3u8) << 6u8) | ((reg & 7u8) << 3u8) | (rm & 7u8)
+}
+
+@overflow(wrap)
+fn encode_sib(scale: u8, idx: u8, base: u8) -> u8 {
+    ((scale & 3u8) << 6u8) | ((idx & 7u8) << 3u8) | (base & 7u8)
+}
+
+fn fits_i8(v: i32) -> bool {
+    v >= -128i32 && v <= 127i32
+}
+
+fn Assembler.emit_u8(mut a: Assembler, b: u8) {
+    a.code.push(b)
+}
+
+fn Assembler.emit_i32(mut a: Assembler, v: i32) {
+    let u = i32_to_u32_bits(v)
+    a.code.push(u32_byte(u, 0u32))
+    a.code.push(u32_byte(u, 8u32))
+    a.code.push(u32_byte(u, 16u32))
+    a.code.push(u32_byte(u, 24u32))
+}
+
+fn Assembler.emit_u32(mut a: Assembler, v: u32) {
+    a.code.push(u32_byte(v, 0u32))
+    a.code.push(u32_byte(v, 8u32))
+    a.code.push(u32_byte(v, 16u32))
+    a.code.push(u32_byte(v, 24u32))
+}
+
+fn Assembler.emit_i64(mut a: Assembler, v: i64) {
+    let u = i64_to_u64_bits(v)
+    a.code.push(u64_byte(u, 0u64))
+    a.code.push(u64_byte(u, 8u64))
+    a.code.push(u64_byte(u, 16u64))
+    a.code.push(u64_byte(u, 24u64))
+    a.code.push(u64_byte(u, 32u64))
+    a.code.push(u64_byte(u, 40u64))
+    a.code.push(u64_byte(u, 48u64))
+    a.code.push(u64_byte(u, 56u64))
+}
+
+fn Assembler.emit_rex_opt(mut a: Assembler, w: bool, reg: u8, idx: u8, rm: u8) {
+    if w || reg >= 8u8 || idx >= 8u8 || rm >= 8u8 {
+        a.emit_u8(encode_rex(w, reg, idx, rm))
+    }
+}
+
+/// Emits ModRM (+ optional SIB for RSP/R12) + displacement for `[base + disp]`.
+/// Forces disp8=0 encoding for RBP/R13 since mod=00 rm=101 means RIP-relative.
+fn Assembler.emit_mem(mut a: Assembler, reg_field: u8, base: u8, disp: i32) {
+    let low = base & 7u8
+    if disp == 0i32 && low != 5u8 {
+        a.emit_u8(encode_modrm(0u8, reg_field, low))
+        if low == 4u8 {
+            a.emit_u8(encode_sib(0u8, 4u8, 4u8))
+        }
+    } else if fits_i8(disp) {
+        a.emit_u8(encode_modrm(1u8, reg_field, low))
+        if low == 4u8 {
+            a.emit_u8(encode_sib(0u8, 4u8, 4u8))
+        }
+        a.emit_u8(u32_byte(i32_to_u32_bits(disp), 0u32))
+    } else {
+        a.emit_u8(encode_modrm(2u8, reg_field, low))
+        if low == 4u8 {
+            a.emit_u8(encode_sib(0u8, 4u8, 4u8))
+        }
+        a.emit_i32(disp)
+    }
+}
+
+@overflow(wrap)
+fn patch_i32(mut code: Vec<u8>, off: u64, val: i32) {
+    let u = i32_to_u32_bits(val)
+    code[off] = u32_byte(u, 0u32)
+    code[off + 1u64] = u32_byte(u, 8u32)
+    code[off + 2u64] = u32_byte(u, 16u32)
+    code[off + 3u64] = u32_byte(u, 24u32)
+}
+
+pub fn Assembler.nop(mut a: Assembler) {
+    a.emit_u8(0x90u8)
+}
+
+pub fn Assembler.ret(mut a: Assembler) {
+    a.emit_u8(0xC3u8)
+}
+
+pub fn Assembler.ud2(mut a: Assembler) {
+    a.emit_u8(0x0Fu8)
+    a.emit_u8(0x0Bu8)
+}
+
+pub fn Assembler.push(mut a: Assembler, r: Reg) {
+    let c = r.code()
+    if c >= 8u8 {
+        a.emit_u8(0x41u8)
+    }
+    a.emit_u8(0x50u8 + (c & 7u8))
+}
+
+pub fn Assembler.pop(mut a: Assembler, r: Reg) {
+    let c = r.code()
+    if c >= 8u8 {
+        a.emit_u8(0x41u8)
+    }
+    a.emit_u8(0x58u8 + (c & 7u8))
+}
+
+pub fn Assembler.mov_rr(mut a: Assembler, dst: Reg, src: Reg) {
+    let d = dst.code()
+    let s = src.code()
+    a.emit_u8(encode_rex(true, s, 0u8, d))
+    a.emit_u8(0x89u8)
+    a.emit_u8(encode_modrm(3u8, s, d))
+}
+
+/// 32-bit register move; zero-extends into 64-bit `dst`.
+pub fn Assembler.mov_rr32(mut a: Assembler, dst: Reg, src: Reg) {
+    let d = dst.code()
+    let s = src.code()
+    a.emit_rex_opt(false, s, 0u8, d)
+    a.emit_u8(0x89u8)
+    a.emit_u8(encode_modrm(3u8, s, d))
+}
+
+/// Sign-extends low 32 bits of `src` into 64-bit `dst`.
+pub fn Assembler.movsxd_rr(mut a: Assembler, dst: Reg, src: Reg) {
+    let d = dst.code()
+    let s = src.code()
+    a.emit_u8(encode_rex(true, d, 0u8, s))
+    a.emit_u8(0x63u8)
+    a.emit_u8(encode_modrm(3u8, d, s))
+}
+
+/// Full 64-bit immediate move (`movabs dst, imm64`).
+pub fn Assembler.mov_ri64(mut a: Assembler, dst: Reg, imm: i64) {
+    let d = dst.code()
+    a.emit_u8(encode_rex(true, 0u8, 0u8, d))
+    a.emit_u8(0xB8u8 + (d & 7u8))
+    a.emit_i64(imm)
+}
+
+/// 32-bit unsigned immediate move; zero-extends into 64-bit `dst`.
+pub fn Assembler.mov_ri32_zx(mut a: Assembler, dst: Reg, imm: u32) {
+    let d = dst.code()
+    a.emit_rex_opt(false, 0u8, 0u8, d)
+    a.emit_u8(0xB8u8 + (d & 7u8))
+    a.emit_u32(imm)
+}
+
+/// Loads 64-bit value from `[base + disp]` into `dst`.
+pub fn Assembler.mov_rm(mut a: Assembler, dst: Reg, base: Reg, disp: i32) {
+    let d = dst.code()
+    let b = base.code()
+    a.emit_u8(encode_rex(true, d, 0u8, b))
+    a.emit_u8(0x8Bu8)
+    a.emit_mem(d, b, disp)
+}
+
+/// Stores 64-bit value from `src` into `[base + disp]`.
+pub fn Assembler.mov_mr(mut a: Assembler, base: Reg, disp: i32, src: Reg) {
+    let b = base.code()
+    let s = src.code()
+    a.emit_u8(encode_rex(true, s, 0u8, b))
+    a.emit_u8(0x89u8)
+    a.emit_mem(s, b, disp)
+}
+
+/// Computes effective address `[base + disp]` into `dst`.
+pub fn Assembler.lea_rm(mut a: Assembler, dst: Reg, base: Reg, disp: i32) {
+    let d = dst.code()
+    let b = base.code()
+    a.emit_u8(encode_rex(true, d, 0u8, b))
+    a.emit_u8(0x8Du8)
+    a.emit_mem(d, b, disp)
+}
+
+pub fn Assembler.add_rr(mut a: Assembler, dst: Reg, src: Reg) {
+    let d = dst.code()
+    let s = src.code()
+    a.emit_u8(encode_rex(true, s, 0u8, d))
+    a.emit_u8(0x01u8)
+    a.emit_u8(encode_modrm(3u8, s, d))
+}
+
+pub fn Assembler.add_ri32(mut a: Assembler, dst: Reg, imm: i32) {
+    let d = dst.code()
+    a.emit_u8(encode_rex(true, 0u8, 0u8, d))
+    if fits_i8(imm) {
+        a.emit_u8(0x83u8)
+        a.emit_u8(encode_modrm(3u8, 0u8, d))
+        a.emit_u8(u32_byte(i32_to_u32_bits(imm), 0u32))
+    } else {
+        a.emit_u8(0x81u8)
+        a.emit_u8(encode_modrm(3u8, 0u8, d))
+        a.emit_i32(imm)
+    }
+}
+
+pub fn Assembler.sub_rr(mut a: Assembler, dst: Reg, src: Reg) {
+    let d = dst.code()
+    let s = src.code()
+    a.emit_u8(encode_rex(true, s, 0u8, d))
+    a.emit_u8(0x29u8)
+    a.emit_u8(encode_modrm(3u8, s, d))
+}
+
+pub fn Assembler.sub_ri32(mut a: Assembler, dst: Reg, imm: i32) {
+    let d = dst.code()
+    a.emit_u8(encode_rex(true, 0u8, 0u8, d))
+    if fits_i8(imm) {
+        a.emit_u8(0x83u8)
+        a.emit_u8(encode_modrm(3u8, 5u8, d))
+        a.emit_u8(u32_byte(i32_to_u32_bits(imm), 0u32))
+    } else {
+        a.emit_u8(0x81u8)
+        a.emit_u8(encode_modrm(3u8, 5u8, d))
+        a.emit_i32(imm)
+    }
+}
+
+pub fn Assembler.imul_rr(mut a: Assembler, dst: Reg, src: Reg) {
+    let d = dst.code()
+    let s = src.code()
+    a.emit_u8(encode_rex(true, d, 0u8, s))
+    a.emit_u8(0x0Fu8)
+    a.emit_u8(0xAFu8)
+    a.emit_u8(encode_modrm(3u8, d, s))
+}
+
+/// Sign-extends RAX into RDX:RAX.
+pub fn Assembler.cqo(mut a: Assembler) {
+    a.emit_u8(0x48u8)
+    a.emit_u8(0x99u8)
+}
+
+/// Signed divide RDX:RAX by `src`. Quotient in RAX, remainder in RDX.
+pub fn Assembler.idiv_r(mut a: Assembler, src: Reg) {
+    let s = src.code()
+    a.emit_u8(encode_rex(true, 0u8, 0u8, s))
+    a.emit_u8(0xF7u8)
+    a.emit_u8(encode_modrm(3u8, 7u8, s))
+}
+
+/// Unsigned divide RDX:RAX by `src`. Quotient in RAX, remainder in RDX.
+pub fn Assembler.div_r(mut a: Assembler, src: Reg) {
+    let s = src.code()
+    a.emit_u8(encode_rex(true, 0u8, 0u8, s))
+    a.emit_u8(0xF7u8)
+    a.emit_u8(encode_modrm(3u8, 6u8, s))
+}
+
+pub fn Assembler.and_rr(mut a: Assembler, dst: Reg, src: Reg) {
+    let d = dst.code()
+    let s = src.code()
+    a.emit_u8(encode_rex(true, s, 0u8, d))
+    a.emit_u8(0x21u8)
+    a.emit_u8(encode_modrm(3u8, s, d))
+}
+
+pub fn Assembler.and_ri32(mut a: Assembler, dst: Reg, imm: i32) {
+    let d = dst.code()
+    a.emit_u8(encode_rex(true, 0u8, 0u8, d))
+    if fits_i8(imm) {
+        a.emit_u8(0x83u8)
+        a.emit_u8(encode_modrm(3u8, 4u8, d))
+        a.emit_u8(u32_byte(i32_to_u32_bits(imm), 0u32))
+    } else {
+        a.emit_u8(0x81u8)
+        a.emit_u8(encode_modrm(3u8, 4u8, d))
+        a.emit_i32(imm)
+    }
+}
+
+pub fn Assembler.or_rr(mut a: Assembler, dst: Reg, src: Reg) {
+    let d = dst.code()
+    let s = src.code()
+    a.emit_u8(encode_rex(true, s, 0u8, d))
+    a.emit_u8(0x09u8)
+    a.emit_u8(encode_modrm(3u8, s, d))
+}
+
+pub fn Assembler.xor_rr(mut a: Assembler, dst: Reg, src: Reg) {
+    let d = dst.code()
+    let s = src.code()
+    a.emit_u8(encode_rex(true, s, 0u8, d))
+    a.emit_u8(0x31u8)
+    a.emit_u8(encode_modrm(3u8, s, d))
+}
+
+pub fn Assembler.shl_cl(mut a: Assembler, dst: Reg) {
+    let d = dst.code()
+    a.emit_u8(encode_rex(true, 0u8, 0u8, d))
+    a.emit_u8(0xD3u8)
+    a.emit_u8(encode_modrm(3u8, 4u8, d))
+}
+
+pub fn Assembler.shr_cl(mut a: Assembler, dst: Reg) {
+    let d = dst.code()
+    a.emit_u8(encode_rex(true, 0u8, 0u8, d))
+    a.emit_u8(0xD3u8)
+    a.emit_u8(encode_modrm(3u8, 5u8, d))
+}
+
+pub fn Assembler.sar_cl(mut a: Assembler, dst: Reg) {
+    let d = dst.code()
+    a.emit_u8(encode_rex(true, 0u8, 0u8, d))
+    a.emit_u8(0xD3u8)
+    a.emit_u8(encode_modrm(3u8, 7u8, d))
+}
+
+pub fn Assembler.neg_r(mut a: Assembler, dst: Reg) {
+    let d = dst.code()
+    a.emit_u8(encode_rex(true, 0u8, 0u8, d))
+    a.emit_u8(0xF7u8)
+    a.emit_u8(encode_modrm(3u8, 3u8, d))
+}
+
+pub fn Assembler.not_r(mut a: Assembler, dst: Reg) {
+    let d = dst.code()
+    a.emit_u8(encode_rex(true, 0u8, 0u8, d))
+    a.emit_u8(0xF7u8)
+    a.emit_u8(encode_modrm(3u8, 2u8, d))
+}
+
+pub fn Assembler.cmp_rr(mut a: Assembler, lhs: Reg, rhs: Reg) {
+    let l = lhs.code()
+    let r = rhs.code()
+    a.emit_u8(encode_rex(true, r, 0u8, l))
+    a.emit_u8(0x39u8)
+    a.emit_u8(encode_modrm(3u8, r, l))
+}
+
+pub fn Assembler.cmp_ri32(mut a: Assembler, lhs: Reg, imm: i32) {
+    let l = lhs.code()
+    a.emit_u8(encode_rex(true, 0u8, 0u8, l))
+    if fits_i8(imm) {
+        a.emit_u8(0x83u8)
+        a.emit_u8(encode_modrm(3u8, 7u8, l))
+        a.emit_u8(u32_byte(i32_to_u32_bits(imm), 0u32))
+    } else {
+        a.emit_u8(0x81u8)
+        a.emit_u8(encode_modrm(3u8, 7u8, l))
+        a.emit_i32(imm)
+    }
+}
+
+pub fn Assembler.test_rr(mut a: Assembler, lhs: Reg, rhs: Reg) {
+    let l = lhs.code()
+    let r = rhs.code()
+    a.emit_u8(encode_rex(true, r, 0u8, l))
+    a.emit_u8(0x85u8)
+    a.emit_u8(encode_modrm(3u8, r, l))
+}
+
+/// Sets low byte of `dst` to 1 if `cond` holds, else 0.
+/// Always emits REX for `dst >= 4` so SPL/BPL/SIL/DIL are addressed instead of AH..BH.
+pub fn Assembler.setcc(mut a: Assembler, cond: Cond, dst: Reg) {
+    let d = dst.code()
+    if d >= 4u8 {
+        a.emit_u8(encode_rex(false, 0u8, 0u8, d))
+    }
+    a.emit_u8(0x0Fu8)
+    a.emit_u8(0x90u8 + cond.code())
+    a.emit_u8(encode_modrm(3u8, 0u8, d))
+}
+
+/// Zero-extends low 8 bits of `src` into 64-bit `dst`.
+pub fn Assembler.movzx_r64_r8(mut a: Assembler, dst: Reg, src: Reg) {
+    let d = dst.code()
+    let s = src.code()
+    a.emit_u8(encode_rex(true, d, 0u8, s))
+    a.emit_u8(0x0Fu8)
+    a.emit_u8(0xB6u8)
+    a.emit_u8(encode_modrm(3u8, d, s))
+}
+
+/// Materializes condition boolean (0 or 1) into full 64-bit `dst`.
+pub fn Assembler.setcc_i64(mut a: Assembler, cond: Cond, dst: Reg) {
+    a.setcc(cond, dst)
+    a.movzx_r64_r8(dst, dst)
+}
+
+pub fn Assembler.jmp_rel32_raw(mut a: Assembler, disp: i32) {
+    a.emit_u8(0xE9u8)
+    a.emit_i32(disp)
+}
+
+pub fn Assembler.jcc_rel32_raw(mut a: Assembler, cond: Cond, disp: i32) {
+    a.emit_u8(0x0Fu8)
+    a.emit_u8(0x80u8 + cond.code())
+    a.emit_i32(disp)
+}
+
+pub fn Assembler.call_rel32_raw(mut a: Assembler, disp: i32) {
+    a.emit_u8(0xE8u8)
+    a.emit_i32(disp)
+}
+
+pub fn Assembler.jmp_rel32(mut a: Assembler, label: Label) {
+    a.emit_u8(0xE9u8)
+    let patch_off = a.code.len()
+    a.emit_i32(0i32)
+    let next_ip = a.code.len()
+    a.fixups.push(Fixup { label_id: label.id, patch_off, next_ip })
+}
+
+pub fn Assembler.jcc_rel32(mut a: Assembler, cond: Cond, label: Label) {
+    a.emit_u8(0x0Fu8)
+    a.emit_u8(0x80u8 + cond.code())
+    let patch_off = a.code.len()
+    a.emit_i32(0i32)
+    let next_ip = a.code.len()
+    a.fixups.push(Fixup { label_id: label.id, patch_off, next_ip })
+}
+
+pub fn Assembler.call_rel32(mut a: Assembler, label: Label) {
+    a.emit_u8(0xE8u8)
+    let patch_off = a.code.len()
+    a.emit_i32(0i32)
+    let next_ip = a.code.len()
+    a.fixups.push(Fixup { label_id: label.id, patch_off, next_ip })
+}
+
+/// Resolves all label fixups and returns finalized machine code bytes.
+pub fn Assembler.finish(move a: Assembler) -> Result<Vec<u8>, str> {
+    let n = a.fixups.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        let fx = a.fixups[i]
+        let tgt_opt = a.targets[fx.label_id]
+        match tgt_opt {
+            .None => return .Err("unbound JIT label ${fx.label_id}")
+            .Some(target) => {
+                let delta = target.to_i64() - fx.next_ip.to_i64()
+                if delta < -2147483648i64 || delta > 2147483647i64 {
+                    return .Err("JIT rel32 branch out of range")
+                }
+                patch_i32(mut a.code, fx.patch_off, delta.to_i32())
+            }
+        }
+        continue(i + 1u64)
+    }
+    .Ok(move a.code)
+}
