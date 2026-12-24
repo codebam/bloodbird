@@ -1,0 +1,211 @@
+namespace libwebdriver;
+
+fn str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < s.len() {
+        out.push(s.byte(i))
+        i = i + 1u64
+    }
+    out
+}
+
+fn create_session_id(mut srv: WebDriverServer) -> str {
+    let resp = srv.handle_request("POST", "/session", "{}")
+    assert resp.status == 200u16
+    match parse_json(resp.body) {
+        .Ok(v) => match json_obj_get(v, "value") {
+            .Some(inner) => match json_obj_get_str(inner, "sessionId") {
+                .Some(id) => id,
+                .None => { assert false; "" },
+            },
+            .None => { assert false; "" },
+        },
+        .Err(_) => { assert false; "" },
+    }
+}
+
+test "GET /status reports ready" {
+    let srv = WebDriverServer.new()
+    let r = srv.handle_request("GET", "/status", "")
+    assert r.status == 200u16
+    assert r.body.contains("\"ready\":true")
+    let bad = srv.handle_request("POST", "/status", "")
+    assert bad.status == 405u16
+}
+
+test "POST /session creates session and DELETE /session removes it" {
+    let srv = WebDriverServer.new()
+    let sid = create_session_id(mut srv)
+    assert sid.len() > 0u64
+    assert srv.sessions.len() == 1u64
+    let del = srv.handle_request("DELETE", "/session/$sid", "")
+    assert del.status == 200u16
+    assert srv.sessions.len() == 0u64
+    let del2 = srv.handle_request("DELETE", "/session/$sid", "")
+    assert del2.status == 404u16
+    assert del2.body.contains("invalid session id")
+}
+
+test "invalid session id returns W3C 404 error" {
+    let srv = WebDriverServer.new()
+    let r1 = srv.handle_request("GET", "/session/nonexistent/title", "")
+    assert r1.status == 404u16
+    assert r1.body.contains("invalid session id")
+    let r2 = srv.handle_request("GET", "/session/nonexistent/url", "")
+    assert r2.status == 404u16
+    assert r2.body.contains("invalid session id")
+}
+
+test "navigate data URL get url title and source" {
+    let srv = WebDriverServer.new()
+    let sid = create_session_id(mut srv)
+    let url = "data:text/html,<title>Hello WD</title><h1>Heading</h1><p>Body</p>"
+    let nav = srv.handle_request("POST", "/session/$sid/url", "{\"url\":${json_escape_str(url)}}")
+    assert nav.status == 200u16
+
+    let ru = srv.handle_request("GET", "/session/$sid/url", "")
+    assert ru.status == 200u16
+    assert ru.body.contains("data:text/html")
+
+    let rt = srv.handle_request("GET", "/session/$sid/title", "")
+    assert rt.status == 200u16
+    assert rt.body.contains("\"Hello WD\"")
+
+    let rs = srv.handle_request("GET", "/session/$sid/source", "")
+    assert rs.status == 200u16
+    assert rs.body.contains("Heading")
+}
+
+test "navigate data base64 and about URLs" {
+    let srv = WebDriverServer.new()
+    let sid = create_session_id(mut srv)
+    // "<title>B64</title><p>ok</p>" encoded in base64
+    let raw_html = str_to_bytes("<title>B64</title><p>ok</p>")
+    let b64_html = base64_encode(raw_html.view_of())
+    let nav = srv.handle_request("POST", "/session/$sid/url", "{\"url\":\"data:text/html;base64,$b64_html\"}")
+    assert nav.status == 200u16
+    let rt = srv.handle_request("GET", "/session/$sid/title", "")
+    assert rt.status == 200u16 && rt.body.contains("\"B64\"")
+
+    let ab = srv.handle_request("POST", "/session/$sid/url", "{\"url\":\"about:bloodbird\"}")
+    assert ab.status == 200u16
+    let rt2 = srv.handle_request("GET", "/session/$sid/title", "")
+    assert rt2.status == 200u16 && rt2.body.contains("\"Bloodbird\"")
+}
+
+test "execute/sync evaluates JS and syncs DOM title mutation" {
+    let srv = WebDriverServer.new()
+    let sid = create_session_id(mut srv)
+    let _n = srv.handle_request("POST", "/session/$sid/url", "{\"url\":\"data:text/html,<title>Old</title><div id='x'>1</div>\"}")
+
+    let r_num = srv.handle_request("POST", "/session/$sid/execute/sync", "{\"script\":\"20 + 22\"}")
+    assert r_num.status == 200u16
+    assert r_num.body == "{\"value\":42}"
+
+    let r_str = srv.handle_request("POST", "/session/$sid/execute/sync", "{\"script\":\"'hi' + '!'\"}")
+    assert r_str.status == 200u16
+    assert r_str.body == "{\"value\":\"hi!\"}"
+
+    let r_mut = srv.handle_request("POST", "/session/$sid/execute/sync", "{\"script\":\"document.title = 'New'; document.title\"}")
+    assert r_mut.status == 200u16
+    assert r_mut.body == "{\"value\":\"New\"}"
+
+    let rt = srv.handle_request("GET", "/session/$sid/title", "")
+    assert rt.body == "{\"value\":\"New\"}"
+}
+
+test "element and elements locate via css selector and tag name" {
+    let srv = WebDriverServer.new()
+    let sid = create_session_id(mut srv)
+    let html = "data:text/html,<div id='main'><p class='item'>A</p><p class='item'>B</p><span>C</span></div>"
+    let _n = srv.handle_request("POST", "/session/$sid/url", "{\"url\":${json_escape_str(html)}}")
+
+    let e1 = srv.handle_request("POST", "/session/$sid/element", "{\"using\":\"css selector\",\"value\":\"#main\"}")
+    assert e1.status == 200u16
+    assert e1.body.contains(ELEMENT_KEY)
+
+    let e2 = srv.handle_request("POST", "/session/$sid/element", "{\"using\":\"tag name\",\"value\":\"span\"}")
+    assert e2.status == 200u16
+    assert e2.body.contains(ELEMENT_KEY)
+
+    let es = srv.handle_request("POST", "/session/$sid/elements", "{\"using\":\"css selector\",\"value\":\"p.item\"}")
+    assert es.status == 200u16
+    match parse_json(es.body) {
+        .Ok(v) => match json_obj_get(v, "value") {
+            .Some(.Array(arr)) => assert arr.len() == 2u64,
+            _ => assert false,
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "no such element and invalid argument error responses" {
+    let srv = WebDriverServer.new()
+    let sid = create_session_id(mut srv)
+    let _n = srv.handle_request("POST", "/session/$sid/url", "{\"url\":\"data:text/html,<h1>Hi</h1>\"}")
+
+    let miss = srv.handle_request("POST", "/session/$sid/element", "{\"using\":\"css selector\",\"value\":\"#does-not-exist\"}")
+    assert miss.status == 404u16
+    assert miss.body.contains("no such element")
+
+    let bad_strat = srv.handle_request("POST", "/session/$sid/element", "{\"using\":\"xpath\",\"value\":\"//h1\"}")
+    assert bad_strat.status == 400u16
+    assert bad_strat.body.contains("invalid argument")
+
+    let bad_json = srv.handle_request("POST", "/session/$sid/url", "{not-json")
+    assert bad_json.status == 400u16
+    assert bad_json.body.contains("invalid argument")
+
+    let missing_url = srv.handle_request("POST", "/session/$sid/url", "{}")
+    assert missing_url.status == 400u16
+    assert missing_url.body.contains("invalid argument")
+}
+
+test "GET /session/{id}/screenshot returns base64 PNG" {
+    let srv = WebDriverServer.new()
+    srv.default_width = 128.0f64
+    srv.default_height = 64.0f64
+    let sid = create_session_id(mut srv)
+    let _n = srv.handle_request("POST", "/session/$sid/url", "{\"url\":\"data:text/html,<style>body{background-color:#223344;}</style><h1>PNG</h1>\"}")
+    let rs = srv.handle_request("GET", "/session/$sid/screenshot", "")
+    assert rs.status == 200u16
+    let b64 = match parse_json(rs.body) {
+        .Ok(v) => match json_obj_get_str(v, "value") { .Some(s) => s, .None => "" },
+        .Err(_) => "",
+    }
+    // PNG magic bytes [137, 80, 78, 71] base64-encode to prefix "iVBORw"
+    assert b64.len() > 50u64
+    assert starts_with_str(b64, "iVBORw")
+}
+
+test "json roundtrip escaping and base64_encode vectors" {
+    let b_empty = str_to_bytes("")
+    let b_f = str_to_bytes("f")
+    let b_fo = str_to_bytes("fo")
+    let b_foo = str_to_bytes("foo")
+    let b_foobar = str_to_bytes("foobar")
+    assert base64_encode(b_empty.view_of()) == ""
+    assert base64_encode(b_f.view_of()) == "Zg=="
+    assert base64_encode(b_fo.view_of()) == "Zm8="
+    assert base64_encode(b_foo.view_of()) == "Zm9v"
+    assert base64_encode(b_foobar.view_of()) == "Zm9vYmFy"
+
+    let raw = "{\"a\":\"hi\\n\\\"world\\\"\",\"b\":[1,true,null]}"
+    match parse_json(raw) {
+        .Ok(v) => {
+            assert json_obj_get_str(v, "a") == .Some("hi\n\"world\"")
+            let out = stringify_json(v)
+            assert out.contains("\"hi\\n\\\"world\\\"\"")
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "run_smoke executes full lifecycle" {
+    let summary = run_smoke()
+    assert summary.contains("\"ok\":true")
+    assert summary.contains("\"title\":\"WB\"")
+    assert summary.contains("\"js\":42")
+    assert summary.contains("\"elementFound\":true")
+}

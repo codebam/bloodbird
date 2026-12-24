@@ -1,0 +1,468 @@
+/// Minimal RFC 8259 JSON parser/serializer and RFC 4648 base64 encoder for WebDriver.
+namespace libwebdriver;
+
+pub struct JsonPair {
+    pub key: str,
+    pub val: JsonValue,
+}
+
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(f64),
+    Str(str),
+    Array(Vec<JsonValue>),
+    Object(Vec<JsonPair>),
+}
+
+pub fn json_obj_get(v: JsonValue, key: str) -> Option<JsonValue> {
+    match v {
+        .Object(pairs) => {
+            let i = 0u64
+            while i < pairs.len() {
+                if pairs[i].key == key {
+                    return .Some(pairs[i].val.clone())
+                }
+                i = i + 1u64
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn json_obj_get_str(v: JsonValue, key: str) -> Option<str> {
+    match json_obj_get(v, key) {
+        .Some(.Str(s)) => .Some(s),
+        _ => .None,
+    }
+}
+
+fn push_ascii_str(mut buf: std.bytes.Bytes, s: str) {
+    let i = 0u64
+    while i < s.len() {
+        buf.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+}
+
+pub fn json_escape_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34u8) // '"'
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 34u8 {
+            push_ascii_str(mut out, "\\\"")
+        } else if b == 92u8 {
+            push_ascii_str(mut out, "\\\\")
+        } else if b == 8u8 {
+            push_ascii_str(mut out, "\\b")
+        } else if b == 12u8 {
+            push_ascii_str(mut out, "\\f")
+        } else if b == 10u8 {
+            push_ascii_str(mut out, "\\n")
+        } else if b == 13u8 {
+            push_ascii_str(mut out, "\\r")
+        } else if b == 9u8 {
+            push_ascii_str(mut out, "\\t")
+        } else if b < 32u8 {
+            let hi = (b >> 4u8) & 15u8
+            let lo = b & 15u8
+            push_ascii_str(mut out, "\\u00")
+            out.push_byte(hex_char(hi))
+            out.push_byte(hex_char(lo))
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.push_byte(34u8) // '"'
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn hex_char(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u32()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u32()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u32()) }
+    .None
+}
+
+pub fn stringify_json(v: JsonValue) -> str {
+    match v {
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Number(n) => {
+            if std.f64.is_nan(n) || std.f64.is_infinite(n) {
+                "null"
+            } else {
+                libjs.number_to_str(n)
+            }
+        },
+        .Str(s) => json_escape_str(s),
+        .Array(items) => {
+            let out = "["
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                out.push(stringify_json(items[i]))
+                i = i + 1u64
+            }
+            out.push("]")
+            out
+        },
+        .Object(pairs) => {
+            let out = "{"
+            let i = 0u64
+            while i < pairs.len() {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                out.push(json_escape_str(pairs[i].key))
+                out.push(":")
+                out.push(stringify_json(pairs[i].val))
+                i = i + 1u64
+            }
+            out.push("}")
+            out
+        },
+    }
+}
+
+struct JsonParser {
+    src: str,
+    pos: u64,
+}
+
+fn jp_skip_ws(mut p: JsonParser) {
+    let n = p.src.len()
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.pos = p.pos + 1u64
+        } else {
+            break
+        }
+    }
+}
+
+fn jp_peek(p: JsonParser) -> Option<u8> {
+    if p.pos >= p.src.len() {
+        return .None
+    }
+    .Some(p.src.byte(p.pos))
+}
+
+fn jp_expect_literal(mut p: JsonParser, lit: str) -> Result<(), str> {
+    let n = lit.len()
+    if p.pos + n > p.src.len() {
+        return .Err("unexpected EOF expecting '$lit'")
+    }
+    let i = 0u64
+    while i < n {
+        if p.src.byte(p.pos + i) != lit.byte(i) {
+            return .Err("invalid literal expecting '$lit'")
+        }
+        i = i + 1u64
+    }
+    p.pos = p.pos + n
+    .Ok(())
+}
+
+fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 127u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 2047u32 {
+        out.push_byte((192u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    } else if cp <= 65535u32 {
+        out.push_byte((224u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    } else {
+        out.push_byte((240u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 12u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        out.push_byte((128u32 | (cp & 63u32)).to_u8())
+    }
+}
+
+fn jp_parse_hex4(mut p: JsonParser) -> Result<u32, str> {
+    if p.pos + 4u64 > p.src.len() {
+        return .Err("truncated \\u escape")
+    }
+    let acc = 0u32
+    let i = 0u64
+    while i < 4u64 {
+        let .Some(hv) = hex_val(p.src.byte(p.pos + i)) else {
+            return .Err("invalid hex digit in \\u escape")
+        }
+        acc = (acc << 4u32) | hv
+        i = i + 1u64
+    }
+    p.pos = p.pos + 4u64
+    .Ok(acc)
+}
+
+fn jp_parse_string(mut p: JsonParser) -> Result<str, str> {
+    if jp_peek(p) != .Some(34u8) {
+        return .Err("expected string opening quote")
+    }
+    p.pos = p.pos + 1u64
+    let buf = std.bytes.Bytes.new()
+    let n = p.src.len()
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        p.pos = p.pos + 1u64
+        if b == 34u8 {
+            return .Ok(std.text.from_utf8_lossy(buf.view_of()))
+        }
+        if b == 92u8 {
+            if p.pos >= n {
+                return .Err("unterminated escape sequence")
+            }
+            let esc = p.src.byte(p.pos)
+            p.pos = p.pos + 1u64
+            if esc == 34u8 { buf.push_byte(34u8) }
+            else if esc == 92u8 { buf.push_byte(92u8) }
+            else if esc == 47u8 { buf.push_byte(47u8) }
+            else if esc == 98u8 { buf.push_byte(8u8) }
+            else if esc == 102u8 { buf.push_byte(12u8) }
+            else if esc == 110u8 { buf.push_byte(10u8) }
+            else if esc == 114u8 { buf.push_byte(13u8) }
+            else if esc == 116u8 { buf.push_byte(9u8) }
+            else if esc == 117u8 {
+                let .Ok(cp1) = jp_parse_hex4(mut p) else { return .Err("invalid \\u escape") }
+                if cp1 >= 55296u32 && cp1 <= 56319u32 {
+                    // Surrogate pair
+                    if p.pos + 2u64 <= n && p.src.byte(p.pos) == 92u8 && p.src.byte(p.pos + 1u64) == 117u8 {
+                        p.pos = p.pos + 2u64
+                        let .Ok(cp2) = jp_parse_hex4(mut p) else { return .Err("invalid low surrogate") }
+                        if cp2 >= 56320u32 && cp2 <= 57343u32 {
+                            let full = 65536u32 + (((cp1 - 55296u32) << 10u32) | (cp2 - 56320u32))
+                            push_utf8_codepoint(mut buf, full)
+                        } else {
+                            push_utf8_codepoint(mut buf, 65533u32)
+                        }
+                    } else {
+                        push_utf8_codepoint(mut buf, 65533u32)
+                    }
+                } else {
+                    push_utf8_codepoint(mut buf, cp1)
+                }
+            } else {
+                return .Err("unknown JSON escape sequence")
+            }
+        } else if b < 32u8 {
+            return .Err("unescaped control character in JSON string")
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    .Err("unterminated JSON string")
+}
+
+fn jp_parse_number(mut p: JsonParser) -> Result<f64, str> {
+    let start = p.pos
+    let n = p.src.len()
+    if p.pos < n && p.src.byte(p.pos) == 45u8 {
+        p.pos = p.pos + 1u64
+    }
+    let digits_start = p.pos
+    while p.pos < n && p.src.byte(p.pos) >= 48u8 && p.src.byte(p.pos) <= 57u8 {
+        p.pos = p.pos + 1u64
+    }
+    if p.pos == digits_start {
+        return .Err("invalid JSON number")
+    }
+    if p.pos < n && p.src.byte(p.pos) == 46u8 {
+        p.pos = p.pos + 1u64
+        let frac_start = p.pos
+        while p.pos < n && p.src.byte(p.pos) >= 48u8 && p.src.byte(p.pos) <= 57u8 {
+            p.pos = p.pos + 1u64
+        }
+        if p.pos == frac_start {
+            return .Err("invalid JSON fraction")
+        }
+    }
+    if p.pos < n && (p.src.byte(p.pos) == 101u8 || p.src.byte(p.pos) == 69u8) {
+        p.pos = p.pos + 1u64
+        if p.pos < n && (p.src.byte(p.pos) == 43u8 || p.src.byte(p.pos) == 45u8) {
+            p.pos = p.pos + 1u64
+        }
+        let exp_start = p.pos
+        while p.pos < n && p.src.byte(p.pos) >= 48u8 && p.src.byte(p.pos) <= 57u8 {
+            p.pos = p.pos + 1u64
+        }
+        if p.pos == exp_start {
+            return .Err("invalid JSON exponent")
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    let i = start
+    while i < p.pos {
+        buf.push_byte(p.src.byte(i))
+        i = i + 1u64
+    }
+    let num_s = std.text.from_utf8_lossy(buf.view_of())
+    let v = libjs.js_parse_float(num_s)
+    if std.f64.is_nan(v) {
+        return .Err("invalid JSON number value")
+    }
+    .Ok(v)
+}
+
+fn jp_parse_value(mut p: JsonParser) -> Result<JsonValue, str> {
+    jp_skip_ws(mut p)
+    let .Some(b) = jp_peek(p) else {
+        return .Err("unexpected EOF in JSON")
+    }
+    if b == 110u8 { // 'n'
+        match jp_expect_literal(mut p, "null") {
+            .Ok(()) => return .Ok(.Null),
+            .Err(e) => return .Err(e),
+        }
+    }
+    if b == 116u8 { // 't'
+        match jp_expect_literal(mut p, "true") {
+            .Ok(()) => return .Ok(.Bool(true)),
+            .Err(e) => return .Err(e),
+        }
+    }
+    if b == 102u8 { // 'f'
+        match jp_expect_literal(mut p, "false") {
+            .Ok(()) => return .Ok(.Bool(false)),
+            .Err(e) => return .Err(e),
+        }
+    }
+    if b == 34u8 { // '"'
+        match jp_parse_string(mut p) {
+            .Ok(s) => return .Ok(.Str(s)),
+            .Err(e) => return .Err(e),
+        }
+    }
+    if b == 91u8 { // '['
+        p.pos = p.pos + 1u64
+        let items: Vec<JsonValue> = []
+        jp_skip_ws(mut p)
+        if jp_peek(p) == .Some(93u8) {
+            p.pos = p.pos + 1u64
+            return .Ok(.Array(move items))
+        }
+        loop {
+            match jp_parse_value(mut p) {
+                .Ok(v) => items.push(move v),
+                .Err(e) => return .Err(e),
+            }
+            jp_skip_ws(mut p)
+            match jp_peek(p) {
+                .Some(44u8) => { p.pos = p.pos + 1u64 }, // ','
+                .Some(93u8) => {
+                    p.pos = p.pos + 1u64
+                    return .Ok(.Array(move items))
+                },
+                _ => return .Err("expected ',' or ']' in JSON array"),
+            }
+        }
+    }
+    if b == 123u8 { // '{'
+        p.pos = p.pos + 1u64
+        let pairs: Vec<JsonPair> = []
+        jp_skip_ws(mut p)
+        if jp_peek(p) == .Some(125u8) {
+            p.pos = p.pos + 1u64
+            return .Ok(.Object(move pairs))
+        }
+        loop {
+            jp_skip_ws(mut p)
+            let key = match jp_parse_string(mut p) {
+                .Ok(k) => k,
+                .Err(e) => return .Err(e),
+            }
+            jp_skip_ws(mut p)
+            if jp_peek(p) != .Some(58u8) {
+                return .Err("expected ':' after JSON object key")
+            }
+            p.pos = p.pos + 1u64
+            let val = match jp_parse_value(mut p) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            pairs.push(JsonPair { key, val: move val })
+            jp_skip_ws(mut p)
+            match jp_peek(p) {
+                .Some(44u8) => { p.pos = p.pos + 1u64 }, // ','
+                .Some(125u8) => {
+                    p.pos = p.pos + 1u64
+                    return .Ok(.Object(move pairs))
+                },
+                _ => return .Err("expected ',' or '}' in JSON object"),
+            }
+        }
+    }
+    if b == 45u8 || (b >= 48u8 && b <= 57u8) {
+        match jp_parse_number(mut p) {
+            .Ok(num) => return .Ok(.Number(num)),
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Err("unexpected character in JSON")
+}
+
+pub fn parse_json(input: str) -> Result<JsonValue, str> {
+    let p = JsonParser { src: input.clone(), pos: 0u64 }
+    let val = match jp_parse_value(mut p) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    jp_skip_ws(mut p)
+    if p.pos != p.src.len() {
+        return .Err("trailing characters after JSON value")
+    }
+    .Ok(move val)
+}
+
+// --- RFC 4648 standard base64 encoder ---
+
+fn b64_alphabet(idx: u8) -> u8 {
+    if idx < 26u8 { return 65u8 + idx }
+    if idx < 52u8 { return 97u8 + (idx - 26u8) }
+    if idx < 62u8 { return 48u8 + (idx - 52u8) }
+    if idx == 62u8 { return 43u8 } // '+'
+    47u8 // '/'
+}
+
+pub fn base64_encode(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = data.len()
+    let i = 0u64
+    while i < n {
+        let b0 = data[i].to_u32()
+        let has1 = (i + 1u64) < n
+        let has2 = (i + 2u64) < n
+        let b1 = if has1 { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if has2 { data[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(b64_alphabet(((triple >> 18u32) & 63u32).to_u8()))
+        out.push_byte(b64_alphabet(((triple >> 12u32) & 63u32).to_u8()))
+        if has1 {
+            out.push_byte(b64_alphabet(((triple >> 6u32) & 63u32).to_u8()))
+        } else {
+            out.push_byte(61u8) // '='
+        }
+        if has2 {
+            out.push_byte(b64_alphabet((triple & 63u32).to_u8()))
+        } else {
+            out.push_byte(61u8) // '='
+        }
+        i = i + 3u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

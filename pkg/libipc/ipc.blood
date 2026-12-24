@@ -1,0 +1,1075 @@
+/// Binary length-prefixed IPC framing, service message protocols, and in-memory broker (port of Ladybird LibIPC).
+namespace libipc;
+
+pub fn version() -> str {
+    "0.1.0"
+}
+
+pub struct IpcError {
+    pub message: str,
+}
+
+// --- Pure-Blood bit conversion helpers (no `as`, no silent signed-to-unsigned wrap) ---
+
+fn i32_to_u32_bits(v: i32) -> u32 {
+    if v >= 0i32 {
+        return v.to_u32()
+    }
+    let shifted = v.to_i64() + 4294967296i64
+    (std.num.max(shifted, 0i64).to_u64() & 4294967295u64).to_u32()
+}
+
+fn u32_bits_to_i32(b: u32) -> i32 {
+    if b <= 2147483647u32 {
+        return b.to_i32()
+    }
+    (b.to_i64() - 4294967296i64).to_i32()
+}
+
+fn i64_to_u64_bits(v: i64) -> u64 {
+    if v >= 0i64 {
+        return v.to_u64()
+    }
+    // Handles i64.MIN (-9223372036854775808) cleanly without overflow.
+    let inv = std.num.max(-(v + 1i64), 0i64).to_u64()
+    inv ^ 18446744073709551615u64
+}
+
+fn u64_bits_to_i64(b: u64) -> i64 {
+    if b <= 9223372036854775807u64 {
+        return b.to_i64()
+    }
+    let inv = (b ^ 18446744073709551615u64).to_i64()
+    -inv - 1i64
+}
+
+fn f64_to_u64_bits(x: f64) -> u64 {
+    if std.f64.is_nan(x) {
+        return 9221120237041090560u64 // 0x7ff8000000000000 canonical quiet NaN
+    }
+    let sign = if x < 0.0f64 { 1u64 } else { 0u64 }
+    let ax = std.f64.abs(x)
+    if std.f64.is_infinite(ax) {
+        return (sign << 63u64) | (2047u64 << 52u64)
+    }
+    if ax == 0.0f64 {
+        // Distinguish -0.0 from +0.0 via 1.0 / x < 0.0.
+        let neg_zero = (1.0f64 / x) < 0.0f64
+        let zs = if neg_zero { 1u64 } else { 0u64 }
+        return zs << 63u64
+    }
+    let exp = 1023i64
+    let m = ax
+    while m >= 2.0f64 && exp < 2046i64 {
+        m = m * 0.5f64
+        exp = exp + 1i64
+    }
+    while m < 1.0f64 && exp > 0i64 {
+        m = m * 2.0f64
+        exp = exp - 1i64
+    }
+    let frac = if exp == 0i64 {
+        m = m * 0.5f64
+        m * 4503599627370496.0f64
+    } else {
+        (m - 1.0f64) * 4503599627370496.0f64
+    }
+    let mant = std.num.max(std.f64.floor(frac + 0.5f64).to_i64(), 0i64).to_u64()
+    if mant >= 4503599627370496u64 {
+        mant = 0u64
+        exp = exp + 1i64
+    }
+    let exp_u = std.num.max(exp, 0i64).to_u64()
+    if exp_u >= 2047u64 {
+        return (sign << 63u64) | (2047u64 << 52u64)
+    }
+    (sign << 63u64) | (exp_u << 52u64) | (mant & 4503599627370495u64)
+}
+
+fn u64_bits_to_f64(bits: u64) -> f64 {
+    let sign = (bits >> 63u64) & 1u64
+    let exp_u = (bits >> 52u64) & 2047u64
+    let mant = bits & 4503599627370495u64
+    if exp_u == 2047u64 {
+        if mant != 0u64 {
+            return std.f64.NAN
+        }
+        return if sign == 1u64 { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    if exp_u == 0u64 {
+        if mant == 0u64 {
+            return if sign == 1u64 { -0.0f64 } else { 0.0f64 }
+        }
+        let v = (mant.to_f64() / 4503599627370496.0f64) * std.f64.pow(2.0f64, -1022.0f64)
+        return if sign == 1u64 { -v } else { v }
+    }
+    let exp = exp_u.to_i64() - 1023i64
+    let v = (1.0f64 + mant.to_f64() / 4503599627370496.0f64) * std.f64.pow(2.0f64, exp.to_f64())
+    if sign == 1u64 { -v } else { v }
+}
+
+fn bytes_to_str_lossy(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < data.len() {
+        out.push_byte(data[i])
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// --- MessageBuffer ---
+
+pub struct MessageBuffer {
+    pub bytes: Vec<u8>,
+}
+
+pub fn MessageBuffer.new() -> MessageBuffer {
+    MessageBuffer { bytes: [] }
+}
+
+pub fn MessageBuffer.from_bytes(move bytes: Vec<u8>) -> MessageBuffer {
+    MessageBuffer { bytes: move bytes }
+}
+
+pub fn MessageBuffer.len(b: MessageBuffer) -> u64 {
+    b.bytes.len()
+}
+
+pub fn MessageBuffer.is_empty(b: MessageBuffer) -> bool {
+    b.bytes.len() == 0u64
+}
+
+pub fn MessageBuffer.clear(mut b: MessageBuffer) {
+    b.bytes = []
+}
+
+pub fn MessageBuffer.push_u8(mut b: MessageBuffer, v: u8) {
+    b.bytes.push(v)
+}
+
+pub fn MessageBuffer.push_bytes(mut b: MessageBuffer, data: [u8]) {
+    let i = 0u64
+    while i < data.len() {
+        b.bytes.push(data[i])
+        i = i + 1u64
+    }
+}
+
+pub fn MessageBuffer.take_bytes(mut b: MessageBuffer) -> Vec<u8> {
+    let out = move b.bytes
+    b.bytes = []
+    out
+}
+
+// --- Length-prefix framing helpers (4-byte little-endian payload length) ---
+
+pub fn frame_bytes(payload: [u8]) -> Vec<u8> {
+    let n = payload.len()
+    let out: Vec<u8> = []
+    out.push((n & 255u64).to_u8())
+    out.push(((n >> 8u64) & 255u64).to_u8())
+    out.push(((n >> 16u64) & 255u64).to_u8())
+    out.push(((n >> 24u64) & 255u64).to_u8())
+    let i = 0u64
+    while i < n {
+        out.push(payload[i])
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn unframe_bytes(data: [u8]) -> Vec<u8> fails { IpcError } {
+    if data.len() < 4u64 {
+        fail IpcError { message: "truncated frame header: expected 4 bytes" }
+    }
+    let b0 = data[0].to_u64()
+    let b1 = data[1].to_u64() << 8u64
+    let b2 = data[2].to_u64() << 16u64
+    let b3 = data[3].to_u64() << 24u64
+    let plen = b0 | b1 | b2 | b3
+    let avail = data.len() - 4u64
+    if plen > avail {
+        fail IpcError { message: "truncated frame payload: declared $plen bytes, only $avail available" }
+    }
+    if plen != avail {
+        fail IpcError { message: "trailing bytes after frame payload: declared $plen, got $avail" }
+    }
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < plen {
+        out.push(data[4u64 + i])
+        i = i + 1u64
+    }
+    out
+}
+
+// --- Encoder (little-endian) ---
+
+pub struct Encoder {
+    pub buffer: MessageBuffer,
+}
+
+pub fn Encoder.new() -> Encoder {
+    Encoder { buffer: MessageBuffer.new() }
+}
+
+pub fn Encoder.encode_u8(mut e: Encoder, v: u8) {
+    e.buffer.push_u8(v)
+}
+
+pub fn Encoder.encode_u16(mut e: Encoder, v: u16) {
+    let x = v.to_u64()
+    e.buffer.push_u8((x & 255u64).to_u8())
+    e.buffer.push_u8(((x >> 8u64) & 255u64).to_u8())
+}
+
+pub fn Encoder.encode_u32(mut e: Encoder, v: u32) {
+    let x = v.to_u64()
+    e.buffer.push_u8((x & 255u64).to_u8())
+    e.buffer.push_u8(((x >> 8u64) & 255u64).to_u8())
+    e.buffer.push_u8(((x >> 16u64) & 255u64).to_u8())
+    e.buffer.push_u8(((x >> 24u64) & 255u64).to_u8())
+}
+
+pub fn Encoder.encode_u64(mut e: Encoder, v: u64) {
+    let i = 0u64
+    while i < 8u64 {
+        e.buffer.push_u8(((v >> (i * 8u64)) & 255u64).to_u8())
+        i = i + 1u64
+    }
+}
+
+pub fn Encoder.encode_i32(mut e: Encoder, v: i32) {
+    e.encode_u32(i32_to_u32_bits(v))
+}
+
+pub fn Encoder.encode_i64(mut e: Encoder, v: i64) {
+    e.encode_u64(i64_to_u64_bits(v))
+}
+
+pub fn Encoder.encode_f64(mut e: Encoder, v: f64) {
+    e.encode_u64(f64_to_u64_bits(v))
+}
+
+pub fn Encoder.encode_bool(mut e: Encoder, v: bool) {
+    e.encode_u8(if v { 1u8 } else { 0u8 })
+}
+
+pub fn Encoder.encode_bytes(mut e: Encoder, data: [u8]) {
+    e.encode_u32((data.len() & 4294967295u64).to_u32())
+    e.buffer.push_bytes(data)
+}
+
+pub fn Encoder.encode_vec_u8(mut e: Encoder, data: Vec<u8>) {
+    e.encode_u32((data.len() & 4294967295u64).to_u32())
+    let i = 0u64
+    while i < data.len() {
+        e.buffer.push_u8(data[i])
+        i = i + 1u64
+    }
+}
+
+pub fn Encoder.encode_str(mut e: Encoder, s: str) {
+    let len = s.len()
+    e.encode_u32((len & 4294967295u64).to_u32())
+    let i = 0u64
+    while i < len {
+        e.buffer.push_u8(s.byte(i))
+        i = i + 1u64
+    }
+}
+
+pub fn Encoder.encode_opt_u64(mut e: Encoder, v: Option<u64>) {
+    match v {
+        .None => e.encode_u8(0u8),
+        .Some(x) => {
+            e.encode_u8(1u8)
+            e.encode_u64(x)
+        },
+    }
+}
+
+pub fn Encoder.encode_opt_i32(mut e: Encoder, v: Option<i32>) {
+    match v {
+        .None => e.encode_u8(0u8),
+        .Some(x) => {
+            e.encode_u8(1u8)
+            e.encode_i32(x)
+        },
+    }
+}
+
+pub fn Encoder.encode_opt_str(mut e: Encoder, v: Option<str>) {
+    match v {
+        .None => e.encode_u8(0u8),
+        .Some(s) => {
+            e.encode_u8(1u8)
+            e.encode_str(s)
+        },
+    }
+}
+
+pub fn Encoder.encode_opt_bytes(mut e: Encoder, v: Option<Vec<u8>>) {
+    match v {
+        .None => e.encode_u8(0u8),
+        .Some(data) => {
+            e.encode_u8(1u8)
+            e.encode_vec_u8(data)
+        },
+    }
+}
+
+pub fn Encoder.finish(mut e: Encoder) -> Vec<u8> {
+    e.buffer.take_bytes()
+}
+
+pub fn Encoder.finish_framed(mut e: Encoder) -> Vec<u8> {
+    let payload = e.buffer.take_bytes()
+    frame_bytes(payload.view_of())
+}
+
+// --- Decoder (strict bounds checking; never panics on truncated/corrupt input) ---
+
+pub struct Decoder {
+    pub bytes: Vec<u8>,
+    pub pos: u64,
+}
+
+pub fn Decoder.new(move bytes: Vec<u8>) -> Decoder {
+    Decoder { bytes: move bytes, pos: 0u64 }
+}
+
+pub fn Decoder.from_slice(data: [u8]) -> Decoder {
+    let copy: Vec<u8> = []
+    let i = 0u64
+    while i < data.len() {
+        copy.push(data[i])
+        i = i + 1u64
+    }
+    Decoder { bytes: move copy, pos: 0u64 }
+}
+
+pub fn Decoder.remaining(d: Decoder) -> u64 {
+    if d.pos >= d.bytes.len() {
+        return 0u64
+    }
+    d.bytes.len() - d.pos
+}
+
+pub fn Decoder.is_eof(d: Decoder) -> bool {
+    d.pos >= d.bytes.len()
+}
+
+fn ensure_available(d: Decoder, need: u64) fails { IpcError } {
+    let rem = d.remaining()
+    if need > rem {
+        fail IpcError { message: "unexpected EOF: need $need bytes, only $rem remaining" }
+    }
+}
+
+pub fn Decoder.decode_u8(mut d: Decoder) -> u8 fails { IpcError } {
+    ensure_available(d, 1u64)?
+    let v = d.bytes[d.pos]
+    d.pos = d.pos + 1u64
+    v
+}
+
+pub fn Decoder.decode_u16(mut d: Decoder) -> u16 fails { IpcError } {
+    ensure_available(d, 2u64)?
+    let b0 = d.bytes[d.pos].to_u64()
+    let b1 = d.bytes[d.pos + 1u64].to_u64() << 8u64
+    d.pos = d.pos + 2u64
+    (b0 | b1).to_u16()
+}
+
+pub fn Decoder.decode_u32(mut d: Decoder) -> u32 fails { IpcError } {
+    ensure_available(d, 4u64)?
+    let b0 = d.bytes[d.pos].to_u64()
+    let b1 = d.bytes[d.pos + 1u64].to_u64() << 8u64
+    let b2 = d.bytes[d.pos + 2u64].to_u64() << 16u64
+    let b3 = d.bytes[d.pos + 3u64].to_u64() << 24u64
+    d.pos = d.pos + 4u64
+    (b0 | b1 | b2 | b3).to_u32()
+}
+
+pub fn Decoder.decode_u64(mut d: Decoder) -> u64 fails { IpcError } {
+    ensure_available(d, 8u64)?
+    let acc = 0u64
+    let i = 0u64
+    while i < 8u64 {
+        acc = acc | (d.bytes[d.pos + i].to_u64() << (i * 8u64))
+        i = i + 1u64
+    }
+    d.pos = d.pos + 8u64
+    acc
+}
+
+pub fn Decoder.decode_i32(mut d: Decoder) -> i32 fails { IpcError } {
+    let raw = d.decode_u32()?
+    u32_bits_to_i32(raw)
+}
+
+pub fn Decoder.decode_i64(mut d: Decoder) -> i64 fails { IpcError } {
+    let raw = d.decode_u64()?
+    u64_bits_to_i64(raw)
+}
+
+pub fn Decoder.decode_f64(mut d: Decoder) -> f64 fails { IpcError } {
+    let raw = d.decode_u64()?
+    u64_bits_to_f64(raw)
+}
+
+pub fn Decoder.decode_bool(mut d: Decoder) -> bool fails { IpcError } {
+    let b = d.decode_u8()?
+    if b == 0u8 {
+        return false
+    }
+    if b == 1u8 {
+        return true
+    }
+    fail IpcError { message: "invalid bool encoding: $b (expected 0 or 1)" }
+}
+
+pub fn Decoder.decode_bytes_max(mut d: Decoder, max_len: u64) -> Vec<u8> fails { IpcError } {
+    let len = d.decode_u32()?.to_u64()
+    if len > max_len {
+        fail IpcError { message: "byte sequence length $len exceeds limit $max_len" }
+    }
+    ensure_available(d, len)?
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < len {
+        out.push(d.bytes[d.pos + i])
+        i = i + 1u64
+    }
+    d.pos = d.pos + len
+    out
+}
+
+pub fn Decoder.decode_bytes(mut d: Decoder) -> Vec<u8> fails { IpcError } {
+    let len = d.decode_u32()?.to_u64()
+    ensure_available(d, len)?
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < len {
+        out.push(d.bytes[d.pos + i])
+        i = i + 1u64
+    }
+    d.pos = d.pos + len
+    out
+}
+
+pub fn Decoder.decode_str_max(mut d: Decoder, max_len: u64) -> str fails { IpcError } {
+    let raw = d.decode_bytes_max(max_len)?
+    bytes_to_str_lossy(raw.view_of())
+}
+
+pub fn Decoder.decode_str(mut d: Decoder) -> str fails { IpcError } {
+    let raw = d.decode_bytes()?
+    bytes_to_str_lossy(raw.view_of())
+}
+
+fn decode_presence_tag(mut d: Decoder) -> bool fails { IpcError } {
+    let tag = d.decode_u8()?
+    if tag == 0u8 {
+        return false
+    }
+    if tag == 1u8 {
+        return true
+    }
+    fail IpcError { message: "invalid optional tag: $tag (expected 0 or 1)" }
+}
+
+pub fn Decoder.decode_opt_u64(mut d: Decoder) -> Option<u64> fails { IpcError } {
+    if !decode_presence_tag(mut d)? {
+        return .None
+    }
+    .Some(d.decode_u64()?)
+}
+
+pub fn Decoder.decode_opt_i32(mut d: Decoder) -> Option<i32> fails { IpcError } {
+    if !decode_presence_tag(mut d)? {
+        return .None
+    }
+    .Some(d.decode_i32()?)
+}
+
+pub fn Decoder.decode_opt_str(mut d: Decoder) -> Option<str> fails { IpcError } {
+    if !decode_presence_tag(mut d)? {
+        return .None
+    }
+    .Some(d.decode_str()?)
+}
+
+pub fn Decoder.decode_opt_bytes(mut d: Decoder) -> Option<Vec<u8>> fails { IpcError } {
+    if !decode_presence_tag(mut d)? {
+        return .None
+    }
+    .Some(d.decode_bytes()?)
+}
+
+// --- Multi-process service protocol definitions (Ladybird architecture) ---
+
+@derive(Copy, Eq)
+pub enum ServiceKind {
+    Hub,
+    WebContent,
+    RequestServer,
+    ImageDecoder,
+    Compositor,
+}
+
+fn service_tag(k: ServiceKind) -> u8 {
+    match k {
+        .Hub => 1u8,
+        .WebContent => 2u8,
+        .RequestServer => 3u8,
+        .ImageDecoder => 4u8,
+        .Compositor => 5u8,
+    }
+}
+
+fn service_from_tag(t: u8) -> ServiceKind fails { IpcError } {
+    match t {
+        1u8 => .Hub,
+        2u8 => .WebContent,
+        3u8 => .RequestServer,
+        4u8 => .ImageDecoder,
+        5u8 => .Compositor,
+        _ => fail IpcError { message: "unknown service tag: $t" },
+    }
+}
+
+pub fn service_name(k: ServiceKind) -> str {
+    match k {
+        .Hub => "Hub",
+        .WebContent => "WebContent",
+        .RequestServer => "RequestServer",
+        .ImageDecoder => "ImageDecoder",
+        .Compositor => "Compositor",
+    }
+}
+
+@derive(Copy)
+pub enum HubMessage {
+    RegisterService { kind: u8, pid: u64 },
+    UnregisterService { pid: u64 },
+    Heartbeat { pid: u64, seq: u64 },
+    Shutdown,
+}
+
+pub enum WebContentMessage {
+    Navigate { page_id: u64, url: str },
+    Resize { page_id: u64, width: u32, height: u32 },
+    MouseClick { page_id: u64, x: f64, y: f64, button: u8 },
+    EvalJs { page_id: u64, request_id: u64, script: str },
+    DidFinishLoad { page_id: u64, url: str, title: str },
+    PaintReady { page_id: u64, frame_id: u64, width: u32, height: u32 },
+}
+
+pub enum RequestServerMessage {
+    StartRequest { request_id: u64, method: str, url: str, body: Option<Vec<u8>> },
+    DidReceiveHeaders { request_id: u64, status: u16, content_type: str },
+    DidFinishRequest { request_id: u64, status: u16, body: Vec<u8>, error: Option<str> },
+}
+
+pub enum ImageDecoderMessage {
+    DecodeImage { request_id: u64, data: Vec<u8>, mime_type: str },
+    DidDecodeImage { request_id: u64, width: u32, height: u32, pixels: Vec<u8>, error: Option<str> },
+}
+
+pub enum CompositorMessage {
+    CommitFrame { page_id: u64, frame_id: u64, width: u32, height: u32, pixels: Vec<u8> },
+    SetScrollOffset { page_id: u64, x: f64, y: f64 },
+    FrameAck { page_id: u64, frame_id: u64 },
+}
+
+pub enum IpcEnvelope {
+    Hub(HubMessage),
+    WebContent(WebContentMessage),
+    RequestServer(RequestServerMessage),
+    ImageDecoder(ImageDecoderMessage),
+    Compositor(CompositorMessage),
+}
+
+// --- Service message encoders & decoders (length-prefixed framed) ---
+
+fn write_hub_body(mut e: Encoder, msg: HubMessage) {
+    match msg {
+        .RegisterService { kind, pid } => {
+            e.encode_u8(1u8)
+            e.encode_u8(kind)
+            e.encode_u64(pid)
+        },
+        .UnregisterService { pid } => {
+            e.encode_u8(2u8)
+            e.encode_u64(pid)
+        },
+        .Heartbeat { pid, seq } => {
+            e.encode_u8(3u8)
+            e.encode_u64(pid)
+            e.encode_u64(seq)
+        },
+        .Shutdown => {
+            e.encode_u8(4u8)
+        },
+    }
+}
+
+fn read_hub_body(mut d: Decoder) -> HubMessage fails { IpcError } {
+    let op = d.decode_u8()?
+    match op {
+        1u8 => {
+            let kind = d.decode_u8()?
+            let pid = d.decode_u64()?
+            .RegisterService { kind, pid }
+        },
+        2u8 => .UnregisterService { pid: d.decode_u64()? },
+        3u8 => {
+            let pid = d.decode_u64()?
+            let seq = d.decode_u64()?
+            .Heartbeat { pid, seq }
+        },
+        4u8 => .Shutdown,
+        _ => fail IpcError { message: "unknown HubMessage opcode: $op" },
+    }
+}
+
+fn write_web_content_body(mut e: Encoder, msg: WebContentMessage) {
+    match msg {
+        .Navigate { page_id, url } => {
+            e.encode_u8(1u8)
+            e.encode_u64(page_id)
+            e.encode_str(url)
+        },
+        .Resize { page_id, width, height } => {
+            e.encode_u8(2u8)
+            e.encode_u64(page_id)
+            e.encode_u32(width)
+            e.encode_u32(height)
+        },
+        .MouseClick { page_id, x, y, button } => {
+            e.encode_u8(3u8)
+            e.encode_u64(page_id)
+            e.encode_f64(x)
+            e.encode_f64(y)
+            e.encode_u8(button)
+        },
+        .EvalJs { page_id, request_id, script } => {
+            e.encode_u8(4u8)
+            e.encode_u64(page_id)
+            e.encode_u64(request_id)
+            e.encode_str(script)
+        },
+        .DidFinishLoad { page_id, url, title } => {
+            e.encode_u8(5u8)
+            e.encode_u64(page_id)
+            e.encode_str(url)
+            e.encode_str(title)
+        },
+        .PaintReady { page_id, frame_id, width, height } => {
+            e.encode_u8(6u8)
+            e.encode_u64(page_id)
+            e.encode_u64(frame_id)
+            e.encode_u32(width)
+            e.encode_u32(height)
+        },
+    }
+}
+
+fn read_web_content_body(mut d: Decoder) -> WebContentMessage fails { IpcError } {
+    let op = d.decode_u8()?
+    match op {
+        1u8 => {
+            let page_id = d.decode_u64()?
+            let url = d.decode_str()?
+            .Navigate { page_id, url }
+        },
+        2u8 => {
+            let page_id = d.decode_u64()?
+            let width = d.decode_u32()?
+            let height = d.decode_u32()?
+            .Resize { page_id, width, height }
+        },
+        3u8 => {
+            let page_id = d.decode_u64()?
+            let x = d.decode_f64()?
+            let y = d.decode_f64()?
+            let button = d.decode_u8()?
+            .MouseClick { page_id, x, y, button }
+        },
+        4u8 => {
+            let page_id = d.decode_u64()?
+            let request_id = d.decode_u64()?
+            let script = d.decode_str()?
+            .EvalJs { page_id, request_id, script }
+        },
+        5u8 => {
+            let page_id = d.decode_u64()?
+            let url = d.decode_str()?
+            let title = d.decode_str()?
+            .DidFinishLoad { page_id, url, title }
+        },
+        6u8 => {
+            let page_id = d.decode_u64()?
+            let frame_id = d.decode_u64()?
+            let width = d.decode_u32()?
+            let height = d.decode_u32()?
+            .PaintReady { page_id, frame_id, width, height }
+        },
+        _ => fail IpcError { message: "unknown WebContentMessage opcode: $op" },
+    }
+}
+
+fn write_request_server_body(mut e: Encoder, msg: RequestServerMessage) {
+    match msg {
+        .StartRequest { request_id, method, url, body } => {
+            e.encode_u8(1u8)
+            e.encode_u64(request_id)
+            e.encode_str(method)
+            e.encode_str(url)
+            e.encode_opt_bytes(body)
+        },
+        .DidReceiveHeaders { request_id, status, content_type } => {
+            e.encode_u8(2u8)
+            e.encode_u64(request_id)
+            e.encode_u16(status)
+            e.encode_str(content_type)
+        },
+        .DidFinishRequest { request_id, status, body, error } => {
+            e.encode_u8(3u8)
+            e.encode_u64(request_id)
+            e.encode_u16(status)
+            e.encode_vec_u8(body)
+            e.encode_opt_str(error)
+        },
+    }
+}
+
+fn read_request_server_body(mut d: Decoder) -> RequestServerMessage fails { IpcError } {
+    let op = d.decode_u8()?
+    match op {
+        1u8 => {
+            let request_id = d.decode_u64()?
+            let method = d.decode_str()?
+            let url = d.decode_str()?
+            let body = d.decode_opt_bytes()?
+            .StartRequest { request_id, method, url, body: move body }
+        },
+        2u8 => {
+            let request_id = d.decode_u64()?
+            let status = d.decode_u16()?
+            let content_type = d.decode_str()?
+            .DidReceiveHeaders { request_id, status, content_type }
+        },
+        3u8 => {
+            let request_id = d.decode_u64()?
+            let status = d.decode_u16()?
+            let body = d.decode_bytes()?
+            let error = d.decode_opt_str()?
+            .DidFinishRequest { request_id, status, body: move body, error: move error }
+        },
+        _ => fail IpcError { message: "unknown RequestServerMessage opcode: $op" },
+    }
+}
+
+fn write_image_decoder_body(mut e: Encoder, msg: ImageDecoderMessage) {
+    match msg {
+        .DecodeImage { request_id, data, mime_type } => {
+            e.encode_u8(1u8)
+            e.encode_u64(request_id)
+            e.encode_vec_u8(data)
+            e.encode_str(mime_type)
+        },
+        .DidDecodeImage { request_id, width, height, pixels, error } => {
+            e.encode_u8(2u8)
+            e.encode_u64(request_id)
+            e.encode_u32(width)
+            e.encode_u32(height)
+            e.encode_vec_u8(pixels)
+            e.encode_opt_str(error)
+        },
+    }
+}
+
+fn read_image_decoder_body(mut d: Decoder) -> ImageDecoderMessage fails { IpcError } {
+    let op = d.decode_u8()?
+    match op {
+        1u8 => {
+            let request_id = d.decode_u64()?
+            let data = d.decode_bytes()?
+            let mime_type = d.decode_str()?
+            .DecodeImage { request_id, data: move data, mime_type }
+        },
+        2u8 => {
+            let request_id = d.decode_u64()?
+            let width = d.decode_u32()?
+            let height = d.decode_u32()?
+            let pixels = d.decode_bytes()?
+            let error = d.decode_opt_str()?
+            .DidDecodeImage { request_id, width, height, pixels: move pixels, error: move error }
+        },
+        _ => fail IpcError { message: "unknown ImageDecoderMessage opcode: $op" },
+    }
+}
+
+fn write_compositor_body(mut e: Encoder, msg: CompositorMessage) {
+    match msg {
+        .CommitFrame { page_id, frame_id, width, height, pixels } => {
+            e.encode_u8(1u8)
+            e.encode_u64(page_id)
+            e.encode_u64(frame_id)
+            e.encode_u32(width)
+            e.encode_u32(height)
+            e.encode_vec_u8(pixels)
+        },
+        .SetScrollOffset { page_id, x, y } => {
+            e.encode_u8(2u8)
+            e.encode_u64(page_id)
+            e.encode_f64(x)
+            e.encode_f64(y)
+        },
+        .FrameAck { page_id, frame_id } => {
+            e.encode_u8(3u8)
+            e.encode_u64(page_id)
+            e.encode_u64(frame_id)
+        },
+    }
+}
+
+fn read_compositor_body(mut d: Decoder) -> CompositorMessage fails { IpcError } {
+    let op = d.decode_u8()?
+    match op {
+        1u8 => {
+            let page_id = d.decode_u64()?
+            let frame_id = d.decode_u64()?
+            let width = d.decode_u32()?
+            let height = d.decode_u32()?
+            let pixels = d.decode_bytes()?
+            .CommitFrame { page_id, frame_id, width, height, pixels: move pixels }
+        },
+        2u8 => {
+            let page_id = d.decode_u64()?
+            let x = d.decode_f64()?
+            let y = d.decode_f64()?
+            .SetScrollOffset { page_id, x, y }
+        },
+        3u8 => {
+            let page_id = d.decode_u64()?
+            let frame_id = d.decode_u64()?
+            .FrameAck { page_id, frame_id }
+        },
+        _ => fail IpcError { message: "unknown CompositorMessage opcode: $op" },
+    }
+}
+
+pub fn encode_hub_message(msg: HubMessage) -> Vec<u8> {
+    let e = Encoder.new()
+    e.encode_u8(service_tag(.Hub))
+    write_hub_body(mut e, msg)
+    e.finish_framed()
+}
+
+pub fn decode_hub_message(frame: [u8]) -> HubMessage fails { IpcError } {
+    let payload = unframe_bytes(frame)?
+    let d = Decoder.new(move payload)
+    let svc = service_from_tag(d.decode_u8()?)?
+    if svc != .Hub {
+        fail IpcError { message: "expected Hub message, got ${service_name(svc)}" }
+    }
+    let msg = read_hub_body(mut d)?
+    if !d.is_eof() {
+        fail IpcError { message: "trailing bytes after HubMessage" }
+    }
+    msg
+}
+
+pub fn encode_web_content_message(msg: WebContentMessage) -> Vec<u8> {
+    let e = Encoder.new()
+    e.encode_u8(service_tag(.WebContent))
+    write_web_content_body(mut e, msg)
+    e.finish_framed()
+}
+
+pub fn decode_web_content_message(frame: [u8]) -> WebContentMessage fails { IpcError } {
+    let payload = unframe_bytes(frame)?
+    let d = Decoder.new(move payload)
+    let svc = service_from_tag(d.decode_u8()?)?
+    if svc != .WebContent {
+        fail IpcError { message: "expected WebContent message, got ${service_name(svc)}" }
+    }
+    let msg = read_web_content_body(mut d)?
+    if !d.is_eof() {
+        fail IpcError { message: "trailing bytes after WebContentMessage" }
+    }
+    msg
+}
+
+pub fn encode_request_server_message(msg: RequestServerMessage) -> Vec<u8> {
+    let e = Encoder.new()
+    e.encode_u8(service_tag(.RequestServer))
+    write_request_server_body(mut e, msg)
+    e.finish_framed()
+}
+
+pub fn decode_request_server_message(frame: [u8]) -> RequestServerMessage fails { IpcError } {
+    let payload = unframe_bytes(frame)?
+    let d = Decoder.new(move payload)
+    let svc = service_from_tag(d.decode_u8()?)?
+    if svc != .RequestServer {
+        fail IpcError { message: "expected RequestServer message, got ${service_name(svc)}" }
+    }
+    let msg = read_request_server_body(mut d)?
+    if !d.is_eof() {
+        fail IpcError { message: "trailing bytes after RequestServerMessage" }
+    }
+    msg
+}
+
+pub fn encode_image_decoder_message(msg: ImageDecoderMessage) -> Vec<u8> {
+    let e = Encoder.new()
+    e.encode_u8(service_tag(.ImageDecoder))
+    write_image_decoder_body(mut e, msg)
+    e.finish_framed()
+}
+
+pub fn decode_image_decoder_message(frame: [u8]) -> ImageDecoderMessage fails { IpcError } {
+    let payload = unframe_bytes(frame)?
+    let d = Decoder.new(move payload)
+    let svc = service_from_tag(d.decode_u8()?)?
+    if svc != .ImageDecoder {
+        fail IpcError { message: "expected ImageDecoder message, got ${service_name(svc)}" }
+    }
+    let msg = read_image_decoder_body(mut d)?
+    if !d.is_eof() {
+        fail IpcError { message: "trailing bytes after ImageDecoderMessage" }
+    }
+    msg
+}
+
+pub fn encode_compositor_message(msg: CompositorMessage) -> Vec<u8> {
+    let e = Encoder.new()
+    e.encode_u8(service_tag(.Compositor))
+    write_compositor_body(mut e, msg)
+    e.finish_framed()
+}
+
+pub fn decode_compositor_message(frame: [u8]) -> CompositorMessage fails { IpcError } {
+    let payload = unframe_bytes(frame)?
+    let d = Decoder.new(move payload)
+    let svc = service_from_tag(d.decode_u8()?)?
+    if svc != .Compositor {
+        fail IpcError { message: "expected Compositor message, got ${service_name(svc)}" }
+    }
+    let msg = read_compositor_body(mut d)?
+    if !d.is_eof() {
+        fail IpcError { message: "trailing bytes after CompositorMessage" }
+    }
+    msg
+}
+
+pub fn encode_envelope(env: IpcEnvelope) -> Vec<u8> {
+    match env {
+        .Hub(m) => encode_hub_message(m),
+        .WebContent(m) => encode_web_content_message(m),
+        .RequestServer(m) => encode_request_server_message(m),
+        .ImageDecoder(m) => encode_image_decoder_message(m),
+        .Compositor(m) => encode_compositor_message(m),
+    }
+}
+
+pub fn decode_envelope(frame: [u8]) -> IpcEnvelope fails { IpcError } {
+    let payload = unframe_bytes(frame)?
+    let d = Decoder.new(move payload)
+    let svc = service_from_tag(d.decode_u8()?)?
+    let env = match svc {
+        .Hub => IpcEnvelope.Hub(read_hub_body(mut d)?),
+        .WebContent => IpcEnvelope.WebContent(read_web_content_body(mut d)?),
+        .RequestServer => IpcEnvelope.RequestServer(read_request_server_body(mut d)?),
+        .ImageDecoder => IpcEnvelope.ImageDecoder(read_image_decoder_body(mut d)?),
+        .Compositor => IpcEnvelope.Compositor(read_compositor_body(mut d)?),
+    }
+    if !d.is_eof() {
+        fail IpcError { message: "trailing bytes after envelope" }
+    }
+    env
+}
+
+// --- In-memory deterministic multi-service IPC channel/broker ---
+
+pub struct IpcFrame {
+    pub seq: u64,
+    pub sender: ServiceKind,
+    pub receiver: ServiceKind,
+    pub payload: Vec<u8>,
+}
+
+pub struct IpcChannel {
+    pub queue: Vec<IpcFrame>,
+    pub next_seq: u64,
+}
+
+pub fn IpcChannel.new() -> IpcChannel {
+    IpcChannel { queue: [], next_seq: 1u64 }
+}
+
+pub fn IpcChannel.pending_count(ch: IpcChannel) -> u64 {
+    ch.queue.len()
+}
+
+pub fn IpcChannel.send_raw(mut ch: IpcChannel, sender: ServiceKind, receiver: ServiceKind, move payload: Vec<u8>) -> u64 {
+    let seq = ch.next_seq
+    ch.next_seq = seq + 1u64
+    let f = IpcFrame { seq, sender, receiver, payload: move payload }
+    ch.queue.push(move f)
+    seq
+}
+
+pub fn IpcChannel.send_envelope(mut ch: IpcChannel, sender: ServiceKind, receiver: ServiceKind, env: IpcEnvelope) -> u64 {
+    let framed = encode_envelope(env)
+    ch.send_raw(sender, receiver, move framed)
+}
+
+pub fn IpcChannel.recv_next(mut ch: IpcChannel) -> Option<IpcFrame> {
+    if ch.queue.len() == 0u64 {
+        return .None
+    }
+    let out: Option<IpcFrame> = .None
+    let rest: Vec<IpcFrame> = []
+    let idx = 0u64
+    for item in move std.mem.take(mut ch.queue) {
+        if idx == 0u64 {
+            out = .Some(move item)
+        } else {
+            rest.push(move item)
+        }
+        idx = idx + 1u64
+    }
+    ch.queue = move rest
+    out
+}
+
+pub fn IpcChannel.recv_for(mut ch: IpcChannel, receiver: ServiceKind) -> Option<IpcFrame> {
+    let out: Option<IpcFrame> = .None
+    let rest: Vec<IpcFrame> = []
+    let taken = false
+    for item in move std.mem.take(mut ch.queue) {
+        if !taken && item.receiver == receiver {
+            out = .Some(move item)
+            taken = true
+        } else {
+            rest.push(move item)
+        }
+    }
+    ch.queue = move rest
+    out
+}
+
+pub fn IpcChannel.recv_envelope_for(mut ch: IpcChannel, receiver: ServiceKind) -> Option<IpcEnvelope> fails { IpcError } {
+    let opt = ch.recv_for(receiver)
+    match move opt {
+        .None => .None,
+        .Some(f) => .Some(decode_envelope(f.payload.view_of())?),
+    }
+}

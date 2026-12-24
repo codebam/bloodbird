@@ -1,0 +1,283 @@
+/// Linux prctl/seccomp-bpf sandbox policy builder and installer (port of Ladybird LibSandbox).
+namespace libsandbox;
+
+pub fn version() -> str {
+    "0.1.0"
+}
+
+@derive(abi.C)
+pub extern service SandboxSys {
+    fn has_seccomp() -> i32 = "bloodbird_sandbox_has_seccomp"
+    fn set_no_new_privs() -> i32 = "bloodbird_sandbox_set_no_new_privs"
+    fn install_bpf(prog: [u8]) -> i32 = "bloodbird_sandbox_install_bpf"
+}
+
+@derive(Copy, Eq)
+pub enum SandboxProfile {
+    WebContent,
+    RequestServer,
+    ImageDecoder,
+    AudioDecoder,
+}
+
+/// Classic Linux BPF filter instruction (`struct sock_filter`, 8 bytes LE).
+@derive(Copy, Eq)
+pub struct SockFilter {
+    pub code: u16,
+    pub jt: u8,
+    pub jf: u8,
+    pub k: u32,
+}
+
+// --- Linux seccomp-bpf constants (x86-64) ---
+
+pub const AUDIT_ARCH_X86_64: u32 = 3221225534u32 // 0xc000003e
+pub const SECCOMP_RET_ALLOW: u32 = 2147418112u32 // 0x7fff0000
+pub const SECCOMP_RET_ERRNO_EPERM: u32 = 327681u32 // 0x00050000 | EPERM(1)
+pub const SECCOMP_DATA_NR_OFFSET: u32 = 0u32
+pub const SECCOMP_DATA_ARCH_OFFSET: u32 = 4u32
+
+pub const BPF_LD_W_ABS: u16 = 32u16 // BPF_LD(0x00) | BPF_W(0x00) | BPF_ABS(0x20)
+pub const BPF_JMP_JEQ_K: u16 = 21u16 // BPF_JMP(0x05) | BPF_JEQ(0x10) | BPF_K(0x00)
+pub const BPF_RET_K: u16 = 6u16 // BPF_RET(0x06) | BPF_K(0x00)
+
+// --- Linux x86-64 syscall numbers ---
+
+pub const SYS_READ: u32 = 0u32
+pub const SYS_WRITE: u32 = 1u32
+pub const SYS_CLOSE: u32 = 3u32
+pub const SYS_FSTAT: u32 = 5u32
+pub const SYS_POLL: u32 = 7u32
+pub const SYS_LSEEK: u32 = 8u32
+pub const SYS_MMAP: u32 = 9u32
+pub const SYS_MPROTECT: u32 = 10u32
+pub const SYS_MUNMAP: u32 = 11u32
+pub const SYS_BRK: u32 = 12u32
+pub const SYS_RT_SIGACTION: u32 = 13u32
+pub const SYS_RT_SIGPROCMASK: u32 = 14u32
+pub const SYS_RT_SIGRETURN: u32 = 15u32
+pub const SYS_IOCTL: u32 = 16u32
+pub const SYS_SCHED_YIELD: u32 = 24u32
+pub const SYS_MADVISE: u32 = 28u32
+pub const SYS_NANOSLEEP: u32 = 35u32
+pub const SYS_GETPID: u32 = 39u32
+pub const SYS_SOCKET: u32 = 41u32
+pub const SYS_CONNECT: u32 = 42u32
+pub const SYS_SENDTO: u32 = 44u32
+pub const SYS_RECVFROM: u32 = 45u32
+pub const SYS_SENDMSG: u32 = 46u32
+pub const SYS_RECVMSG: u32 = 47u32
+pub const SYS_SHUTDOWN: u32 = 48u32
+pub const SYS_GETSOCKNAME: u32 = 51u32
+pub const SYS_GETPEERNAME: u32 = 52u32
+pub const SYS_SETSOCKOPT: u32 = 54u32
+pub const SYS_GETSOCKOPT: u32 = 55u32
+pub const SYS_EXECVE: u32 = 59u32
+pub const SYS_EXIT: u32 = 60u32
+pub const SYS_FCNTL: u32 = 72u32
+pub const SYS_FUTEX: u32 = 202u32
+pub const SYS_CLOCK_GETTIME: u32 = 228u32
+pub const SYS_EXIT_GROUP: u32 = 231u32
+pub const SYS_EPOLL_WAIT: u32 = 232u32
+pub const SYS_EPOLL_CTL: u32 = 233u32
+pub const SYS_OPENAT: u32 = 257u32
+pub const SYS_NEWFSTATAT: u32 = 262u32
+pub const SYS_PPOLL: u32 = 271u32
+pub const SYS_EPOLL_PWAIT: u32 = 281u32
+pub const SYS_EVENTFD2: u32 = 290u32
+pub const SYS_EPOLL_CREATE1: u32 = 291u32
+pub const SYS_GETRANDOM: u32 = 318u32
+pub const SYS_MEMFD_CREATE: u32 = 319u32
+
+pub fn describe_profile(p: SandboxProfile) -> str {
+    match p {
+        .WebContent => "WebContent: strict renderer/JS isolate (no socket, connect, openat, execve)",
+        .RequestServer => "RequestServer: network broker (allows socket/connect/TLS IO, denies execve)",
+        .ImageDecoder => "ImageDecoder: stateless pixel decoder (memory/IPC only, no network/fs/execve)",
+        .AudioDecoder => "AudioDecoder: real-time audio decoder (memory/IPC/timer only, no network/fs/execve)",
+    }
+}
+
+fn push_base_syscalls(mut out: Vec<u32>) {
+    out.push(SYS_READ)
+    out.push(SYS_WRITE)
+    out.push(SYS_CLOSE)
+    out.push(SYS_FSTAT)
+    out.push(SYS_LSEEK)
+    out.push(SYS_MMAP)
+    out.push(SYS_MPROTECT)
+    out.push(SYS_MUNMAP)
+    out.push(SYS_BRK)
+    out.push(SYS_RT_SIGRETURN)
+    out.push(SYS_MADVISE)
+    out.push(SYS_SCHED_YIELD)
+    out.push(SYS_GETPID)
+    out.push(SYS_FUTEX)
+    out.push(SYS_CLOCK_GETTIME)
+    out.push(SYS_EXIT)
+    out.push(SYS_EXIT_GROUP)
+}
+
+pub fn profile_syscalls(p: SandboxProfile) -> Vec<u32> {
+    let out: Vec<u32> = []
+    push_base_syscalls(mut out)
+    match p {
+        .WebContent => {
+            out.push(SYS_POLL)
+            out.push(SYS_RT_SIGACTION)
+            out.push(SYS_RT_SIGPROCMASK)
+            out.push(SYS_SENDMSG)
+            out.push(SYS_RECVMSG)
+            out.push(SYS_EPOLL_WAIT)
+            out.push(SYS_EPOLL_CTL)
+            out.push(SYS_EPOLL_PWAIT)
+            out.push(SYS_EPOLL_CREATE1)
+            out.push(SYS_EVENTFD2)
+            out.push(SYS_GETRANDOM)
+            out.push(SYS_MEMFD_CREATE)
+        },
+        .RequestServer => {
+            out.push(SYS_POLL)
+            out.push(SYS_PPOLL)
+            out.push(SYS_RT_SIGACTION)
+            out.push(SYS_RT_SIGPROCMASK)
+            out.push(SYS_SOCKET)
+            out.push(SYS_CONNECT)
+            out.push(SYS_SENDTO)
+            out.push(SYS_RECVFROM)
+            out.push(SYS_SENDMSG)
+            out.push(SYS_RECVMSG)
+            out.push(SYS_SHUTDOWN)
+            out.push(SYS_GETSOCKNAME)
+            out.push(SYS_GETPEERNAME)
+            out.push(SYS_SETSOCKOPT)
+            out.push(SYS_GETSOCKOPT)
+            out.push(SYS_FCNTL)
+            out.push(SYS_OPENAT)
+            out.push(SYS_NEWFSTATAT)
+            out.push(SYS_EPOLL_WAIT)
+            out.push(SYS_EPOLL_CTL)
+            out.push(SYS_EPOLL_PWAIT)
+            out.push(SYS_EPOLL_CREATE1)
+            out.push(SYS_EVENTFD2)
+            out.push(SYS_GETRANDOM)
+        },
+        .ImageDecoder => {},
+        .AudioDecoder => {
+            out.push(SYS_IOCTL)
+            out.push(SYS_POLL)
+            out.push(SYS_NANOSLEEP)
+            out.push(SYS_EVENTFD2)
+        },
+    }
+    out
+}
+
+pub fn profile_allows_syscall(p: SandboxProfile, nr: u32) -> bool {
+    let list = profile_syscalls(p)
+    let i = 0u64
+    while i < list.len() {
+        if list[i] == nr {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Builds the structured classic BPF program:
+/// 1. Load `seccomp_data.arch` and verify `AUDIT_ARCH_X86_64` (else EPERM).
+/// 2. Load `seccomp_data.nr`.
+/// 3. For each allowed syscall in `p`, return `SECCOMP_RET_ALLOW`.
+/// 4. Default deny: `SECCOMP_RET_ERRNO(EPERM)`.
+pub fn build_bpf_instructions(p: SandboxProfile) -> Vec<SockFilter> {
+    let prog: Vec<SockFilter> = []
+    // [0] Load arch
+    prog.push(SockFilter { code: BPF_LD_W_ABS, jt: 0u8, jf: 0u8, k: SECCOMP_DATA_ARCH_OFFSET })
+    // [1] If arch == x86-64 jump over deny [2] to [3]
+    prog.push(SockFilter { code: BPF_JMP_JEQ_K, jt: 1u8, jf: 0u8, k: AUDIT_ARCH_X86_64 })
+    // [2] Wrong arch -> EPERM
+    prog.push(SockFilter { code: BPF_RET_K, jt: 0u8, jf: 0u8, k: SECCOMP_RET_ERRNO_EPERM })
+    // [3] Load syscall number
+    prog.push(SockFilter { code: BPF_LD_W_ABS, jt: 0u8, jf: 0u8, k: SECCOMP_DATA_NR_OFFSET })
+
+    let syscalls = profile_syscalls(p)
+    let n = syscalls.len()
+    let i = 0u64
+    while i < n {
+        // Each match instruction jumps to ALLOW at index (4 + n + 1) when equal,
+        // or falls through (jf = 0) to the next check.
+        // Distance from i (at prog idx 4+i) to ALLOW (at prog idx 4+n+1) is (n - i).
+        let skip = (n - i).to_u8()
+        prog.push(SockFilter { code: BPF_JMP_JEQ_K, jt: skip, jf: 0u8, k: syscalls[i] })
+        i = i + 1u64
+    }
+    // [4 + n] Default deny -> EPERM
+    prog.push(SockFilter { code: BPF_RET_K, jt: 0u8, jf: 0u8, k: SECCOMP_RET_ERRNO_EPERM })
+    // [4 + n + 1] Allow
+    prog.push(SockFilter { code: BPF_RET_K, jt: 0u8, jf: 0u8, k: SECCOMP_RET_ALLOW })
+    prog
+}
+
+fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    let x = v.to_u64()
+    out.push((x & 255u64).to_u8())
+    out.push(((x >> 8u64) & 255u64).to_u8())
+}
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    let x = v.to_u64()
+    out.push((x & 255u64).to_u8())
+    out.push(((x >> 8u64) & 255u64).to_u8())
+    out.push(((x >> 16u64) & 255u64).to_u8())
+    out.push(((x >> 24u64) & 255u64).to_u8())
+}
+
+/// Encodes `build_bpf_instructions(p)` as raw little-endian `struct sock_filter[]` bytes.
+pub fn build_bpf(p: SandboxProfile) -> Vec<u8> {
+    let insns = build_bpf_instructions(p)
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < insns.len() {
+        let f = insns[i]
+        push_u16_le(mut out, f.code)
+        out.push(f.jt)
+        out.push(f.jf)
+        push_u32_le(mut out, f.k)
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn bpf_instruction_count(p: SandboxProfile) -> u64 {
+    build_bpf_instructions(p).len()
+}
+
+pub fn has_seccomp() -> bool needs { SandboxSys } {
+    SandboxSys.has_seccomp() == 1i32
+}
+
+/// Sets `PR_SET_NO_NEW_PRIVS = 1`. Do NOT invoke on the test runner process.
+pub fn set_no_new_privs() -> bool needs { SandboxSys } {
+    SandboxSys.set_no_new_privs() == 0i32
+}
+
+/// Installs the seccomp-bpf profile on the current process (irreversible).
+/// Do NOT invoke on the test runner process.
+pub fn install_profile(p: SandboxProfile) -> i32 needs { SandboxSys } {
+    let nnp = SandboxSys.set_no_new_privs()
+    if nnp != 0i32 {
+        return nnp
+    }
+    let bytes = build_bpf(p)
+    SandboxSys.install_bpf(bytes.view_of())
+}
+
+pub fn info_summary() -> str needs { SandboxSys } {
+    let avail = if has_seccomp() { "available" } else { "unavailable" }
+    let wc = bpf_instruction_count(.WebContent)
+    let rs = bpf_instruction_count(.RequestServer)
+    let im = bpf_instruction_count(.ImageDecoder)
+    let au = bpf_instruction_count(.AudioDecoder)
+    "libsandbox seccomp=$avail | WebContent=${wc} insns, RequestServer=${rs} insns, ImageDecoder=${im} insns, AudioDecoder=${au} insns"
+}

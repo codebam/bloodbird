@@ -1,0 +1,778 @@
+/// W3C WebDriver HTTP/JSON protocol handler over libweb.Page (port of Ladybird Services/WebDriver).
+namespace libwebdriver;
+
+pub fn version() -> str {
+    "0.1.0"
+}
+
+pub const ELEMENT_KEY: str = "element-6066-11e4-a52e-4f735466cecf"
+
+pub struct WebDriverResponse {
+    pub status: u16,
+    pub body: str,
+}
+
+pub struct WebDriverSession {
+    pub id: str,
+    pub page: libweb.Page,
+    pub next_element_num: u64,
+    pub elements: Map<str, u64>,
+    pub node_to_element: Map<u64, str>,
+}
+
+pub struct WebDriverServer {
+    pub sessions: Vec<WebDriverSession>,
+    pub next_session_num: u64,
+    pub default_width: f64,
+    pub default_height: f64,
+}
+
+pub fn WebDriverServer.new() -> WebDriverServer {
+    WebDriverServer {
+        sessions: [],
+        next_session_num: 1u64,
+        default_width: 1024.0f64,
+        default_height: 768.0f64,
+    }
+}
+
+fn ok_response(val_json: str) -> WebDriverResponse {
+    WebDriverResponse {
+        status: 200u16,
+        body: "{\"value\":$val_json}",
+    }
+}
+
+fn err_response(status: u16, code: str, message: str) -> WebDriverResponse {
+    let ec = json_escape_str(code)
+    let em = json_escape_str(message)
+    WebDriverResponse {
+        status,
+        body: "{\"value\":{\"error\":$ec,\"message\":$em,\"stacktrace\":\"\"}}",
+    }
+}
+
+fn split_path_segments(path: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i = 0u64
+    let n = path.len()
+    while i < n {
+        let b = path.byte(i)
+        if b == 63u8 || b == 35u8 { // '?' or '#'
+            break
+        }
+        if b == 47u8 { // '/'
+            if cur.len() > 0u64 {
+                segs.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    if cur.len() > 0u64 {
+        segs.push(std.text.from_utf8_lossy(cur.view_of()))
+    }
+    segs
+}
+
+fn find_session_index(srv: WebDriverServer, sid: str) -> Option<u64> {
+    let i = 0u64
+    while i < srv.sessions.len() {
+        if srv.sessions[i].id == sid {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn register_element(mut sess: WebDriverSession, node_id: u64) -> str {
+    match sess.node_to_element.lookup(node_id) {
+        .Some(existing) => existing,
+        .None => {
+            let eid = "elem-${sess.next_element_num}"
+            sess.next_element_num = sess.next_element_num + 1u64
+            sess.elements.insert(eid.clone(), node_id)
+            sess.node_to_element.insert(node_id, eid.clone())
+            eid
+        },
+    }
+}
+
+fn element_ref_json(eid: str) -> str {
+    let ek = json_escape_str(ELEMENT_KEY)
+    let ev = json_escape_str(eid)
+    "{$ek:$ev}"
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn ascii_trim(s: str) -> str {
+    let start = 0u64
+    let end = s.len()
+    while start < end {
+        let b = s.byte(start)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = s.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let i = start
+    while i < end {
+        out.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn starts_with_str(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    let i = 0u64
+    while i < prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn ends_with_ci(s: str, suffix_lower: str) -> bool {
+    if suffix_lower.len() > s.len() {
+        return false
+    }
+    let off = s.len() - suffix_lower.len()
+    let i = 0u64
+    while i < suffix_lower.len() {
+        let b = s.byte(off + i)
+        let bl = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if bl != suffix_lower.byte(i) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn slice_bytes_str(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = start
+    while i < end && i < s.len() {
+        out.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn decode_data_url_html(url_str: str) -> Result<str, str> {
+    let n = url_str.len()
+    let comma = 5u64
+    let found = false
+    while comma < n {
+        if url_str.byte(comma) == 44u8 { // ','
+            found = true
+            break
+        }
+        comma = comma + 1u64
+    }
+    if !found {
+        return .Err("malformed data URL: missing comma")
+    }
+    let meta = slice_bytes_str(url_str, 5u64, comma)
+    let raw_data = slice_bytes_str(url_str, comma + 1u64, n)
+    let is_b64 = ends_with_ci(meta, ";base64")
+    if is_b64 {
+        let compact = std.bytes.Bytes.new()
+        let i = 0u64
+        while i < raw_data.len() {
+            let b = raw_data.byte(i)
+            if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+                compact.push_byte(b)
+            }
+            i = i + 1u64
+        }
+        let decoded = try {
+            std.enc.base64_decode_vec(compact.view_of(), std.enc.Base64.Standard)?
+        } catch {
+            std.Malformed { at } => return .Err("invalid base64 data URL at byte $at"),
+        }
+        let buf = std.bytes.Bytes.new()
+        let j = 0u64
+        while j < decoded.len() {
+            buf.push_byte(decoded[j])
+            j = j + 1u64
+        }
+        return .Ok(std.text.from_utf8_lossy(buf.view_of()))
+    }
+    .Ok(liburl.percent_decode(raw_data))
+}
+
+fn about_page_html(url_str: str) -> str {
+    let low = ascii_lower(url_str)
+    if low == "about:bloodbird" {
+        return "<!DOCTYPE html><html><head><title>Bloodbird</title></head><body><h1>Bloodbird</h1><p>Ready.</p></body></html>"
+    }
+    "<!DOCTYPE html><html><head><title></title></head><body></body></html>"
+}
+
+fn apply_js_dom_ops(mut page: libweb.Page, move ops: Vec<libjs.DomOp>) {
+    let temp_map: Map<u64, u64> = Map.new()
+    for op in move ops {
+        match move op {
+            .SetTitle(t) => { page.title = move t },
+            .SetText { node, text } => {
+                let real_id = match temp_map.lookup(node) { .Some(r) => r, .None => node }
+                if real_id < page.doc.nodes.len() {
+                    page.doc.set_text_content(real_id, text)
+                }
+            },
+            .SetAttr { node, name, value } => {
+                let real_id = match temp_map.lookup(node) { .Some(r) => r, .None => node }
+                if real_id < page.doc.nodes.len() {
+                    page.doc.set_attribute(real_id, name, value)
+                }
+            },
+            .SetStyle { node, prop, value } => {
+                let real_id = match temp_map.lookup(node) { .Some(r) => r, .None => node }
+                if real_id < page.doc.nodes.len() {
+                    let prev = match page.doc.get_attribute(real_id, "style") { .Some(s) => s, .None => "" }
+                    let merged = if prev.len() > 0u64 { "$prev; $prop: $value" } else { "$prop: $value" }
+                    page.doc.set_attribute(real_id, "style", merged)
+                }
+            },
+            .CreateElement { temp_id, tag } => {
+                let real_id = page.doc.create_element(tag)
+                temp_map.insert(temp_id, real_id)
+            },
+            .AppendChild { parent, child } => {
+                let rp = match temp_map.lookup(parent) { .Some(r) => r, .None => parent }
+                let rc = match temp_map.lookup(child) { .Some(r) => r, .None => child }
+                if rp < page.doc.nodes.len() && rc < page.doc.nodes.len() {
+                    page.doc.append_child(rp, rc)
+                }
+            },
+        }
+    }
+    page.console_log = page.js_vm.console_log.clone()
+    page.last_js_error = page.js_vm.last_error.clone()
+    page.dom_node_count = page.doc.nodes.len()
+}
+
+fn js_value_to_json(mut sess: WebDriverSession, v: libjs.JsValue, depth: u64) -> str {
+    if depth > 8u64 {
+        return "null"
+    }
+    match v {
+        .Undefined => "null",
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Number(n) => {
+            if std.f64.is_nan(n) || std.f64.is_infinite(n) {
+                "null"
+            } else {
+                libjs.number_to_str(n)
+            }
+        },
+        .Str(s) => json_escape_str(s),
+        .DomElement(node_id) => {
+            let eid = register_element(mut sess, node_id)
+            element_ref_json(eid)
+        },
+        .Array(aid) => {
+            if aid >= sess.page.js_vm.arrays.len() {
+                return "[]"
+            }
+            let items = sess.page.js_vm.arrays[aid].clone()
+            let out = "["
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                out.push(js_value_to_json(mut sess, items[i], depth + 1u64))
+                i = i + 1u64
+            }
+            out.push("]")
+            out
+        },
+        .Object(oid) => {
+            if oid >= sess.page.js_vm.objects.len() {
+                return "{}"
+            }
+            let pairs: Vec<(str, libjs.JsValue)> = []
+            sess.page.js_vm.objects[oid].props.for_each { k, val =>
+                if !libjs.is_symbol_prop_key(k) {
+                    pairs.push((k.clone(), val.clone()))
+                }
+            }
+            let out = "{"
+            let i = 0u64
+            while i < pairs.len() {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                let (k, val) = pairs[i]
+                out.push(json_escape_str(k))
+                out.push(":")
+                out.push(js_value_to_json(mut sess, val, depth + 1u64))
+                i = i + 1u64
+            }
+            out.push("}")
+            out
+        },
+        _ => json_escape_str(libjs.value_to_string(sess.page.js_vm, v)),
+    }
+}
+
+fn elem_has_class(doc: libhtml.Document, id: u64, cls: str) -> bool {
+    if cls.len() == 0u64 {
+        return false
+    }
+    if doc.get_attribute(id, "class") is .Some(raw) {
+        let cur = std.bytes.Bytes.new()
+        let i = 0u64
+        let n = raw.len()
+        while i <= n {
+            let at_end = i == n
+            let b = if at_end { 32u8 } else { raw.byte(i) }
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                if cur.len() > 0u64 {
+                    let tok = std.text.from_utf8_lossy(cur.view_of())
+                    cur.clear()
+                    if tok == cls {
+                        return true
+                    }
+                }
+            } else {
+                cur.push_byte(b)
+            }
+            i = i + 1u64
+        }
+    }
+    false
+}
+
+fn query_selector_all(doc: libhtml.Document, sel: str) -> Vec<u64> {
+    let trimmed = ascii_trim(sel)
+    let out: Vec<u64> = []
+    if trimmed.len() == 0u64 {
+        return out
+    }
+    let want_tag = ""
+    let want_id = ""
+    let want_classes: Vec<str> = []
+    let mode = 0u8
+    let buf = std.bytes.Bytes.new()
+    let i = 0u64
+    let n = trimmed.len()
+    while i <= n {
+        let at_end = i == n
+        let b = if at_end { 0u8 } else { trimmed.byte(i) }
+        if at_end || b == 35u8 || b == 46u8 { // '#' or '.'
+            if buf.len() > 0u64 {
+                let part = std.text.from_utf8_lossy(buf.view_of())
+                buf.clear()
+                if mode == 0u8 {
+                    want_tag = part
+                } else if mode == 1u8 {
+                    want_id = part
+                } else {
+                    want_classes.push(part)
+                }
+            }
+            if b == 35u8 { mode = 1u8 }
+            else if b == 46u8 { mode = 2u8 }
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    let idx = 0u64
+    while idx < doc.nodes.len() {
+        let node = doc.nodes[idx]
+        if node.kind == .Element {
+            let tag_ok = want_tag.len() == 0u64 || want_tag == "*" || ascii_lower(node.tag) == ascii_lower(want_tag)
+            let id_ok = want_id.len() == 0u64 || doc.get_attribute(node.id, "id") == .Some(want_id.clone())
+            let cls_ok = true
+            let ci = 0u64
+            while ci < want_classes.len() {
+                if !elem_has_class(doc, node.id, want_classes[ci]) {
+                    cls_ok = false
+                    break
+                }
+                ci = ci + 1u64
+            }
+            if tag_ok && id_ok && cls_ok {
+                out.push(node.id)
+            }
+        }
+        idx = idx + 1u64
+    }
+    out
+}
+
+fn locate_elements(doc: libhtml.Document, using: str, value: str) -> Result<Vec<u64>, str> {
+    if using == "css selector" {
+        return .Ok(query_selector_all(doc, value))
+    }
+    if using == "tag name" {
+        return .Ok(doc.get_elements_by_tag_name(value))
+    }
+    .Err("unsupported locator strategy: '$using'")
+}
+
+fn parse_locator_body(body: str) -> Result<(str, str), WebDriverResponse> {
+    let parsed = match parse_json(body) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(err_response(400u16, "invalid argument", "invalid JSON body: $e")),
+    }
+    let .Some(using) = json_obj_get_str(parsed, "using") else {
+        return .Err(err_response(400u16, "invalid argument", "missing string field 'using'"))
+    }
+    let .Some(value) = json_obj_get_str(parsed, "value") else {
+        return .Err(err_response(400u16, "invalid argument", "missing string field 'value'"))
+    }
+    .Ok((using, value))
+}
+
+fn url_scheme_lower(url_str: str) -> str {
+    let low = ascii_lower(ascii_trim(url_str))
+    let i = 0u64
+    while i < low.len() {
+        if low.byte(i) == 58u8 { // ':'
+            return slice_bytes_str(low, 0u64, i)
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
+fn navigate_offline(mut sess: WebDriverSession, url_str: str, w: f64, h: f64) -> Result<(), WebDriverResponse> {
+    let scheme = url_scheme_lower(url_str)
+    if scheme == "data" {
+        let html = match decode_data_url_html(url_str) {
+            .Ok(hdoc) => hdoc,
+            .Err(e) => return .Err(err_response(400u16, "invalid argument", e)),
+        }
+        sess.page = libweb.Page.load_html(url_str, html, w, h)
+        sess.elements = Map.new()
+        sess.node_to_element = Map.new()
+        return .Ok(())
+    }
+    if scheme == "about" {
+        let html = about_page_html(url_str)
+        sess.page = libweb.Page.load_html(url_str, html, w, h)
+        sess.elements = Map.new()
+        sess.node_to_element = Map.new()
+        return .Ok(())
+    }
+    if scheme == "file" || scheme == "http" || scheme == "https" {
+        return .Err(err_response(501u16, "unsupported operation", "scheme '$scheme:' requires handle_request_io"))
+    }
+    .Err(err_response(400u16, "invalid argument", "unsupported URL scheme: '$url_str'"))
+}
+
+fn handle_create_session(mut srv: WebDriverServer, body: str) -> WebDriverResponse {
+    if ascii_trim(body).len() > 0u64 {
+        match parse_json(body) {
+            .Ok(.Object(_)) => {},
+            .Ok(_) => return err_response(400u16, "invalid argument", "session payload must be a JSON object"),
+            .Err(e) => return err_response(400u16, "invalid argument", "invalid JSON body: $e"),
+        }
+    }
+    let sid = "bb-session-${srv.next_session_num}"
+    srv.next_session_num = srv.next_session_num + 1u64
+    let page = libweb.Page.load_html("about:blank", about_page_html("about:blank"), srv.default_width, srv.default_height)
+    let sess = WebDriverSession {
+        id: sid.clone(),
+        page: move page,
+        next_element_num: 1u64,
+        elements: Map.new(),
+        node_to_element: Map.new(),
+    }
+    srv.sessions.push(move sess)
+    let sid_j = json_escape_str(sid)
+    ok_response("{\"sessionId\":$sid_j,\"capabilities\":{\"browserName\":\"bloodbird\",\"browserVersion\":\"0.1.0\",\"platformName\":\"linux\",\"acceptInsecureCerts\":false,\"pageLoadStrategy\":\"normal\"}}")
+}
+
+fn handle_delete_session(mut srv: WebDriverServer, sid: str) -> WebDriverResponse {
+    let .Some(idx) = find_session_index(srv, sid) else {
+        return err_response(404u16, "invalid session id", "session '$sid' not found")
+    }
+    let rest: Vec<WebDriverSession> = []
+    let i = 0u64
+    for s in move std.mem.take(mut srv.sessions) {
+        if i != idx {
+            rest.push(move s)
+        }
+        i = i + 1u64
+    }
+    srv.sessions = move rest
+    ok_response("null")
+}
+
+fn handle_execute_sync(mut sess: WebDriverSession, body: str) -> WebDriverResponse {
+    let parsed = match parse_json(body) {
+        .Ok(v) => v,
+        .Err(e) => return err_response(400u16, "invalid argument", "invalid JSON body: $e"),
+    }
+    let .Some(script) = json_obj_get_str(parsed, "script") else {
+        return err_response(400u16, "invalid argument", "missing string field 'script'")
+    }
+    let res = sess.page.js_vm.eval(script)
+    let ops = sess.page.js_vm.take_dom_ops()
+    if ops.len() > 0u64 {
+        apply_js_dom_ops(mut sess.page, move ops)
+    } else {
+        sess.page.console_log = sess.page.js_vm.console_log.clone()
+        sess.page.last_js_error = sess.page.js_vm.last_error.clone()
+    }
+    if sess.page.last_js_error is .Some(err_msg) {
+        return err_response(500u16, "javascript error", err_msg)
+    }
+    let val_json = js_value_to_json(mut sess, res, 0u64)
+    ok_response(val_json)
+}
+
+fn handle_screenshot(sess: WebDriverSession) -> WebDriverResponse {
+    let fb = sess.page.render_framebuffer()
+    let png_res: Result<Vec<u8>, str> = try {
+        Result.Ok(libgfx.encode_png(fb)?)
+    } catch {
+        libgfx.GfxError { message } => Result.Err(message),
+    }
+    match move png_res {
+        .Err(msg) => err_response(500u16, "unable to capture screen", msg),
+        .Ok(bytes) => {
+            let b64 = base64_encode(bytes.view_of())
+            ok_response(json_escape_str(b64))
+        },
+    }
+}
+
+/// Pure W3C WebDriver request handler (handles all endpoints; `data:` and `about:` URLs directly).
+pub fn WebDriverServer.handle_request(mut srv: WebDriverServer, method: str, path: str, body: str) -> WebDriverResponse {
+    let m = ascii_lower(method)
+    let segs = split_path_segments(path)
+
+    // GET /status
+    if segs.len() == 1u64 && segs[0] == "status" {
+        if m != "get" {
+            return err_response(405u16, "unknown method", "expected GET /status")
+        }
+        return ok_response("{\"ready\":true,\"message\":\"Bloodbird WebDriver ready\"}")
+    }
+
+    // POST /session
+    if segs.len() == 1u64 && segs[0] == "session" {
+        if m != "post" {
+            return err_response(405u16, "unknown method", "expected POST /session")
+        }
+        return handle_create_session(mut srv, body)
+    }
+
+    // /session/{id}/...
+    if segs.len() >= 2u64 && segs[0] == "session" {
+        let sid = segs[1]
+        // DELETE /session/{id}
+        if segs.len() == 2u64 {
+            if m != "delete" {
+                return err_response(405u16, "unknown method", "expected DELETE /session/{id}")
+            }
+            return handle_delete_session(mut srv, sid)
+        }
+        let .Some(sidx) = find_session_index(srv, sid) else {
+            return err_response(404u16, "invalid session id", "session '$sid' not found")
+        }
+
+        // /session/{id}/url
+        if segs.len() == 3u64 && segs[2] == "url" {
+            if m == "get" {
+                return ok_response(json_escape_str(srv.sessions[sidx].page.url))
+            }
+            if m == "post" {
+                let parsed = match parse_json(body) {
+                    .Ok(v) => v,
+                    .Err(e) => return err_response(400u16, "invalid argument", "invalid JSON body: $e"),
+                }
+                let .Some(url_str) = json_obj_get_str(parsed, "url") else {
+                    return err_response(400u16, "invalid argument", "missing string field 'url'")
+                }
+                match navigate_offline(mut srv.sessions[sidx], url_str, srv.default_width, srv.default_height) {
+                    .Ok(()) => return ok_response("null"),
+                    .Err(resp) => return resp,
+                }
+            }
+            return err_response(405u16, "unknown method", "expected GET or POST /session/{id}/url")
+        }
+
+        // GET /session/{id}/title
+        if segs.len() == 3u64 && segs[2] == "title" {
+            if m != "get" {
+                return err_response(405u16, "unknown method", "expected GET /session/{id}/title")
+            }
+            return ok_response(json_escape_str(srv.sessions[sidx].page.title))
+        }
+
+        // GET /session/{id}/source
+        if segs.len() == 3u64 && segs[2] == "source" {
+            if m != "get" {
+                return err_response(405u16, "unknown method", "expected GET /session/{id}/source")
+            }
+            return ok_response(json_escape_str(srv.sessions[sidx].page.dump_dom()))
+        }
+
+        // POST /session/{id}/execute/sync
+        if segs.len() == 4u64 && segs[2] == "execute" && segs[3] == "sync" {
+            if m != "post" {
+                return err_response(405u16, "unknown method", "expected POST /session/{id}/execute/sync")
+            }
+            return handle_execute_sync(mut srv.sessions[sidx], body)
+        }
+
+        // POST /session/{id}/element
+        if segs.len() == 3u64 && segs[2] == "element" {
+            if m != "post" {
+                return err_response(405u16, "unknown method", "expected POST /session/{id}/element")
+            }
+            let (using, value) = match parse_locator_body(body) {
+                .Ok(pair) => pair,
+                .Err(resp) => return resp,
+            }
+            let ids = match locate_elements(srv.sessions[sidx].page.doc, using, value) {
+                .Ok(v) => v,
+                .Err(msg) => return err_response(400u16, "invalid argument", msg),
+            }
+            if ids.len() == 0u64 {
+                return err_response(404u16, "no such element", "unable to locate element: $using='$value'")
+            }
+            let eid = register_element(mut srv.sessions[sidx], ids[0])
+            return ok_response(element_ref_json(eid))
+        }
+
+        // POST /session/{id}/elements
+        if segs.len() == 3u64 && segs[2] == "elements" {
+            if m != "post" {
+                return err_response(405u16, "unknown method", "expected POST /session/{id}/elements")
+            }
+            let (using, value) = match parse_locator_body(body) {
+                .Ok(pair) => pair,
+                .Err(resp) => return resp,
+            }
+            let ids = match locate_elements(srv.sessions[sidx].page.doc, using, value) {
+                .Ok(v) => v,
+                .Err(msg) => return err_response(400u16, "invalid argument", msg),
+            }
+            let out = "["
+            let i = 0u64
+            while i < ids.len() {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                let eid = register_element(mut srv.sessions[sidx], ids[i])
+                out.push(element_ref_json(eid))
+                i = i + 1u64
+            }
+            out.push("]")
+            return ok_response(out)
+        }
+
+        // GET /session/{id}/screenshot
+        if segs.len() == 3u64 && segs[2] == "screenshot" {
+            if m != "get" {
+                return err_response(405u16, "unknown method", "expected GET /session/{id}/screenshot")
+            }
+            return handle_screenshot(srv.sessions[sidx])
+        }
+    }
+
+    err_response(404u16, "unknown command", "unknown command: $method $path")
+}
+
+/// Full W3C WebDriver request handler supporting `file:`, `http:`, and `https:` via `libweb.Page.load_url`.
+pub fn WebDriverServer.handle_request_io(mut srv: WebDriverServer, method: str, path: str, body: str) -> WebDriverResponse needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let m = ascii_lower(method)
+    let segs = split_path_segments(path)
+    if m == "post" && segs.len() == 3u64 && segs[0] == "session" && segs[2] == "url" {
+        let sid = segs[1]
+        let .Some(sidx) = find_session_index(srv, sid) else {
+            return err_response(404u16, "invalid session id", "session '$sid' not found")
+        }
+        let parsed = match parse_json(body) {
+            .Ok(v) => v,
+            .Err(e) => return err_response(400u16, "invalid argument", "invalid JSON body: $e"),
+        }
+        let .Some(url_str) = json_obj_get_str(parsed, "url") else {
+            return err_response(400u16, "invalid argument", "missing string field 'url'")
+        }
+        let scheme = url_scheme_lower(url_str)
+        if scheme == "file" || scheme == "http" || scheme == "https" {
+            srv.sessions[sidx].page = libweb.Page.load_url(url_str, srv.default_width, srv.default_height)
+            srv.sessions[sidx].elements = Map.new()
+            srv.sessions[sidx].node_to_element = Map.new()
+            return ok_response("null")
+        }
+    }
+    srv.handle_request(method, path, body)
+}
+
+/// Self-test smoke helper exercising create session -> navigate data: URL -> title -> JS -> element -> delete session.
+pub fn run_smoke() -> str {
+    let srv = WebDriverServer.new()
+    let r_create = srv.handle_request("POST", "/session", "{}")
+    let sid = match parse_json(r_create.body) {
+        .Ok(v) => match json_obj_get(v, "value") {
+            .Some(inner) => match json_obj_get_str(inner, "sessionId") {
+                .Some(id) => id,
+                .None => "",
+            },
+            .None => "",
+        },
+        .Err(_) => "",
+    }
+    let nav_url = "data:text/html,<title>WB</title><h1>Hi</h1>"
+    let r_nav = srv.handle_request("POST", "/session/$sid/url", "{\"url\":${json_escape_str(nav_url)}}")
+    let r_title = srv.handle_request("GET", "/session/$sid/title", "")
+    let title = match parse_json(r_title.body) {
+        .Ok(v) => match json_obj_get_str(v, "value") { .Some(t) => t, .None => "" },
+        .Err(_) => "",
+    }
+    let r_js = srv.handle_request("POST", "/session/$sid/execute/sync", "{\"script\":\"6 * 7\"}")
+    let js_val = match parse_json(r_js.body) {
+        .Ok(v) => match json_obj_get(v, "value") { .Some(x) => stringify_json(x), .None => "null" },
+        .Err(_) => "null",
+    }
+    let r_el = srv.handle_request("POST", "/session/$sid/element", "{\"using\":\"tag name\",\"value\":\"h1\"}")
+    let found_el = r_el.status == 200u16
+    let r_del = srv.handle_request("DELETE", "/session/$sid", "")
+    let ok = r_create.status == 200u16 && r_nav.status == 200u16 && title == "WB" && js_val == "42" && found_el && r_del.status == 200u16
+    "{\"ok\":${if ok { "true" } else { "false" }},\"sessionId\":${json_escape_str(sid)},\"title\":${json_escape_str(title)},\"js\":$js_val,\"elementFound\":${if found_el { "true" } else { "false" }}}"
+}

@@ -1,0 +1,439 @@
+namespace libipc;
+
+test "primitive integer codecs roundtrip including signed extremes" {
+    let e = Encoder.new()
+    e.encode_u8(0u8)
+    e.encode_u8(255u8)
+    e.encode_u16(0u16)
+    e.encode_u16(65535u16)
+    e.encode_u32(305419896u32)
+    e.encode_u64(1311768467463790320u64)
+    e.encode_i32(0i32)
+    e.encode_i32(-1i32)
+    e.encode_i32(-2147483648i32)
+    e.encode_i32(2147483647i32)
+    e.encode_i64(0i64)
+    e.encode_i64(-42i64)
+    e.encode_i64(-9223372036854775807i64 - 1i64)
+    e.encode_i64(9223372036854775807i64)
+    let raw = e.finish()
+    let d = Decoder.new(move raw)
+    try {
+        assert d.decode_u8()? == 0u8
+        assert d.decode_u8()? == 255u8
+        assert d.decode_u16()? == 0u16
+        assert d.decode_u16()? == 65535u16
+        assert d.decode_u32()? == 305419896u32
+        assert d.decode_u64()? == 1311768467463790320u64
+        assert d.decode_i32()? == 0i32
+        assert d.decode_i32()? == -1i32
+        assert d.decode_i32()? == -2147483648i32
+        assert d.decode_i32()? == 2147483647i32
+        assert d.decode_i64()? == 0i64
+        assert d.decode_i64()? == -42i64
+        assert d.decode_i64()? == (-9223372036854775807i64 - 1i64)
+        assert d.decode_i64()? == 9223372036854775807i64
+        assert d.is_eof()
+    } catch {
+        IpcError { .. } => assert false,
+    }
+}
+
+test "f64 codec roundtrip including special values" {
+    let e = Encoder.new()
+    e.encode_f64(0.0f64)
+    e.encode_f64(-0.0f64)
+    e.encode_f64(3.141592653589793f64)
+    e.encode_f64(-12345.625f64)
+    e.encode_f64(std.f64.INFINITY)
+    e.encode_f64(std.f64.NEG_INFINITY)
+    e.encode_f64(std.f64.NAN)
+    let raw = e.finish()
+    let d = Decoder.new(move raw)
+    try {
+        let z = d.decode_f64()?
+        let nz = d.decode_f64()?
+        let pi = d.decode_f64()?
+        let neg = d.decode_f64()?
+        let inf = d.decode_f64()?
+        let ninf = d.decode_f64()?
+        let nan = d.decode_f64()?
+        assert z == 0.0f64
+        assert nz == 0.0f64 && (1.0f64 / nz) < 0.0f64
+        assert std.f64.abs(pi - 3.141592653589793f64) < 1e-12
+        assert std.f64.abs(neg - (-12345.625f64)) < 1e-12
+        assert std.f64.is_infinite(inf) && inf > 0.0f64
+        assert std.f64.is_infinite(ninf) && ninf < 0.0f64
+        assert std.f64.is_nan(nan)
+        assert d.is_eof()
+    } catch {
+        IpcError { .. } => assert false,
+    }
+}
+
+test "bool codec rejects invalid bytes" {
+    let bad: Vec<u8> = [2u8]
+    let d = Decoder.new(move bad)
+    let rejected = try {
+        let _b = d.decode_bool()?
+        false
+    } catch {
+        IpcError { .. } => true,
+    }
+    assert rejected
+
+    let bad2: Vec<u8> = [255u8]
+    let d2 = Decoder.new(move bad2)
+    let rejected2 = try {
+        let _b = d2.decode_bool()?
+        false
+    } catch {
+        IpcError { .. } => true,
+    }
+    assert rejected2
+
+    let good: Vec<u8> = [0u8, 1u8]
+    let d3 = Decoder.new(move good)
+    try {
+        assert !d3.decode_bool()?
+        assert d3.decode_bool()?
+        assert d3.is_eof()
+    } catch {
+        IpcError { .. } => assert false,
+    }
+}
+
+test "str bytes and optional fields roundtrip" {
+    let e = Encoder.new()
+    e.encode_str("hello bloodbird")
+    e.encode_str("")
+    let bin: Vec<u8> = [1u8, 2u8, 3u8, 250u8]
+    e.encode_vec_u8(bin)
+    e.encode_opt_u64(.None)
+    e.encode_opt_u64(.Some(999u64))
+    e.encode_opt_i32(.Some(-7i32))
+    e.encode_opt_i32(.None)
+    e.encode_opt_str(.Some("opt"))
+    e.encode_opt_str(.None)
+    let ob: Vec<u8> = [9u8, 8u8]
+    e.encode_opt_bytes(.Some(ob))
+    e.encode_opt_bytes(.None)
+    let raw = e.finish()
+    let d = Decoder.new(move raw)
+    try {
+        assert d.decode_str()? == "hello bloodbird"
+        assert d.decode_str()? == ""
+        let got = d.decode_bytes()?
+        assert got.len() == 4u64 && got[0] == 1u8 && got[3] == 250u8
+        assert d.decode_opt_u64()? == .None
+        assert d.decode_opt_u64()? == .Some(999u64)
+        assert d.decode_opt_i32()? == .Some(-7i32)
+        assert d.decode_opt_i32()? == .None
+        assert d.decode_opt_str()? == .Some("opt")
+        assert d.decode_opt_str()? == .None
+        match d.decode_opt_bytes()? {
+            .Some(v) => assert v.len() == 2u64 && v[0] == 9u8 && v[1] == 8u8,
+            .None => assert false,
+        }
+        assert d.decode_opt_bytes()? == .None
+        assert d.is_eof()
+    } catch {
+        IpcError { .. } => assert false,
+    }
+}
+
+test "truncated primitive decode returns error without panic" {
+    let empty: Vec<u8> = []
+    let d1 = Decoder.new(move empty)
+    let e1 = try { let _x = d1.decode_u8()?; false } catch { IpcError { .. } => true }
+    assert e1
+
+    let two: Vec<u8> = [1u8, 2u8]
+    let d2 = Decoder.new(move two)
+    let e2 = try { let _x = d2.decode_u32()?; false } catch { IpcError { .. } => true }
+    assert e2
+
+    let seven: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    let d3 = Decoder.new(move seven)
+    let e3 = try { let _x = d3.decode_u64()?; false } catch { IpcError { .. } => true }
+    assert e3
+}
+
+test "oversized length prefix and max size bounds enforced" {
+    // Declare 0xFFFFFFFF bytes with only 4 payload bytes (mirrors Ladybird TestDecoder).
+    let bad: Vec<u8> = [255u8, 255u8, 255u8, 255u8, 97u8, 98u8, 99u8, 100u8]
+    let d1 = Decoder.new(move bad)
+    let failed = try { let _s = d1.decode_str()?; false } catch { IpcError { .. } => true }
+    assert failed
+
+    // Declared 5 bytes, only 4 available.
+    let bad2: Vec<u8> = [5u8, 0u8, 0u8, 0u8, 97u8, 98u8, 99u8, 100u8]
+    let d2 = Decoder.new(move bad2)
+    let failed2 = try { let _s = d2.decode_str()?; false } catch { IpcError { .. } => true }
+    assert failed2
+
+    // Exact max_len succeeds, smaller max_len fails.
+    let e = Encoder.new()
+    e.encode_str("123456789")
+    let raw = e.finish()
+    let d3 = Decoder.from_slice(raw.view_of())
+    let over = try { let _s = d3.decode_str_max(8u64)?; false } catch { IpcError { .. } => true }
+    assert over
+
+    let d4 = Decoder.new(move raw)
+    try {
+        assert d4.decode_str_max(9u64)? == "123456789"
+    } catch {
+        IpcError { .. } => assert false,
+    }
+}
+
+test "frame_bytes and unframe_bytes reject corrupt framing" {
+    let payload: Vec<u8> = [10u8, 20u8, 30u8]
+    let framed = frame_bytes(payload.view_of())
+    assert framed.len() == 7u64
+    try {
+        let out = unframe_bytes(framed.view_of())?
+        assert out.len() == 3u64 && out[0] == 10u8 && out[2] == 30u8
+    } catch {
+        IpcError { .. } => assert false,
+    }
+
+    // Short header
+    let short_hdr: Vec<u8> = [1u8, 2u8]
+    assert (try { let _x = unframe_bytes(short_hdr.view_of())?; false } catch { IpcError { .. } => true })
+
+    // Declared length exceeds buffer
+    let trunc: Vec<u8> = [10u8, 0u8, 0u8, 0u8, 1u8, 2u8]
+    assert (try { let _x = unframe_bytes(trunc.view_of())?; false } catch { IpcError { .. } => true })
+
+    // Trailing garbage byte
+    let extra: Vec<u8> = [1u8, 0u8, 0u8, 0u8, 99u8, 0u8]
+    assert (try { let _x = unframe_bytes(extra.view_of())?; false } catch { IpcError { .. } => true })
+}
+
+test "HubMessage framing roundtrips" {
+    let f1 = encode_hub_message(.RegisterService { kind: 2u8, pid: 1234u64 })
+    let f2 = encode_hub_message(.Heartbeat { pid: 1234u64, seq: 77u64 })
+    let f3 = encode_hub_message(.UnregisterService { pid: 1234u64 })
+    let f4 = encode_hub_message(.Shutdown)
+    try {
+        match decode_hub_message(f1.view_of())? {
+            .RegisterService { kind, pid } => assert kind == 2u8 && pid == 1234u64,
+            _ => assert false,
+        }
+        match decode_hub_message(f2.view_of())? {
+            .Heartbeat { pid, seq } => assert pid == 1234u64 && seq == 77u64,
+            _ => assert false,
+        }
+        match decode_hub_message(f3.view_of())? {
+            .UnregisterService { pid } => assert pid == 1234u64,
+            _ => assert false,
+        }
+        match decode_hub_message(f4.view_of())? {
+            .Shutdown => assert true,
+            _ => assert false,
+        }
+    } catch {
+        IpcError { .. } => assert false,
+    }
+}
+
+test "WebContentMessage framing roundtrips" {
+    let f1 = encode_web_content_message(.Navigate { page_id: 1u64, url: "https://example.com" })
+    let f2 = encode_web_content_message(.Resize { page_id: 1u64, width: 1280u32, height: 720u32 })
+    let f3 = encode_web_content_message(.MouseClick { page_id: 1u64, x: 42.5f64, y: 99.25f64, button: 0u8 })
+    let f4 = encode_web_content_message(.EvalJs { page_id: 1u64, request_id: 9u64, script: "document.title" })
+    let f5 = encode_web_content_message(.DidFinishLoad { page_id: 1u64, url: "https://example.com", title: "Ex" })
+    let f6 = encode_web_content_message(.PaintReady { page_id: 1u64, frame_id: 5u64, width: 800u32, height: 600u32 })
+    try {
+        match decode_web_content_message(f1.view_of())? {
+            .Navigate { page_id, url } => assert page_id == 1u64 && url == "https://example.com",
+            _ => assert false,
+        }
+        match decode_web_content_message(f2.view_of())? {
+            .Resize { page_id, width, height } => assert page_id == 1u64 && width == 1280u32 && height == 720u32,
+            _ => assert false,
+        }
+        match decode_web_content_message(f3.view_of())? {
+            .MouseClick { page_id, x, y, button } => assert page_id == 1u64 && x == 42.5f64 && y == 99.25f64 && button == 0u8,
+            _ => assert false,
+        }
+        match decode_web_content_message(f4.view_of())? {
+            .EvalJs { page_id, request_id, script } => assert page_id == 1u64 && request_id == 9u64 && script == "document.title",
+            _ => assert false,
+        }
+        match decode_web_content_message(f5.view_of())? {
+            .DidFinishLoad { page_id, url, title } => assert page_id == 1u64 && url == "https://example.com" && title == "Ex",
+            _ => assert false,
+        }
+        match decode_web_content_message(f6.view_of())? {
+            .PaintReady { page_id, frame_id, width, height } => assert page_id == 1u64 && frame_id == 5u64 && width == 800u32 && height == 600u32,
+            _ => assert false,
+        }
+    } catch {
+        IpcError { .. } => assert false,
+    }
+}
+
+test "RequestServerMessage framing roundtrips" {
+    let body: Vec<u8> = [123u8, 125u8]
+    let f1 = encode_request_server_message(.StartRequest {
+        request_id: 10u64,
+        method: "POST",
+        url: "https://api.example.com/v1",
+        body: .Some(body),
+    })
+    let f2 = encode_request_server_message(.DidReceiveHeaders {
+        request_id: 10u64,
+        status: 200u16,
+        content_type: "application/json",
+    })
+    let resp_body: Vec<u8> = [111u8, 107u8]
+    let f3 = encode_request_server_message(.DidFinishRequest {
+        request_id: 10u64,
+        status: 200u16,
+        body: resp_body,
+        error: .None,
+    })
+    try {
+        match decode_request_server_message(f1.view_of())? {
+            .StartRequest { request_id, method, url, body } => {
+                assert request_id == 10u64 && method == "POST" && url == "https://api.example.com/v1"
+                match body { .Some(b) => assert b.len() == 2u64, .None => assert false }
+            },
+            _ => assert false,
+        }
+        match decode_request_server_message(f2.view_of())? {
+            .DidReceiveHeaders { request_id, status, content_type } => {
+                assert request_id == 10u64 && status == 200u16 && content_type == "application/json"
+            },
+            _ => assert false,
+        }
+        match decode_request_server_message(f3.view_of())? {
+            .DidFinishRequest { request_id, status, body, error } => {
+                assert request_id == 10u64 && status == 200u16 && body.len() == 2u64 && error == .None
+            },
+            _ => assert false,
+        }
+    } catch {
+        IpcError { .. } => assert false,
+    }
+}
+
+test "ImageDecoderMessage framing roundtrips" {
+    let raw_img: Vec<u8> = [137u8, 80u8, 78u8, 71u8]
+    let px: Vec<u8> = [255u8, 0u8, 0u8, 255u8]
+    let f1 = encode_image_decoder_message(.DecodeImage {
+        request_id: 3u64,
+        data: raw_img,
+        mime_type: "image/png",
+    })
+    let f2 = encode_image_decoder_message(.DidDecodeImage {
+        request_id: 3u64,
+        width: 1u32,
+        height: 1u32,
+        pixels: px,
+        error: .None,
+    })
+    try {
+        match decode_image_decoder_message(f1.view_of())? {
+            .DecodeImage { request_id, data, mime_type } => {
+                assert request_id == 3u64 && data.len() == 4u64 && mime_type == "image/png"
+            },
+            _ => assert false,
+        }
+        match decode_image_decoder_message(f2.view_of())? {
+            .DidDecodeImage { request_id, width, height, pixels, error } => {
+                assert request_id == 3u64 && width == 1u32 && height == 1u32 && pixels.len() == 4u64 && error == .None
+            },
+            _ => assert false,
+        }
+    } catch {
+        IpcError { .. } => assert false,
+    }
+}
+
+test "CompositorMessage framing roundtrips and service mismatch rejected" {
+    let px: Vec<u8> = [10u8, 20u8, 30u8, 255u8]
+    let f1 = encode_compositor_message(.CommitFrame {
+        page_id: 2u64,
+        frame_id: 11u64,
+        width: 1u32,
+        height: 1u32,
+        pixels: px,
+    })
+    let f2 = encode_compositor_message(.SetScrollOffset { page_id: 2u64, x: 0.0f64, y: 120.5f64 })
+    let f3 = encode_compositor_message(.FrameAck { page_id: 2u64, frame_id: 11u64 })
+    try {
+        match decode_compositor_message(f1.view_of())? {
+            .CommitFrame { page_id, frame_id, width, height, pixels } => {
+                assert page_id == 2u64 && frame_id == 11u64 && width == 1u32 && height == 1u32 && pixels.len() == 4u64
+            },
+            _ => assert false,
+        }
+        match decode_compositor_message(f2.view_of())? {
+            .SetScrollOffset { page_id, x, y } => assert page_id == 2u64 && x == 0.0f64 && y == 120.5f64,
+            _ => assert false,
+        }
+        match decode_compositor_message(f3.view_of())? {
+            .FrameAck { page_id, frame_id } => assert page_id == 2u64 && frame_id == 11u64,
+            _ => assert false,
+        }
+    } catch {
+        IpcError { .. } => assert false,
+    }
+
+    // Wrong decoder rejects mismatched service tag.
+    let mismatch = try {
+        let _m = decode_hub_message(f3.view_of())?
+        false
+    } catch {
+        IpcError { .. } => true,
+    }
+    assert mismatch
+}
+
+test "IpcChannel routes multi-service envelopes deterministically" {
+    let ch = IpcChannel.new()
+    assert ch.pending_count() == 0u64
+    let s1 = ch.send_envelope(.Hub, .WebContent, .WebContent(.Navigate { page_id: 7u64, url: "about:blank" }))
+    let s2 = ch.send_envelope(.WebContent, .RequestServer, .RequestServer(.StartRequest {
+        request_id: 1u64,
+        method: "GET",
+        url: "https://example.com",
+        body: .None,
+    }))
+    let s3 = ch.send_envelope(.RequestServer, .WebContent, .WebContent(.DidFinishLoad {
+        page_id: 7u64,
+        url: "about:blank",
+        title: "Blank",
+    }))
+    assert s1 == 1u64 && s2 == 2u64 && s3 == 3u64
+    assert ch.pending_count() == 3u64
+    try {
+        // Dequeue targeted at RequestServer first, skipping head message for WebContent.
+        match ch.recv_envelope_for(.RequestServer)? {
+            .Some(.RequestServer(.StartRequest { request_id, method, .. })) => {
+                assert request_id == 1u64 && method == "GET"
+            },
+            _ => assert false,
+        }
+        assert ch.pending_count() == 2u64
+        // First WebContent message preserves FIFO order.
+        match ch.recv_envelope_for(.WebContent)? {
+            .Some(.WebContent(.Navigate { page_id, url })) => {
+                assert page_id == 7u64 && url == "about:blank"
+            },
+            _ => assert false,
+        }
+        match ch.recv_envelope_for(.WebContent)? {
+            .Some(.WebContent(.DidFinishLoad { title, .. })) => assert title == "Blank",
+            _ => assert false,
+        }
+        assert ch.recv_envelope_for(.Compositor)? is .None
+        assert ch.pending_count() == 0u64
+    } catch {
+        IpcError { .. } => assert false,
+    }
+}

@@ -1,0 +1,13 @@
+/// Linux prctl/seccomp-bpf sandbox policy builder and installer (port of Ladybird LibSandbox).
+Package {
+    name: "libsandbox"
+    src: "."
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["bloodbird_sandbox_*"]
+        linux: Link {
+            c_sources: ["sandbox_linux.c"]
+            c_flags: ["-std=c11"]
+        }
+    } }
+}

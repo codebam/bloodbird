@@ -1,0 +1,13 @@
+/// W3C WebDriver HTTP/JSON protocol handler over libweb.Page (port of Ladybird Services/WebDriver).
+Package {
+    name: "libwebdriver"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "libweb", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "liburl" },
+        Dep { name: "libhtml" },
+        Dep { name: "libjs" },
+        Dep { name: "libgfx" },
+    ]
+}

@@ -1,0 +1,6 @@
+/// Binary length-prefixed IPC framing and multi-process message schemas (port of Ladybird LibIPC).
+Package {
+    name: "libipc"
+    src: "."
+    caps: []
+}

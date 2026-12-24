@@ -1,0 +1,124 @@
+namespace libsandbox;
+
+fn read_u16_le(bytes: [u8], off: u64) -> u16 {
+    (bytes[off].to_u64() | (bytes[off + 1u64].to_u64() << 8u64)).to_u16()
+}
+
+fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+    let b0 = bytes[off].to_u64()
+    let b1 = bytes[off + 1u64].to_u64() << 8u64
+    let b2 = bytes[off + 2u64].to_u64() << 16u64
+    let b3 = bytes[off + 3u64].to_u64() << 24u64
+    (b0 | b1 | b2 | b3).to_u32()
+}
+
+test "seccomp kernel probe executes safely" {
+    provide { SandboxSys } {
+        let avail = has_seccomp()
+        // On Linux kernels with CONFIG_SECCOMP enabled, prctl(PR_GET_SECCOMP) succeeds (>= 0).
+        assert avail
+    }
+}
+
+test "BPF header verifies AUDIT_ARCH_X86_64" {
+    let bytes = build_bpf(.WebContent)
+    let count = bpf_instruction_count(.WebContent)
+    assert bytes.len() == count * 8u64
+    assert count >= 6u64
+    // [0] LD W ABS seccomp_data.arch
+    assert read_u16_le(bytes.view_of(), 0u64) == BPF_LD_W_ABS
+    assert read_u32_le(bytes.view_of(), 4u64) == SECCOMP_DATA_ARCH_OFFSET
+    // [1] JEQ AUDIT_ARCH_X86_64, jt=1, jf=0
+    assert read_u16_le(bytes.view_of(), 8u64) == BPF_JMP_JEQ_K
+    assert bytes[10] == 1u8 && bytes[11] == 0u8
+    assert read_u32_le(bytes.view_of(), 12u64) == AUDIT_ARCH_X86_64
+    // [2] RET ERRNO(EPERM)
+    assert read_u16_le(bytes.view_of(), 16u64) == BPF_RET_K
+    assert read_u32_le(bytes.view_of(), 20u64) == SECCOMP_RET_ERRNO_EPERM
+    // [3] LD W ABS seccomp_data.nr
+    assert read_u16_le(bytes.view_of(), 24u64) == BPF_LD_W_ABS
+    assert read_u32_le(bytes.view_of(), 28u64) == SECCOMP_DATA_NR_OFFSET
+}
+
+test "BPF trailer defaults to SECCOMP_RET_ERRNO(EPERM) then ALLOW" {
+    let insns = build_bpf_instructions(.ImageDecoder)
+    let n = insns.len()
+    let deny = insns[n - 2u64]
+    let allow = insns[n - 1u64]
+    assert deny.code == BPF_RET_K && deny.k == SECCOMP_RET_ERRNO_EPERM
+    assert allow.code == BPF_RET_K && allow.k == SECCOMP_RET_ALLOW
+}
+
+test "BPF jump offsets land exactly on SECCOMP_RET_ALLOW" {
+    let insns = build_bpf_instructions(.RequestServer)
+    assert insns.len() > 6u64
+    let allow_idx = insns.len() - 1u64
+    let i = 4u64
+    while i < insns.len() - 2u64 {
+        let f = insns[i]
+        assert f.code == BPF_JMP_JEQ_K
+        assert f.jf == 0u8
+        assert (i + 1u64 + f.jt.to_u64()) == allow_idx
+        i = i + 1u64
+    }
+}
+
+test "WebContent denies socket connect openat and execve" {
+    assert profile_allows_syscall(.WebContent, SYS_READ)
+    assert profile_allows_syscall(.WebContent, SYS_WRITE)
+    assert profile_allows_syscall(.WebContent, SYS_MMAP)
+    assert profile_allows_syscall(.WebContent, SYS_FUTEX)
+    assert profile_allows_syscall(.WebContent, SYS_EXIT_GROUP)
+    assert !profile_allows_syscall(.WebContent, SYS_SOCKET)
+    assert !profile_allows_syscall(.WebContent, SYS_CONNECT)
+    assert !profile_allows_syscall(.WebContent, SYS_OPENAT)
+    assert !profile_allows_syscall(.WebContent, SYS_EXECVE)
+}
+
+test "RequestServer allows socket and connect but denies execve" {
+    assert profile_allows_syscall(.RequestServer, SYS_SOCKET)
+    assert profile_allows_syscall(.RequestServer, SYS_CONNECT)
+    assert profile_allows_syscall(.RequestServer, SYS_SENDTO)
+    assert profile_allows_syscall(.RequestServer, SYS_RECVFROM)
+    assert profile_allows_syscall(.RequestServer, SYS_OPENAT)
+    assert !profile_allows_syscall(.RequestServer, SYS_EXECVE)
+}
+
+test "ImageDecoder and AudioDecoder are strictly isolated" {
+    assert profile_allows_syscall(.ImageDecoder, SYS_MMAP)
+    assert profile_allows_syscall(.ImageDecoder, SYS_BRK)
+    assert !profile_allows_syscall(.ImageDecoder, SYS_SOCKET)
+    assert !profile_allows_syscall(.ImageDecoder, SYS_CONNECT)
+    assert !profile_allows_syscall(.ImageDecoder, SYS_OPENAT)
+    assert !profile_allows_syscall(.ImageDecoder, SYS_EXECVE)
+    assert !profile_allows_syscall(.ImageDecoder, SYS_IOCTL)
+
+    assert profile_allows_syscall(.AudioDecoder, SYS_IOCTL)
+    assert profile_allows_syscall(.AudioDecoder, SYS_NANOSLEEP)
+    assert !profile_allows_syscall(.AudioDecoder, SYS_SOCKET)
+    assert !profile_allows_syscall(.AudioDecoder, SYS_OPENAT)
+    assert !profile_allows_syscall(.AudioDecoder, SYS_EXECVE)
+}
+
+test "profile sizes and describe_profile and info_summary" {
+    let wc = bpf_instruction_count(.WebContent)
+    let rs = bpf_instruction_count(.RequestServer)
+    let im = bpf_instruction_count(.ImageDecoder)
+    let au = bpf_instruction_count(.AudioDecoder)
+    assert rs > wc
+    assert wc > au
+    assert au > im
+
+    assert describe_profile(.WebContent).contains("WebContent")
+    assert describe_profile(.RequestServer).contains("RequestServer")
+    assert describe_profile(.ImageDecoder).contains("ImageDecoder")
+    assert describe_profile(.AudioDecoder).contains("AudioDecoder")
+
+    provide { SandboxSys } {
+        let summary = info_summary()
+        assert summary.contains("WebContent=")
+        assert summary.contains("RequestServer=")
+        assert summary.contains("ImageDecoder=")
+        assert summary.contains("AudioDecoder=")
+    }
+}
