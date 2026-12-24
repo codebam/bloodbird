@@ -5,6 +5,119 @@ fn to_gfx_color(c: libcss.Color) -> libgfx.Rgba {
     libgfx.Rgba { r: c.r, g: c.g, b: c.b, a: c.a }
 }
 
+fn offset_rect(r: libgfx.Rect, dx: f64, dy: f64) -> libgfx.Rect {
+    libgfx.Rect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h }
+}
+
+fn lerp_u8(a: u8, b: u8, t: f64) -> u8 {
+    let v = a.to_f64() + (b.to_f64() - a.to_f64()) * t + 0.5
+    std.num.clamp(v, 0.0, 255.0).to_u8()
+}
+
+fn paint_box_shadow(bb: libgfx.Rect, sh: libcss.BoxShadow, radius: f64, mut dl: libgfx.DisplayList) {
+    if sh.color.a == 0u8 || bb.w <= 0.0 || bb.h <= 0.0 {
+        return
+    }
+    let base_x = bb.x + sh.offset_x
+    let base_y = bb.y + sh.offset_y
+    if sh.blur <= 0.5 {
+        let sr = libgfx.Rect { x: base_x, y: base_y, w: bb.w, h: bb.h }
+        let sc = to_gfx_color(sh.color)
+        if radius > 0.0 {
+            dl.push(.FillRoundedRect { rect: sr, radius, color: sc })
+        } else {
+            dl.push(.FillRect { rect: sr, color: sc })
+        }
+        return
+    }
+    let steps = std.num.clamp(sh.blur * 0.5, 4.0, 8.0).to_u64()
+    let s = steps
+    while s > 0u64 {
+        let frac = s.to_f64() / steps.to_f64()
+        let expand = sh.blur * frac
+        let alpha_f = sh.color.a.to_f64() * (1.0 - frac * 0.65) / steps.to_f64() * 1.4
+        let a = std.num.clamp(alpha_f + 0.5, 1.0, sh.color.a.to_f64()).to_u8()
+        let sc = libgfx.Rgba { r: sh.color.r, g: sh.color.g, b: sh.color.b, a }
+        let sr = libgfx.Rect {
+            x: base_x - expand * 0.5,
+            y: base_y - expand * 0.5,
+            w: bb.w + expand,
+            h: bb.h + expand,
+        }
+        if radius > 0.0 {
+            dl.push(.FillRoundedRect { rect: sr, radius: radius + expand * 0.25, color: sc })
+        } else {
+            dl.push(.FillRect { rect: sr, color: sc })
+        }
+        s = s - 1u64
+    }
+    let core_a = std.num.clamp(sh.color.a.to_f64() * 0.5 + 0.5, 1.0, 255.0).to_u8()
+    let core_c = libgfx.Rgba { r: sh.color.r, g: sh.color.g, b: sh.color.b, a: core_a }
+    let core_r = libgfx.Rect { x: base_x, y: base_y, w: bb.w, h: bb.h }
+    if radius > 0.0 {
+        dl.push(.FillRoundedRect { rect: core_r, radius, color: core_c })
+    } else {
+        dl.push(.FillRect { rect: core_r, color: core_c })
+    }
+}
+
+fn paint_linear_gradient(bb: libgfx.Rect, grad: libcss.LinearGradient, mut dl: libgfx.DisplayList) {
+    if bb.w <= 0.0 || bb.h <= 0.0 {
+        return
+    }
+    let norm = grad.angle_deg
+    while norm < 0.0 { norm = norm + 360.0 }
+    while norm >= 360.0 { norm = norm - 360.0 }
+    let horizontal = (norm >= 45.0 && norm < 135.0) || (norm >= 225.0 && norm < 315.0)
+    let reversed = if horizontal {
+        norm >= 225.0 && norm < 315.0
+    } else {
+        norm < 45.0 || norm >= 315.0
+    }
+
+    dl.push(.PushClip { rect: bb })
+    let axis_len = if horizontal { bb.w } else { bb.h }
+    let strips = std.num.clamp(axis_len, 2.0, 128.0).to_u64()
+    let denom = if strips > 1u64 { (strips - 1u64).to_f64() } else { 1.0 }
+    let k = 0u64
+    if horizontal {
+        let sw = bb.w / strips.to_f64()
+        while k < strips {
+            let raw_t = k.to_f64() / denom
+            let t = if reversed { 1.0 - raw_t } else { raw_t }
+            let col = libgfx.Rgba {
+                r: lerp_u8(grad.start_color.r, grad.end_color.r, t),
+                g: lerp_u8(grad.start_color.g, grad.end_color.g, t),
+                b: lerp_u8(grad.start_color.b, grad.end_color.b, t),
+                a: lerp_u8(grad.start_color.a, grad.end_color.a, t),
+            }
+            dl.push(.FillRect {
+                rect: libgfx.Rect { x: bb.x + k.to_f64() * sw, y: bb.y, w: sw + 0.5, h: bb.h },
+                color: col,
+            })
+            k = k + 1u64
+        }
+    } else {
+        let sh = bb.h / strips.to_f64()
+        while k < strips {
+            let raw_t = k.to_f64() / denom
+            let t = if reversed { 1.0 - raw_t } else { raw_t }
+            let col = libgfx.Rgba {
+                r: lerp_u8(grad.start_color.r, grad.end_color.r, t),
+                g: lerp_u8(grad.start_color.g, grad.end_color.g, t),
+                b: lerp_u8(grad.start_color.b, grad.end_color.b, t),
+                a: lerp_u8(grad.start_color.a, grad.end_color.a, t),
+            }
+            dl.push(.FillRect {
+                rect: libgfx.Rect { x: bb.x, y: bb.y + k.to_f64() * sh, w: bb.w, h: sh + 0.5 },
+                color: col,
+            })
+            k = k + 1u64
+        }
+    }
+    dl.push(.PopClip)
+}
+
 pub fn establishes_stacking_context(st: libcss.ComputedStyle) -> bool {
     (st.position != .Static && st.z_index.is_some())
         || st.opacity < 0.9999
@@ -72,14 +185,16 @@ fn collect_stack_entries(
     }
 }
 
-fn paint_stack_entry_by_id(b: LayoutBox, target_id: u64, mut dl: libgfx.DisplayList) -> bool {
+fn paint_stack_entry_by_id(b: LayoutBox, target_id: u64, acc_tx: f64, acc_ty: f64, mut dl: libgfx.DisplayList) -> bool {
     if b.id == target_id {
-        paint_stacking_context(b, mut dl)
+        paint_stacking_context(b, acc_tx, acc_ty, mut dl)
         return true
     }
+    let ntx = acc_tx + b.style.transform_tx
+    let nty = acc_ty + b.style.transform_ty
     let i = 0u64
     while i < b.children.len() {
-        if paint_stack_entry_by_id(b.children[i], target_id, mut dl) {
+        if paint_stack_entry_by_id(b.children[i], target_id, ntx, nty, mut dl) {
             return true
         }
         i = i + 1u64
@@ -88,17 +203,22 @@ fn paint_stack_entry_by_id(b: LayoutBox, target_id: u64, mut dl: libgfx.DisplayL
 }
 
 pub fn paint_layout_tree(root: LayoutBox, mut dl: libgfx.DisplayList) {
-    paint_stacking_context(root, mut dl)
+    paint_stacking_context(root, 0.0, 0.0, mut dl)
 }
 
-fn paint_box_self(b: LayoutBox, mut dl: libgfx.DisplayList) -> bool {
-    let bb = b.border_box
-    let cb = b.content_box
+fn paint_box_self(b: LayoutBox, tx: f64, ty: f64, mut dl: libgfx.DisplayList) -> bool {
+    let bb = offset_rect(b.border_box, tx, ty)
+    let cb = offset_rect(b.content_box, tx, ty)
     let st = b.style
     let fs = if st.font_size > 1.0 { st.font_size } else { 16.0 }
     let lh = if st.line_height > fs { st.line_height } else { fs * 1.4 }
     let bold = st.font_weight >= 600u16
     let underline = st.text_decoration == .Underline
+
+    // Box shadow behind border box
+    if st.box_shadow is .Some(sh) {
+        paint_box_shadow(bb, sh, st.border_radius, mut dl)
+    }
 
     // Background fill
     if st.background_color.a > 0u8 && bb.w > 0.0 && bb.h > 0.0 {
@@ -108,6 +228,11 @@ fn paint_box_self(b: LayoutBox, mut dl: libgfx.DisplayList) -> bool {
         } else {
             dl.push(.FillRect { rect: bb, color: bg })
         }
+    }
+
+    // Linear gradient background
+    if st.bg_gradient is .Some(grad) {
+        paint_linear_gradient(bb, grad, mut dl)
     }
 
     // Borders
@@ -212,28 +337,45 @@ fn paint_box_self(b: LayoutBox, mut dl: libgfx.DisplayList) -> bool {
     false
 }
 
-fn paint_in_flow_only(b: LayoutBox, is_root: bool, mut dl: libgfx.DisplayList) {
+fn paint_in_flow_only(b: LayoutBox, is_root: bool, acc_tx: f64, acc_ty: f64, mut dl: libgfx.DisplayList) {
     if !is_root && is_positioned_or_sc(b.style) {
         return
     }
+    let ntx = if is_root { acc_tx } else { acc_tx + b.style.transform_tx }
+    let nty = if is_root { acc_ty } else { acc_ty + b.style.transform_ty }
+    let did_clip = false
     if !is_root {
-        let is_leaf = paint_box_self(b, mut dl)
+        let is_leaf = paint_box_self(b, ntx, nty, mut dl)
         if is_leaf {
             return
+        }
+        if b.style.overflow == .Hidden {
+            dl.push(.PushClip { rect: offset_rect(b.border_box, ntx, nty) })
+            did_clip = true
         }
     }
     let i = 0u64
     while i < b.children.len() {
-        paint_in_flow_only(b.children[i], false, mut dl)
+        paint_in_flow_only(b.children[i], false, ntx, nty, mut dl)
         i = i + 1u64
+    }
+    if did_clip {
+        dl.push(.PopClip)
     }
 }
 
-fn paint_stacking_context(root: LayoutBox, mut dl: libgfx.DisplayList) {
+fn paint_stacking_context(root: LayoutBox, acc_tx: f64, acc_ty: f64, mut dl: libgfx.DisplayList) {
+    let ntx = acc_tx + root.style.transform_tx
+    let nty = acc_ty + root.style.transform_ty
     // 1. Background and borders of the stacking context root itself
-    let is_leaf = paint_box_self(root, mut dl)
+    let is_leaf = paint_box_self(root, ntx, nty, mut dl)
     if is_leaf {
         return
+    }
+
+    let did_clip = root.style.overflow == .Hidden
+    if did_clip {
+        dl.push(.PushClip { rect: offset_rect(root.border_box, ntx, nty) })
     }
 
     // Collect descendant positioned boxes / child stacking contexts
@@ -249,31 +391,53 @@ fn paint_stacking_context(root: LayoutBox, mut dl: libgfx.DisplayList) {
     // 2. Negative z-index stacking contexts (ascending: e.g. -10 before -1)
     let i = 0u64
     while i < neg.len() {
-        let _ok = paint_stack_entry_by_id(root, neg[i].box_id, mut dl)
+        let ci = 0u64
+        while ci < root.children.len() {
+            if paint_stack_entry_by_id(root.children[ci], neg[i].box_id, ntx, nty, mut dl) {
+                break
+            }
+            ci = ci + 1u64
+        }
         i = i + 1u64
     }
 
     // 3. In-flow non-positioned descendants
-    paint_in_flow_only(root, true, mut dl)
+    paint_in_flow_only(root, true, ntx, nty, mut dl)
 
     // 4. Positioned / z-index: 0 / auto stacking contexts (tree order)
     i = 0u64
     while i < zero.len() {
-        let _ok = paint_stack_entry_by_id(root, zero[i].box_id, mut dl)
+        let ci = 0u64
+        while ci < root.children.len() {
+            if paint_stack_entry_by_id(root.children[ci], zero[i].box_id, ntx, nty, mut dl) {
+                break
+            }
+            ci = ci + 1u64
+        }
         i = i + 1u64
     }
 
     // 5. Positive z-index stacking contexts (ascending: e.g. 1 before 10)
     i = 0u64
     while i < pos.len() {
-        let _ok = paint_stack_entry_by_id(root, pos[i].box_id, mut dl)
+        let ci = 0u64
+        while ci < root.children.len() {
+            if paint_stack_entry_by_id(root.children[ci], pos[i].box_id, ntx, nty, mut dl) {
+                break
+            }
+            ci = ci + 1u64
+        }
         i = i + 1u64
+    }
+
+    if did_clip {
+        dl.push(.PopClip)
     }
 }
 
 pub fn dump_layout_tree(root: LayoutBox) -> str {
     let out = std.bytes.Bytes.new()
-    dump_layout_node(root, 0u64, mut out)
+    dump_layout_node(root, 0u64, 0.0, 0.0, mut out)
     bytes_to_str_lossy(out)
 }
 
@@ -294,18 +458,20 @@ fn fmt_f64_1(v: f64) -> str {
     if neg { "-$whole.$frac" } else { "$whole.$frac" }
 }
 
-fn dump_layout_node(b: LayoutBox, depth: u64, mut out: std.bytes.Bytes) {
+fn dump_layout_node(b: LayoutBox, depth: u64, off_x: f64, off_y: f64, mut out: std.bytes.Bytes) {
     push_indent(mut out, depth)
     let kname = box_kind_name(b.kind)
+    let nx = off_x + b.style.transform_tx
+    let ny = off_y + b.style.transform_ty
     let r = b.border_box
-    out.push_str("$kname <${b.tag}> at (${fmt_f64_1(r.x)},${fmt_f64_1(r.y)}) size ${fmt_f64_1(r.w)}x${fmt_f64_1(r.h)}")
+    out.push_str("$kname <${b.tag}> at (${fmt_f64_1(r.x + nx)},${fmt_f64_1(r.y + ny)}) size ${fmt_f64_1(r.w)}x${fmt_f64_1(r.h)}")
     if b.kind == .TextRun {
         out.push_str(" \"${b.text}\"")
     }
     out.push_byte(10u8)
     let i = 0u64
     while i < b.children.len() {
-        dump_layout_node(b.children[i], depth + 1u64, mut out)
+        dump_layout_node(b.children[i], depth + 1u64, nx, ny, mut out)
         i = i + 1u64
     }
 }

@@ -449,3 +449,252 @@ test "pseudo elements before and after and supports and positioning" {
     assert aft.content == .Some(" <<")
     assert aft.color == Color.rgb(0u8, 0u8, 255u8)
 }
+
+test "nth-child nth-of-type only-child empty checked disabled enabled" {
+    // 0: doc -> [1]
+    // 1: html -> [2]
+    // 2: body -> [3, 4, 5, 6, 7, 8, 9, 10]
+    //   3: div#list -> [11, 12, 13, 14] (p, span, p, p)
+    //   4: div#single -> [15] (only-child + empty)
+    //   5: input#chk (checked)
+    //   6: input#dis (disabled)
+    //   7: input#ena (no disabled)
+    //   8: div#nonempty -> [16 (text "hi")]
+    //   9: p#fl
+    //   10: p#flet
+    let nodes: Vec<libhtml.DomNode> = Vec.new()
+    nodes.push(make_doc_node(0u64, [1u64]))
+    nodes.push(make_elem(1u64, "html", Vec.new(), .Some(0u64), [2u64]))
+    nodes.push(make_elem(2u64, "body", Vec.new(), .Some(1u64), [3u64, 4u64, 5u64, 6u64, 7u64, 8u64, 9u64, 10u64]))
+    nodes.push(make_elem(3u64, "div", [attr("id", "list")], .Some(2u64), [11u64, 12u64, 13u64, 14u64]))
+    nodes.push(make_elem(4u64, "div", [attr("id", "single")], .Some(2u64), [15u64]))
+    nodes.push(make_elem(5u64, "input", [attr("id", "chk"), attr("type", "checkbox"), attr("checked", "")], .Some(2u64), Vec.new()))
+    nodes.push(make_elem(6u64, "input", [attr("id", "dis"), attr("type", "text"), attr("disabled", "")], .Some(2u64), Vec.new()))
+    nodes.push(make_elem(7u64, "input", [attr("id", "ena"), attr("type", "TEXT")], .Some(2u64), Vec.new()))
+    nodes.push(make_elem(8u64, "div", [attr("id", "nonempty")], .Some(2u64), [16u64]))
+    nodes.push(make_elem(9u64, "p", [attr("id", "fl")], .Some(2u64), Vec.new()))
+    nodes.push(make_elem(10u64, "p", [attr("id", "flet")], .Some(2u64), Vec.new()))
+    nodes.push(make_elem(11u64, "p", Vec.new(), .Some(3u64), Vec.new()))
+    nodes.push(make_elem(12u64, "span", Vec.new(), .Some(3u64), Vec.new()))
+    nodes.push(make_elem(13u64, "p", Vec.new(), .Some(3u64), Vec.new()))
+    nodes.push(make_elem(14u64, "p", Vec.new(), .Some(3u64), Vec.new()))
+    nodes.push(make_elem(15u64, "span", Vec.new(), .Some(4u64), Vec.new()))
+    nodes.push(libhtml.DomNode {
+        id: 16u64
+        kind: .Text
+        tag: ""
+        text: "hi"
+        attrs: Vec.new()
+        parent: .Some(8u64)
+        children: Vec.new()
+    })
+
+    let doc = libhtml.Document {
+        nodes: move nodes
+        root: 0u64
+        doctype: "html"
+        quirks_mode: false
+    }
+
+    let css = "
+    #list > :nth-child(odd) { color: #ff0000; }
+    #list > :nth-child(even) { color: #00ff00; }
+    #list > :nth-child(2n+1) { opacity: 0.5; }
+    #list > p:nth-of-type(2) { background-color: #0000ff; }
+    #list > p:nth-of-type(3) { background-color: #ffff00; }
+    #single > span:only-child { color: #123456; }
+    #single > span:empty { opacity: 0.25; }
+    #nonempty:empty { color: #ff00ff; }
+    input:checked { border-radius: 9px; }
+    input:disabled { opacity: 0.4; }
+    input:enabled { opacity: 0.9; }
+    input[type=\"text\" i] { background-color: #112233; }
+    input[type=\"text\" s] { color: #abcdef; }
+    p::first-line { font-weight: bold; }
+    p::first-letter { font-size: 32px; }
+    "
+    let sheet = parse_stylesheet(css)
+    assert sheet.rules.len() >= 15u64
+    let sheets: Vec<libcss.Stylesheet> = Vec.new()
+    sheets.push(move sheet)
+    let styles = resolve_styles(doc, sheets, 800.0f64, 600.0f64)
+
+    // 11: p (child 1 odd, p #1)
+    let .Some(s11) = styles.get_view(11u64) else { assert false; return }
+    assert s11.color == Color.rgb(255u8, 0u8, 0u8)
+    assert abs_f64(s11.opacity - 0.5f64) < 0.01f64
+    assert s11.background_color == Color.transparent()
+
+    // 12: span (child 2 even)
+    let .Some(s12) = styles.get_view(12u64) else { assert false; return }
+    assert s12.color == Color.rgb(0u8, 255u8, 0u8)
+    assert abs_f64(s12.opacity - 1.0f64) < 0.01f64
+
+    // 13: p (child 3 odd, p #2)
+    let .Some(s13) = styles.get_view(13u64) else { assert false; return }
+    assert s13.color == Color.rgb(255u8, 0u8, 0u8)
+    assert s13.background_color == Color.rgb(0u8, 0u8, 255u8)
+
+    // 14: p (child 4 even, p #3)
+    let .Some(s14) = styles.get_view(14u64) else { assert false; return }
+    assert s14.color == Color.rgb(0u8, 255u8, 0u8)
+    assert s14.background_color == Color.rgb(255u8, 255u8, 0u8)
+
+    // 15: only-child + empty
+    let .Some(s15) = styles.get_view(15u64) else { assert false; return }
+    assert s15.color == Color.rgb(0x12u8, 0x34u8, 0x56u8)
+    assert abs_f64(s15.opacity - 0.25f64) < 0.01f64
+
+    // 8: non-empty should NOT match :empty
+    let .Some(s8) = styles.get_view(8u64) else { assert false; return }
+    assert s8.color != Color.rgb(255u8, 0u8, 255u8)
+
+    // 5: checked + enabled
+    let .Some(s5) = styles.get_view(5u64) else { assert false; return }
+    assert abs_f64(s5.border_radius - 9.0f64) < 0.01f64
+    assert abs_f64(s5.opacity - 0.9f64) < 0.01f64
+
+    // 6: disabled + [type="text" i] + [type="text" s]
+    let .Some(s6) = styles.get_view(6u64) else { assert false; return }
+    assert abs_f64(s6.opacity - 0.4f64) < 0.01f64
+    assert s6.background_color == Color.rgb(0x11u8, 0x22u8, 0x33u8)
+    assert s6.color == Color.rgb(0xabu8, 0xcdu8, 0xefu8)
+
+    // 7: type="TEXT" -> matches i flag, does NOT match s flag
+    let .Some(s7) = styles.get_view(7u64) else { assert false; return }
+    assert abs_f64(s7.opacity - 0.9f64) < 0.01f64
+    assert s7.background_color == Color.rgb(0x11u8, 0x22u8, 0x33u8)
+    assert s7.color != Color.rgb(0xabu8, 0xcdu8, 0xefu8)
+
+    // 9: p::first-line and p::first-letter accepted without misapplying to p
+    let .Some(s9) = styles.get_view(9u64) else { assert false; return }
+    assert s9.font_weight == 400u16
+    assert abs_f64(s9.font_size - 16.0f64) < 0.01f64
+}
+
+test "at-rules font-face keyframes and evaluate_keyframes" {
+    let css = "
+    @font-face {
+        font-family: \"Inter\";
+        src: url(\"inter.woff2\") format(\"woff2\");
+        font-weight: 700;
+        font-style: italic;
+    }
+    @keyframes fadeSlide {
+        from { opacity: 0; left: 0px; color: #000000; }
+        50% { opacity: 0.5; left: 50px; }
+        to { opacity: 1; left: 100px; color: #ff0000; }
+    }
+    .hero { color: white; }
+    "
+    let sheet = parse_stylesheet(css)
+    assert sheet.font_faces.len() == 1u64
+    assert sheet.font_faces[0u64].family == "Inter"
+    assert sheet.font_faces[0u64].weight == "700"
+    assert sheet.font_faces[0u64].style == "italic"
+    assert sheet.font_faces[0u64].src.contains("inter.woff2")
+
+    assert sheet.keyframes.len() == 1u64
+    let kf = sheet.keyframes[0u64]
+    assert kf.name == "fadeSlide"
+    assert kf.stops.len() == 3u64
+    assert abs_f64(kf.stops[0u64].offset - 0.0f64) < 0.001f64
+    assert abs_f64(kf.stops[1u64].offset - 0.5f64) < 0.001f64
+    assert abs_f64(kf.stops[2u64].offset - 1.0f64) < 0.001f64
+
+    let mid = evaluate_keyframes(kf, 0.25f64)
+    let found_op = false
+    let found_left = false
+    for d in mid {
+        if d.property == "opacity" {
+            assert d.value == "0.25"
+            found_op = true
+        }
+        if d.property == "left" {
+            assert d.value == "25px"
+            found_left = true
+        }
+    }
+    assert found_op && found_left
+
+    let end_decls = evaluate_keyframes(kf, 1.0f64)
+    assert end_decls.len() == 3u64
+
+    let color_kf = KeyframesRule {
+        name: "fadeColor"
+        stops: [
+            KeyframeStop { offset: 0.0f64, declarations: [Declaration { property: "color", value: "#000000", important: false }] }
+            KeyframeStop { offset: 1.0f64, declarations: [Declaration { property: "color", value: "#ff0064", important: false }] }
+        ]
+    }
+    let cmid = evaluate_keyframes(color_kf, 0.5f64)
+    assert cmid.len() == 1u64
+    let .Some(parsed_c) = parse_color(cmid[0u64].value) else { assert false; return }
+    assert parsed_c.r >= 127u8 && parsed_c.r <= 128u8
+    assert parsed_c.g == 0u8
+    assert parsed_c.b == 50u8
+}
+
+test "wave2 properties float clear transform shadow gradient table transition animation" {
+    let nodes: Vec<libhtml.DomNode> = Vec.new()
+    nodes.push(make_doc_node(0u64, [1u64]))
+    nodes.push(make_elem(1u64, "html", Vec.new(), .Some(0u64), [2u64]))
+    nodes.push(make_elem(2u64, "body", Vec.new(), .Some(1u64), [3u64, 4u64]))
+    nodes.push(make_elem(3u64, "div", [attr("class", "fx")], .Some(2u64), Vec.new()))
+    nodes.push(make_elem(4u64, "table", [attr("class", "tbl")], .Some(2u64), Vec.new()))
+
+    let doc = libhtml.Document {
+        nodes: move nodes
+        root: 0u64
+        doctype: "html"
+        quirks_mode: false
+    }
+
+    let css = "
+    .fx {
+        float: right;
+        clear: both;
+        transform: translate(12px, 24px) scale(2, 0.5) rotate(45deg);
+        text-overflow: ellipsis;
+        box-shadow: 4px 6px 8px rgba(0, 0, 0, 0.5);
+        background: linear-gradient(to right, #ff0000, #0000ff);
+        transition: opacity 250ms ease;
+        animation: fadeSlide 1.5s linear infinite;
+    }
+    .tbl {
+        border-collapse: collapse;
+        border-spacing: 8px;
+    }
+    "
+    let sheet = parse_stylesheet(css)
+    let sheets: Vec<libcss.Stylesheet> = Vec.new()
+    sheets.push(move sheet)
+    let styles = resolve_styles(doc, sheets, 800.0f64, 600.0f64)
+
+    let .Some(sfx) = styles.get_view(3u64) else { assert false; return }
+    assert sfx.float_mode == .Right
+    assert sfx.clear_mode == .Both
+    assert abs_f64(sfx.transform_tx - 12.0f64) < 0.01f64
+    assert abs_f64(sfx.transform_ty - 24.0f64) < 0.01f64
+    assert abs_f64(sfx.transform_sx - 2.0f64) < 0.01f64
+    assert abs_f64(sfx.transform_sy - 0.5f64) < 0.01f64
+    assert abs_f64(sfx.transform_rotate_deg - 45.0f64) < 0.01f64
+    assert sfx.text_overflow_ellipsis == true
+    let .Some(sh) = sfx.box_shadow else { assert false; return }
+    assert abs_f64(sh.offset_x - 4.0f64) < 0.01f64
+    assert abs_f64(sh.offset_y - 6.0f64) < 0.01f64
+    assert abs_f64(sh.blur - 8.0f64) < 0.01f64
+    assert sh.color.a >= 127u8 && sh.color.a <= 128u8
+    let .Some(gr) = sfx.bg_gradient else { assert false; return }
+    assert abs_f64(gr.angle_deg - 90.0f64) < 0.01f64
+    assert gr.start_color == Color.rgb(255u8, 0u8, 0u8)
+    assert gr.end_color == Color.rgb(0u8, 0u8, 255u8)
+    assert sfx.transition_prop == "opacity"
+    assert abs_f64(sfx.transition_duration_ms - 250.0f64) < 0.01f64
+    assert sfx.animation_name == "fadeSlide"
+    assert abs_f64(sfx.animation_duration_ms - 1500.0f64) < 0.01f64
+
+    let .Some(stbl) = styles.get_view(4u64) else { assert false; return }
+    assert stbl.border_collapse == true
+    assert abs_f64(stbl.border_spacing - 8.0f64) < 0.01f64
+}

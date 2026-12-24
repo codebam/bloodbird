@@ -107,6 +107,36 @@ pub enum Overflow {
 }
 
 @derive(Copy, Eq)
+pub enum FloatMode {
+    None
+    Left
+    Right
+}
+
+@derive(Copy, Eq)
+pub enum ClearMode {
+    None
+    Left
+    Right
+    Both
+}
+
+@derive(Copy)
+pub struct LinearGradient {
+    pub angle_deg: f64
+    pub start_color: Color
+    pub end_color: Color
+}
+
+@derive(Copy)
+pub struct BoxShadow {
+    pub offset_x: f64
+    pub offset_y: f64
+    pub blur: f64
+    pub color: Color
+}
+
+@derive(Copy, Eq)
 pub enum LengthUnit {
     Px
     Em
@@ -275,6 +305,22 @@ pub struct ComputedStyle {
     pub grid_row_start: i32
     pub grid_row_end: i32
     pub grid_row_span: u32
+    pub float_mode: FloatMode
+    pub clear_mode: ClearMode
+    pub transform_tx: f64
+    pub transform_ty: f64
+    pub transform_sx: f64
+    pub transform_sy: f64
+    pub transform_rotate_deg: f64
+    pub border_collapse: bool
+    pub border_spacing: f64
+    pub text_overflow_ellipsis: bool
+    pub box_shadow: Option<BoxShadow>
+    pub bg_gradient: Option<LinearGradient>
+    pub transition_prop: str
+    pub transition_duration_ms: f64
+    pub animation_name: str
+    pub animation_duration_ms: f64
 }
 
 pub fn ComputedStyle.default() -> ComputedStyle {
@@ -330,6 +376,22 @@ pub fn ComputedStyle.default() -> ComputedStyle {
         grid_row_start: 0i32
         grid_row_end: 0i32
         grid_row_span: 1u32
+        float_mode: .None
+        clear_mode: .None
+        transform_tx: 0.0f64
+        transform_ty: 0.0f64
+        transform_sx: 1.0f64
+        transform_sy: 1.0f64
+        transform_rotate_deg: 0.0f64
+        border_collapse: false
+        border_spacing: 2.0f64
+        text_overflow_ellipsis: false
+        box_shadow: .None
+        bg_gradient: .None
+        transition_prop: ""
+        transition_duration_ms: 0.0f64
+        animation_name: ""
+        animation_duration_ms: 0.0f64
     }
 }
 
@@ -386,6 +448,22 @@ pub fn ComputedStyle.inherit_from(parent: ComputedStyle) -> ComputedStyle {
         grid_row_start: 0i32
         grid_row_end: 0i32
         grid_row_span: 1u32
+        float_mode: .None
+        clear_mode: .None
+        transform_tx: 0.0f64
+        transform_ty: 0.0f64
+        transform_sx: 1.0f64
+        transform_sy: 1.0f64
+        transform_rotate_deg: 0.0f64
+        border_collapse: parent.border_collapse
+        border_spacing: parent.border_spacing
+        text_overflow_ellipsis: false
+        box_shadow: .None
+        bg_gradient: .None
+        transition_prop: ""
+        transition_duration_ms: 0.0f64
+        animation_name: ""
+        animation_duration_ms: 0.0f64
     }
 }
 
@@ -393,6 +471,23 @@ pub struct Declaration {
     pub property: str
     pub value: str
     pub important: bool
+}
+
+pub struct FontFaceRule {
+    pub family: str
+    pub src: str
+    pub weight: str
+    pub style: str
+}
+
+pub struct KeyframeStop {
+    pub offset: f64
+    pub declarations: Vec<Declaration>
+}
+
+pub struct KeyframesRule {
+    pub name: str
+    pub stops: Vec<KeyframeStop>
 }
 
 pub struct Rule {
@@ -404,8 +499,15 @@ pub struct Rule {
 pub struct Stylesheet {
     pub rules: Vec<Rule>
     pub layer_order: Vec<str>
+    pub font_faces: Vec<FontFaceRule>
+    pub keyframes: Vec<KeyframesRule>
 }
 
 pub fn Stylesheet.empty() -> Stylesheet {
-    Stylesheet { rules: Vec.new(), layer_order: Vec.new() }
+    Stylesheet {
+        rules: Vec.new()
+        layer_order: Vec.new()
+        font_faces: Vec.new()
+        keyframes: Vec.new()
+    }
 }

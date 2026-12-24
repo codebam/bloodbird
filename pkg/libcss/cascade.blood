@@ -24,6 +24,7 @@ struct AttrSel {
     name: str
     op: AttrOp
     value: str
+    case_insensitive: Option<bool>
 }
 
 struct CompoundSelector {
@@ -51,6 +52,58 @@ fn empty_compound() -> CompoundSelector {
     }
 }
 
+fn split_attr_value_and_flag(raw: str) -> (str, Option<bool>) {
+    let s = trim_ascii(raw)
+    let n = s.len()
+    if n == 0u64 {
+        return ("", .None)
+    }
+    let first = s.byte(0u64)
+    if first == 34u8 || first == 39u8 {
+        // Quoted value: find matching closing quote
+        let close = loop (i: u64 = 1u64) {
+            if i >= n { break n }
+            let b = s.byte(i)
+            if b == 92u8 && i + 1u64 < n {
+                continue(i + 2u64)
+            }
+            if b == first {
+                break i
+            }
+            continue(i + 1u64)
+        }
+        let val = substr_safe(s, 1u64, close)
+        let after = if close < n { trim_ascii(substr_safe(s, close + 1u64, n)) } else { "" }
+        let flag: Option<bool> = if eq_ignore_ascii_case(after, "i") {
+            .Some(true)
+        } else if eq_ignore_ascii_case(after, "s") {
+            .Some(false)
+        } else {
+            .None
+        }
+        return (move val, flag)
+    }
+    // Unquoted value: check for trailing ws + i/s flag
+    let ws_pos: Option<u64> = loop (i: u64 = 0u64) {
+        if i >= n { break .None }
+        if is_ascii_ws(s.byte(i)) { break .Some(i) }
+        continue(i + 1u64)
+    }
+    if ws_pos is .Some(wp) {
+        let val = trim_ascii(substr_safe(s, 0u64, wp))
+        let after = trim_ascii(substr_safe(s, wp + 1u64, n))
+        let flag: Option<bool> = if eq_ignore_ascii_case(after, "i") {
+            .Some(true)
+        } else if eq_ignore_ascii_case(after, "s") {
+            .Some(false)
+        } else {
+            .None
+        }
+        return (move val, flag)
+    }
+    (s, .None)
+}
+
 fn parse_attr_selector(raw: str) -> Option<AttrSel> {
     let s = trim_ascii(raw)
     if s.is_empty() {
@@ -71,22 +124,27 @@ fn parse_attr_selector(raw: str) -> Option<AttrSel> {
     }
     let rest = trim_ascii(substr_safe(s, name_end, n))
     if rest.is_empty() {
-        return .Some(AttrSel { name: move name, op: .Exists, value: "" })
+        return .Some(AttrSel { name: move name, op: .Exists, value: "", case_insensitive: .None })
     }
     if rest.starts_with("~=") {
-        return .Some(AttrSel { name: move name, op: .WordMatch, value: strip_quotes(substr_safe(rest, 2u64, rest.len())) })
+        let (v, f) = split_attr_value_and_flag(substr_safe(rest, 2u64, rest.len()))
+        return .Some(AttrSel { name: move name, op: .WordMatch, value: move v, case_insensitive: f })
     }
     if rest.starts_with("^=") {
-        return .Some(AttrSel { name: move name, op: .Prefix, value: strip_quotes(substr_safe(rest, 2u64, rest.len())) })
+        let (v, f) = split_attr_value_and_flag(substr_safe(rest, 2u64, rest.len()))
+        return .Some(AttrSel { name: move name, op: .Prefix, value: move v, case_insensitive: f })
     }
     if rest.starts_with("$=") {
-        return .Some(AttrSel { name: move name, op: .Suffix, value: strip_quotes(substr_safe(rest, 2u64, rest.len())) })
+        let (v, f) = split_attr_value_and_flag(substr_safe(rest, 2u64, rest.len()))
+        return .Some(AttrSel { name: move name, op: .Suffix, value: move v, case_insensitive: f })
     }
     if rest.starts_with("*=") {
-        return .Some(AttrSel { name: move name, op: .Contains, value: strip_quotes(substr_safe(rest, 2u64, rest.len())) })
+        let (v, f) = split_attr_value_and_flag(substr_safe(rest, 2u64, rest.len()))
+        return .Some(AttrSel { name: move name, op: .Contains, value: move v, case_insensitive: f })
     }
     if rest.starts_with("=") {
-        return .Some(AttrSel { name: move name, op: .Eq, value: strip_quotes(substr_safe(rest, 1u64, rest.len())) })
+        let (v, f) = split_attr_value_and_flag(substr_safe(rest, 1u64, rest.len()))
+        return .Some(AttrSel { name: move name, op: .Eq, value: move v, case_insensitive: f })
     }
     .None
 }
@@ -353,31 +411,200 @@ fn is_last_element_child(doc: libhtml.Document, id: u64) -> bool {
     seen
 }
 
-fn attr_contains_word(attr_val: str, word: str) -> bool {
+fn attr_contains_word_ci(attr_val: str, word: str, ci: bool) -> bool {
     if word.is_empty() {
         return false
     }
     let parts = split_ascii_ws(attr_val)
     for p in parts {
-        if p == word {
+        if ci {
+            if eq_ignore_ascii_case(p, word) {
+                return true
+            }
+        } else if p == word {
             return true
         }
     }
     false
 }
 
+fn attr_contains_word(attr_val: str, word: str) -> bool {
+    attr_contains_word_ci(attr_val, word, false)
+}
+
 fn matches_attr(doc: libhtml.Document, node_id: u64, sel: AttrSel) -> bool {
     let .Some(val) = libhtml.Document.get_attribute(doc, node_id, sel.name) else {
         return false
     }
+    let ci = match sel.case_insensitive {
+        .Some(flag) => flag,
+        .None => false,
+    }
+    let cmp_val = if ci { ascii_lower(val) } else { val }
+    let cmp_pat = if ci { ascii_lower(sel.value) } else { sel.value }
     match sel.op {
         .Exists => true
-        .Eq => val == sel.value
-        .WordMatch => attr_contains_word(val, sel.value)
-        .Prefix => !sel.value.is_empty() && val.starts_with(sel.value)
-        .Suffix => !sel.value.is_empty() && val.ends_with(sel.value)
-        .Contains => !sel.value.is_empty() && val.contains(sel.value)
+        .Eq => cmp_val == cmp_pat
+        .WordMatch => attr_contains_word_ci(val, sel.value, ci)
+        .Prefix => !cmp_pat.is_empty() && cmp_val.starts_with(cmp_pat)
+        .Suffix => !cmp_pat.is_empty() && cmp_val.ends_with(cmp_pat)
+        .Contains => !cmp_pat.is_empty() && cmp_val.contains(cmp_pat)
     }
+}
+
+fn parse_signed_i32(raw: str) -> Option<i32> {
+    let s = trim_ascii(raw)
+    if s.is_empty() {
+        return .None
+    }
+    let neg = false
+    let start = 0u64
+    let first = s.byte(0u64)
+    if first == 45u8 {
+        neg = true
+        start = 1u64
+    } else if first == 43u8 {
+        start = 1u64
+    }
+    if start >= s.len() {
+        return .None
+    }
+    let acc = 0i32
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) {
+            return .None
+        }
+        acc = acc * 10i32 + (b - 48u8).to_i32()
+        i = i + 1u64
+    }
+    .Some(if neg { 0i32 - acc } else { acc })
+}
+
+fn parse_an_plus_b(raw: str) -> Option<(i32, i32)> {
+    let s = ascii_lower(trim_ascii(raw))
+    if s.is_empty() {
+        return .None
+    }
+    if s == "odd" {
+        return .Some((2i32, 1i32))
+    }
+    if s == "even" {
+        return .Some((2i32, 0i32))
+    }
+    let n_pos = find_byte_from(s, 110u8, 0u64)
+    if n_pos is .Some(np) {
+        let a_str = trim_ascii(substr_safe(s, 0u64, np))
+        let a_val = if a_str.is_empty() || a_str == "+" {
+            1i32
+        } else if a_str == "-" {
+            -1i32
+        } else {
+            let .Some(av) = parse_signed_i32(a_str) else { return .None }
+            av
+        }
+        let b_str = trim_ascii(substr_safe(s, np + 1u64, s.len()))
+        if b_str.is_empty() {
+            return .Some((a_val, 0i32))
+        }
+        let b_first = b_str.byte(0u64)
+        if b_first != 43u8 && b_first != 45u8 {
+            return .None
+        }
+        let b_neg = b_first == 45u8
+        let b_digits = trim_ascii(substr_safe(b_str, 1u64, b_str.len()))
+        if b_digits.is_empty() {
+            return .None
+        }
+        let .Some(b_mag) = parse_signed_i32(b_digits) else { return .None }
+        if b_mag < 0i32 {
+            return .None
+        }
+        let b_val = if b_neg { 0i32 - b_mag } else { b_mag }
+        return .Some((a_val, b_val))
+    }
+    let .Some(b_only) = parse_signed_i32(s) else { return .None }
+    .Some((0i32, b_only))
+}
+
+fn matches_an_plus_b(idx_1based: i32, a: i32, b: i32) -> bool {
+    if idx_1based <= 0i32 {
+        return false
+    }
+    if a == 0i32 {
+        return idx_1based == b
+    }
+    let diff = idx_1based - b
+    if diff % a != 0i32 {
+        return false
+    }
+    let n = diff / a
+    n >= 0i32
+}
+
+fn element_index_in_parent(doc: libhtml.Document, id: u64) -> i32 {
+    let .Some(pid) = get_parent_id(doc, id) else { return 0i32 }
+    let .Some(pidx) = find_node_index(doc, pid) else { return 0i32 }
+    let idx = 0i32
+    for cid in doc.nodes[pidx].children {
+        if is_element(doc, cid) {
+            idx = idx + 1i32
+            if cid == id {
+                return idx
+            }
+        }
+    }
+    0i32
+}
+
+fn element_count_in_parent(doc: libhtml.Document, id: u64) -> i32 {
+    let .Some(pid) = get_parent_id(doc, id) else { return 0i32 }
+    let .Some(pidx) = find_node_index(doc, pid) else { return 0i32 }
+    let cnt = 0i32
+    for cid in doc.nodes[pidx].children {
+        if is_element(doc, cid) {
+            cnt = cnt + 1i32
+        }
+    }
+    cnt
+}
+
+fn element_type_index_in_parent(doc: libhtml.Document, id: u64) -> i32 {
+    let .Some(pid) = get_parent_id(doc, id) else { return 0i32 }
+    let .Some(pidx) = find_node_index(doc, pid) else { return 0i32 }
+    let want_tag = node_tag_lower(doc, id)
+    let idx = 0i32
+    for cid in doc.nodes[pidx].children {
+        if is_element(doc, cid) && node_tag_lower(doc, cid) == want_tag {
+            idx = idx + 1i32
+            if cid == id {
+                return idx
+            }
+        }
+    }
+    0i32
+}
+
+fn is_empty_element(doc: libhtml.Document, id: u64) -> bool {
+    let .Some(idx) = find_node_index(doc, id) else { return false }
+    for cid in doc.nodes[idx].children {
+        if find_node_index(doc, cid) is .Some(cidx) {
+            let ck = doc.nodes[cidx].kind
+            if ck is .Element {
+                return false
+            }
+            if ck is .Text && doc.nodes[cidx].text.len() > 0u64 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn is_form_control_tag(tag: str) -> bool {
+    tag == "input" || tag == "button" || tag == "select" || tag == "textarea"
+        || tag == "option" || tag == "optgroup" || tag == "fieldset"
 }
 
 fn matches_pseudo(doc: libhtml.Document, node_id: u64, root_elem_id: Option<u64>, pseudo: str) -> bool {
@@ -393,6 +620,46 @@ fn matches_pseudo(doc: libhtml.Document, node_id: u64, root_elem_id: Option<u64>
     }
     if low == "last-child" {
         return is_last_element_child(doc, node_id)
+    }
+    if low == "only-child" {
+        return element_count_in_parent(doc, node_id) == 1i32
+    }
+    if low == "empty" {
+        return is_empty_element(doc, node_id)
+    }
+    if low == "checked" {
+        let tag = node_tag_lower(doc, node_id)
+        if tag == "input" {
+            return libhtml.Document.get_attribute(doc, node_id, "checked").is_some()
+        }
+        if tag == "option" {
+            return libhtml.Document.get_attribute(doc, node_id, "selected").is_some()
+        }
+        return false
+    }
+    if low == "disabled" {
+        let tag = node_tag_lower(doc, node_id)
+        if is_form_control_tag(tag) {
+            return libhtml.Document.get_attribute(doc, node_id, "disabled").is_some()
+        }
+        return false
+    }
+    if low == "enabled" {
+        let tag = node_tag_lower(doc, node_id)
+        if is_form_control_tag(tag) {
+            return libhtml.Document.get_attribute(doc, node_id, "disabled").is_none()
+        }
+        return false
+    }
+    if low.starts_with("nth-child(") && pseudo.ends_with(")") {
+        let inner = substr_safe(pseudo, 10u64, pseudo.len() - 1u64)
+        let .Some((a, b)) = parse_an_plus_b(inner) else { return false }
+        return matches_an_plus_b(element_index_in_parent(doc, node_id), a, b)
+    }
+    if low.starts_with("nth-of-type(") && pseudo.ends_with(")") {
+        let inner = substr_safe(pseudo, 12u64, pseudo.len() - 1u64)
+        let .Some((a, b)) = parse_an_plus_b(inner) else { return false }
+        return matches_an_plus_b(element_type_index_in_parent(doc, node_id), a, b)
     }
     if low == "link" {
         let tag = node_tag_lower(doc, node_id)
@@ -848,7 +1115,31 @@ fn expand_declaration(decl: Declaration, mut out: Vec<Declaration>) {
         let low = ascii_lower(val)
         if low == "none" || low == "transparent" {
             push_expanded(mut out, "background-color", "transparent", imp)
+            push_expanded(mut out, "background-image", "none", imp)
             return
+        }
+        if low.contains("linear-gradient(") {
+            let lg_pos = find_linear_gradient_start(low)
+            if lg_pos is .Some(pos) {
+                let open_p = find_byte_from(val, 40u8, pos)
+                if open_p is .Some(op) {
+                    let close_p = find_matching_paren(val, op)
+                    if close_p < val.len() {
+                        let grad_str = substr_safe(val, pos, close_p + 1u64)
+                        push_expanded(mut out, "background-image", grad_str, imp)
+                        let before = trim_ascii(substr_safe(val, 0u64, pos))
+                        let after = trim_ascii(substr_safe(val, close_p + 1u64, val.len()))
+                        let rem = if before.is_empty() { after } else if after.is_empty() { before } else { "$before $after" }
+                        for tok in split_ascii_ws(rem) {
+                            if parse_color(tok).is_some() || ascii_lower(tok).starts_with("var(") {
+                                push_expanded(mut out, "background-color", tok, imp)
+                                break
+                            }
+                        }
+                        return
+                    }
+                }
+            }
         }
         if parse_color(val).is_some() || ascii_lower(val).starts_with("var(") {
             push_expanded(mut out, "background-color", val, imp)
@@ -1138,6 +1429,406 @@ fn parse_content_value(raw: str) -> Option<str> {
     .None
 }
 
+fn find_linear_gradient_start(low: str) -> Option<u64> {
+    let needle = "linear-gradient("
+    let nlen = needle.len()
+    let slen = low.len()
+    if slen < nlen {
+        return .None
+    }
+    let i = 0u64
+    while i + nlen <= slen {
+        if substr_safe(low, i, i + nlen) == needle {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn parse_gradient_stop_color(raw: str) -> Option<Color> {
+    let t = trim_ascii(raw)
+    if t.is_empty() {
+        return .None
+    }
+    if parse_color(t) is .Some(c) {
+        return .Some(c)
+    }
+    let toks = split_ascii_ws(t)
+    if toks.len() >= 1u64 {
+        return parse_color(toks[0u64])
+    }
+    .None
+}
+
+fn parse_gradient_direction(raw: str) -> Option<f64> {
+    let s = ascii_lower(trim_ascii(raw))
+    if s == "to top" { return .Some(0.0f64) }
+    if s == "to right" { return .Some(90.0f64) }
+    if s == "to bottom" { return .Some(180.0f64) }
+    if s == "to left" { return .Some(270.0f64) }
+    if s == "to top right" || s == "to right top" { return .Some(45.0f64) }
+    if s == "to bottom right" || s == "to right bottom" { return .Some(135.0f64) }
+    if s == "to bottom left" || s == "to left bottom" { return .Some(225.0f64) }
+    if s == "to top left" || s == "to left top" { return .Some(315.0f64) }
+    if s.ends_with("deg") || s.ends_with("rad") || s.ends_with("turn") || s.ends_with("grad") {
+        return parse_hue_deg(s)
+    }
+    .None
+}
+
+fn parse_linear_gradient(raw: str) -> Option<LinearGradient> {
+    let t = trim_ascii(raw)
+    let low = ascii_lower(t)
+    let .Some(start) = find_linear_gradient_start(low) else { return .None }
+    let .Some(open_p) = find_byte_from(t, 40u8, start) else { return .None }
+    let close_p = find_matching_paren(t, open_p)
+    if close_p >= t.len() {
+        return .None
+    }
+    let inner = substr_safe(t, open_p + 1u64, close_p)
+    let parts = split_top_level(inner, 44u8)
+    if parts.len() < 2u64 {
+        return .None
+    }
+    let angle = 180.0f64
+    let stop_start_idx = 0u64
+    if parse_gradient_direction(parts[0u64]) is .Some(a) {
+        angle = a
+        stop_start_idx = 1u64
+    }
+    if parts.len() < stop_start_idx + 2u64 {
+        return .None
+    }
+    let .Some(c0) = parse_gradient_stop_color(parts[stop_start_idx]) else { return .None }
+    let .Some(c1) = parse_gradient_stop_color(parts[parts.len() - 1u64]) else { return .None }
+    .Some(LinearGradient {
+        angle_deg: angle
+        start_color: c0
+        end_color: c1
+    })
+}
+
+fn parse_box_shadow(raw: str, font_size: f64, root_font_size: f64, viewport_w: f64, viewport_h: f64) -> Option<BoxShadow> {
+    let t = trim_ascii(raw)
+    if t.is_empty() || ascii_lower(t) == "none" {
+        return .None
+    }
+    let shadows = split_top_level(t, 44u8)
+    if shadows.is_empty() {
+        return .None
+    }
+    let toks = split_ascii_ws(shadows[0u64])
+    let lens: Vec<f64> = Vec.new()
+    let color: Option<Color> = .None
+    for tok in toks {
+        let low = ascii_lower(tok)
+        if low == "inset" {
+            continue
+        }
+        if parse_color(tok) is .Some(c) {
+            color = .Some(c)
+            continue
+        }
+        if parse_px_edge(tok, font_size, root_font_size, viewport_w, viewport_h) is .Some(lv) {
+            lens.push(lv)
+        }
+    }
+    if lens.len() < 2u64 {
+        return .None
+    }
+    let blur = if lens.len() >= 3u64 { max_f64(lens[2u64], 0.0f64) } else { 0.0f64 }
+    let col = match color {
+        .Some(c) => c,
+        .None => Color.rgba(0u8, 0u8, 0u8, 128u8),
+    }
+    .Some(BoxShadow {
+        offset_x: lens[0u64]
+        offset_y: lens[1u64]
+        blur
+        color: col
+    })
+}
+
+fn parse_transform(mut style: ComputedStyle, raw: str, font_size: f64, root_font_size: f64, viewport_w: f64, viewport_h: f64) {
+    let t = trim_ascii(raw)
+    let low = ascii_lower(t)
+    if low == "none" || t.is_empty() {
+        style.transform_tx = 0.0f64
+        style.transform_ty = 0.0f64
+        style.transform_sx = 1.0f64
+        style.transform_sy = 1.0f64
+        style.transform_rotate_deg = 0.0f64
+        return
+    }
+    let tx = 0.0f64
+    let ty = 0.0f64
+    let sx = 1.0f64
+    let sy = 1.0f64
+    let rot = 0.0f64
+    let toks = split_ascii_ws(t)
+    for tok in toks {
+        let open_opt = find_byte_from(tok, 40u8, 0u64)
+        let .Some(op) = open_opt else { continue }
+        let cp = find_matching_paren(tok, op)
+        if cp >= tok.len() {
+            continue
+        }
+        let fname = ascii_lower(trim_ascii(substr_safe(tok, 0u64, op)))
+        let inner = substr_safe(tok, op + 1u64, cp)
+        let args = split_top_level(inner, 44u8)
+        match fname {
+            "translate" => {
+                if args.len() >= 1u64 {
+                    if parse_px_edge(args[0u64], font_size, root_font_size, viewport_w, viewport_h) is .Some(vx) {
+                        tx = tx + vx
+                    }
+                }
+                if args.len() >= 2u64 {
+                    if parse_px_edge(args[1u64], font_size, root_font_size, viewport_w, viewport_h) is .Some(vy) {
+                        ty = ty + vy
+                    }
+                }
+            }
+            "translatex" => {
+                if args.len() >= 1u64 {
+                    if parse_px_edge(args[0u64], font_size, root_font_size, viewport_w, viewport_h) is .Some(vx) {
+                        tx = tx + vx
+                    }
+                }
+            }
+            "translatey" => {
+                if args.len() >= 1u64 {
+                    if parse_px_edge(args[0u64], font_size, root_font_size, viewport_w, viewport_h) is .Some(vy) {
+                        ty = ty + vy
+                    }
+                }
+            }
+            "scale" => {
+                if args.len() == 1u64 {
+                    if parse_f64_opt(args[0u64]) is .Some(sv) {
+                        sx = sx * sv
+                        sy = sy * sv
+                    }
+                } else if args.len() >= 2u64 {
+                    if parse_f64_opt(args[0u64]) is .Some(svx) {
+                        sx = sx * svx
+                    }
+                    if parse_f64_opt(args[1u64]) is .Some(svy) {
+                        sy = sy * svy
+                    }
+                }
+            }
+            "scalex" => {
+                if args.len() >= 1u64 {
+                    if parse_f64_opt(args[0u64]) is .Some(svx) {
+                        sx = sx * svx
+                    }
+                }
+            }
+            "scaley" => {
+                if args.len() >= 1u64 {
+                    if parse_f64_opt(args[0u64]) is .Some(svy) {
+                        sy = sy * svy
+                    }
+                }
+            }
+            "rotate" => {
+                if args.len() >= 1u64 {
+                    if parse_hue_deg(args[0u64]) is .Some(deg) {
+                        rot = rot + deg
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    style.transform_tx = tx
+    style.transform_ty = ty
+    style.transform_sx = sx
+    style.transform_sy = sy
+    style.transform_rotate_deg = rot
+}
+
+fn parse_time_ms(raw: str) -> Option<f64> {
+    let s = ascii_lower(trim_ascii(raw))
+    if s.is_empty() {
+        return .None
+    }
+    if s.ends_with("ms") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 2u64)) else { return .None }
+        return .Some(max_f64(v, 0.0f64))
+    }
+    if s.ends_with("s") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 1u64)) else { return .None }
+        return .Some(max_f64(v * 1000.0f64, 0.0f64))
+    }
+    .None
+}
+
+fn is_timing_or_anim_kw(low: str) -> bool {
+    low == "ease" || low == "linear" || low == "ease-in" || low == "ease-out" || low == "ease-in-out"
+        || low == "step-start" || low == "step-end"
+        || low == "infinite" || low == "normal" || low == "reverse"
+        || low == "alternate" || low == "alternate-reverse"
+        || low == "forwards" || low == "backwards" || low == "both"
+        || low == "running" || low == "paused"
+}
+
+fn fmt_kf_f64(v: f64) -> str {
+    let scaled = (v * 1000.0f64 + (if v < 0.0f64 { -0.5f64 } else { 0.5f64 })).to_i64()
+    if scaled == 0i64 {
+        return "0"
+    }
+    let neg = scaled < 0i64
+    let mag = if neg { 0i64 - scaled } else { scaled }
+    let whole = mag / 1000i64
+    let frac = mag % 1000i64
+    let prefix = if neg { "-" } else { "" }
+    if frac == 0i64 {
+        return "$prefix$whole"
+    }
+    if frac % 100i64 == 0i64 {
+        let d1 = frac / 100i64
+        return "$prefix$whole.$d1"
+    }
+    if frac % 10i64 == 0i64 {
+        let d2 = frac / 10i64
+        if d2 < 10i64 {
+            return "$prefix$whole.0$d2"
+        }
+        return "$prefix$whole.$d2"
+    }
+    if frac < 10i64 {
+        return "$prefix$whole.00$frac"
+    }
+    if frac < 100i64 {
+        return "$prefix$whole.0$frac"
+    }
+    "$prefix$whole.$frac"
+}
+
+fn parse_kf_num_unit(raw: str) -> Option<(f64, str)> {
+    let s = trim_ascii(raw)
+    let n = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    let num_end = loop (i: u64 = 0u64, seen_dot: bool = false, seen_digit: bool = false) {
+        if i >= n { break i }
+        let b = s.byte(i)
+        if i == 0u64 && (b == 45u8 || b == 43u8) {
+            continue(i + 1u64, seen_dot, seen_digit)
+        }
+        if is_ascii_digit(b) {
+            continue(i + 1u64, seen_dot, true)
+        }
+        if b == 46u8 && !seen_dot {
+            continue(i + 1u64, true, seen_digit)
+        }
+        if !seen_digit { break 0u64 }
+        break i
+    }
+    if num_end == 0u64 {
+        return .None
+    }
+    let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, num_end)) else { return .None }
+    let unit = ascii_lower(trim_ascii(substr_safe(s, num_end, n)))
+    .Some((v, move unit))
+}
+
+fn interpolate_kf_value(v0: str, v1: str, t: f64) -> str {
+    if parse_color(v0) is .Some(c0) {
+        if parse_color(v1) is .Some(c1) {
+            let r = round_u8(c0.r.to_f64() + (c1.r.to_f64() - c0.r.to_f64()) * t)
+            let g = round_u8(c0.g.to_f64() + (c1.g.to_f64() - c0.g.to_f64()) * t)
+            let b = round_u8(c0.b.to_f64() + (c1.b.to_f64() - c0.b.to_f64()) * t)
+            let a = round_u8(c0.a.to_f64() + (c1.a.to_f64() - c0.a.to_f64()) * t)
+            if a == 255u8 {
+                return "rgb($r, $g, $b)"
+            }
+            let af = fmt_kf_f64(a.to_f64() / 255.0f64)
+            return "rgba($r, $g, $b, $af)"
+        }
+    }
+    if parse_kf_num_unit(v0) is .Some((n0, u0)) {
+        if parse_kf_num_unit(v1) is .Some((n1, u1)) {
+            let compat = u0 == u1 || (u0.is_empty() && abs_f64(n0) < 0.0001f64) || (u1.is_empty() && abs_f64(n1) < 0.0001f64)
+            if compat {
+                let unit = if !u0.is_empty() { u0 } else { u1 }
+                let val = n0 + (n1 - n0) * t
+                return "${fmt_kf_f64(val)}$unit"
+            }
+        }
+    }
+    if t < 0.5f64 { v0.clone() } else { v1.clone() }
+}
+
+pub fn evaluate_keyframes(kf: KeyframesRule, t_in: f64) -> Vec<Declaration> {
+    let out: Vec<Declaration> = Vec.new()
+    if kf.stops.is_empty() {
+        return out
+    }
+    let stops = kf.stops.clone()
+    sort_keyframe_stops(mut stops)
+    let t = clamp_f64(t_in, 0.0f64, 1.0f64)
+    let last_idx = stops.len() - 1u64
+    if t <= stops[0u64].offset {
+        return stops[0u64].declarations.clone()
+    }
+    if t >= stops[last_idx].offset {
+        return stops[last_idx].declarations.clone()
+    }
+    // Find bounding stops s0.offset <= t <= s1.offset
+    let s0_idx = 0u64
+    let i = 0u64
+    while i < last_idx {
+        if stops[i].offset <= t && t <= stops[i + 1u64].offset {
+            s0_idx = i
+            break
+        }
+        i = i + 1u64
+    }
+    let s0 = stops[s0_idx]
+    let s1 = stops[s0_idx + 1u64]
+    let span = s1.offset - s0.offset
+    let local_t = if span > 0.000001f64 { (t - s0.offset) / span } else { 0.0f64 }
+
+    let m0: Map<str, Declaration> = Map.new()
+    let m1: Map<str, Declaration> = Map.new()
+    let props: Vec<str> = Vec.new()
+    for d in s0.declarations {
+        if m0.lookup(d.property).is_none() {
+            props.push(d.property.clone())
+        }
+        m0.insert(d.property.clone(), d.clone())
+    }
+    for d in s1.declarations {
+        if m0.lookup(d.property).is_none() && m1.lookup(d.property).is_none() {
+            props.push(d.property.clone())
+        }
+        m1.insert(d.property.clone(), d.clone())
+    }
+    for prop in props {
+        let d0_opt = m0.lookup(prop)
+        let d1_opt = m1.lookup(prop)
+        match (d0_opt, d1_opt) {
+            (.Some(d0), .Some(d1)) => {
+                let v = interpolate_kf_value(d0.value, d1.value, local_t)
+                out.push(Declaration { property: prop.clone(), value: move v, important: d0.important || d1.important })
+            }
+            (.Some(d0), .None) => {
+                out.push(d0)
+            }
+            (.None, .Some(d1)) => {
+                out.push(d1)
+            }
+            (.None, .None) => {}
+        }
+    }
+    out
+}
+
 // ---------- Pseudo-element selector splitting ----------
 
 fn split_selector_pseudo_element(raw: str) -> (str, Option<str>) {
@@ -1151,6 +1842,14 @@ fn split_selector_pseudo_element(raw: str) -> (str, Option<str>) {
         let base = trim_ascii(substr_safe(s, 0u64, s.len() - 7u64))
         return (if base.is_empty() { "*" } else { base }, .Some("after"))
     }
+    if low.ends_with("::first-line") {
+        let base = trim_ascii(substr_safe(s, 0u64, s.len() - 12u64))
+        return (if base.is_empty() { "*" } else { base }, .Some("first-line"))
+    }
+    if low.ends_with("::first-letter") {
+        let base = trim_ascii(substr_safe(s, 0u64, s.len() - 14u64))
+        return (if base.is_empty() { "*" } else { base }, .Some("first-letter"))
+    }
     if low.ends_with(":before") {
         let base = trim_ascii(substr_safe(s, 0u64, s.len() - 7u64))
         return (if base.is_empty() { "*" } else { base }, .Some("before"))
@@ -1158,6 +1857,14 @@ fn split_selector_pseudo_element(raw: str) -> (str, Option<str>) {
     if low.ends_with(":after") {
         let base = trim_ascii(substr_safe(s, 0u64, s.len() - 6u64))
         return (if base.is_empty() { "*" } else { base }, .Some("after"))
+    }
+    if low.ends_with(":first-line") {
+        let base = trim_ascii(substr_safe(s, 0u64, s.len() - 11u64))
+        return (if base.is_empty() { "*" } else { base }, .Some("first-line"))
+    }
+    if low.ends_with(":first-letter") {
+        let base = trim_ascii(substr_safe(s, 0u64, s.len() - 13u64))
+        return (if base.is_empty() { "*" } else { base }, .Some("first-letter"))
     }
     (s, .None)
 }
@@ -1621,6 +2328,104 @@ fn apply_declaration(
         "background-color" => {
             if parse_color(val) is .Some(c) {
                 style.background_color = c
+            }
+        }
+        "background-image" => {
+            if low == "none" {
+                style.bg_gradient = .None
+            } else if parse_linear_gradient(val) is .Some(grad) {
+                style.bg_gradient = .Some(grad)
+            }
+        }
+        "float" => {
+            match low {
+                "left" => { style.float_mode = .Left }
+                "right" => { style.float_mode = .Right }
+                "none" => { style.float_mode = .None }
+                _ => {}
+            }
+        }
+        "clear" => {
+            match low {
+                "left" => { style.clear_mode = .Left }
+                "right" => { style.clear_mode = .Right }
+                "both" => { style.clear_mode = .Both }
+                "none" => { style.clear_mode = .None }
+                _ => {}
+            }
+        }
+        "transform" => {
+            parse_transform(mut style, val, style.font_size, root_font_size, viewport_w, viewport_h)
+        }
+        "border-collapse" => {
+            if low == "collapse" {
+                style.border_collapse = true
+            } else if low == "separate" {
+                style.border_collapse = false
+            }
+        }
+        "border-spacing" => {
+            let toks = split_ascii_ws(val)
+            if toks.len() >= 1u64 {
+                if parse_px_edge(toks[0u64], style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                    style.border_spacing = max_f64(v, 0.0f64)
+                }
+            }
+        }
+        "text-overflow" => {
+            if low == "ellipsis" {
+                style.text_overflow_ellipsis = true
+            } else if low == "clip" {
+                style.text_overflow_ellipsis = false
+            }
+        }
+        "box-shadow" => {
+            if low == "none" {
+                style.box_shadow = .None
+            } else if parse_box_shadow(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(sh) {
+                style.box_shadow = .Some(sh)
+            }
+        }
+        "transition" => {
+            if low == "none" {
+                style.transition_prop = ""
+                style.transition_duration_ms = 0.0f64
+            } else {
+                let first_list = split_top_level(val, 44u8)
+                let toks = split_ascii_ws(first_list[0u64])
+                let saw_dur = false
+                for tok in toks {
+                    let tlow = ascii_lower(tok)
+                    if parse_time_ms(tlow) is .Some(ms) {
+                        if !saw_dur {
+                            style.transition_duration_ms = ms
+                            saw_dur = true
+                        }
+                    } else if !is_timing_or_anim_kw(tlow) && style.transition_prop.is_empty() {
+                        style.transition_prop = move tlow
+                    }
+                }
+            }
+        }
+        "animation" => {
+            if low == "none" {
+                style.animation_name = ""
+                style.animation_duration_ms = 0.0f64
+            } else {
+                let first_list = split_top_level(val, 44u8)
+                let toks = split_ascii_ws(first_list[0u64])
+                let saw_dur = false
+                for tok in toks {
+                    let tlow = ascii_lower(tok)
+                    if parse_time_ms(tlow) is .Some(ms) {
+                        if !saw_dur {
+                            style.animation_duration_ms = ms
+                            saw_dur = true
+                        }
+                    } else if !is_timing_or_anim_kw(tlow) && style.animation_name.is_empty() {
+                        style.animation_name = trim_ascii(tok)
+                    }
+                }
             }
         }
         "font-size" => {

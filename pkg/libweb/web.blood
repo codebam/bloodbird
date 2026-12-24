@@ -217,6 +217,7 @@ pub fn Page.load_html(url_str: str, html: str, viewport_w: f64, viewport_h: f64)
         margin_box: empty_rect(),
         border_box: empty_rect(),
         content_box: empty_rect(),
+        colspan: 1u32,
         children: [],
     }
     let p = Page {
@@ -348,6 +349,7 @@ pub fn Page.load_url(url_str: str, viewport_w: f64, viewport_h: f64) -> Page nee
                         margin_box: empty_rect(),
                         border_box: empty_rect(),
                         content_box: empty_rect(),
+                        colspan: 1u32,
                         children: [],
                     }
                     let p = Page {

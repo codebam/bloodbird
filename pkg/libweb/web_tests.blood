@@ -228,3 +228,193 @@ test "z index stacking order verified on framebuffer pixels" {
     let p_top = fb.get_pixel(30i32, 30i32)
     assert p_top.r == 255u8 && p_top.g == 0u8 && p_top.b == 0u8
 }
+
+test "float left right and clear layout" {
+    let html = "<html><head><style>
+        body { margin: 0; padding: 0; }
+        .wrap { width: 400px; }
+        .fl { float: left; width: 100px; height: 80px; }
+        .fr { float: right; width: 60px; height: 50px; }
+        .mid { height: 30px; }
+        .clr { clear: both; height: 20px; }
+    </style></head><body>
+        <div class=\"wrap\">
+            <div class=\"fl\">FL</div>
+            <div class=\"fr\">FR</div>
+            <div class=\"mid\">MID</div>
+            <div class=\"clr\">CLR</div>
+        </div>
+    </body></html>"
+    let p = Page.load_html("about:float", html, 800.0, 600.0)
+    let .Some(bfl) = find_box_by_text(p.layout, "FL") else { assert false; return }
+    let .Some(bfr) = find_box_by_text(p.layout, "FR") else { assert false; return }
+    let .Some(bmid) = find_box_by_text(p.layout, "MID") else { assert false; return }
+    let .Some(bclr) = find_box_by_text(p.layout, "CLR") else { assert false; return }
+
+    assert approx(bfl.border_box.x, 0.0)
+    assert approx(bfl.border_box.y, 0.0)
+    assert approx(bfl.border_box.w, 100.0)
+    assert approx(bfr.border_box.x, 340.0)
+    assert approx(bfr.border_box.y, 0.0)
+    assert approx(bfr.border_box.w, 60.0)
+    // MID sits between left and right floats: x=100, w=240
+    assert approx(bmid.border_box.x, 100.0)
+    assert approx(bmid.border_box.y, 0.0)
+    assert approx(bmid.border_box.w, 240.0)
+    // CLR clears both floats: y=80, x=0, w=400
+    assert approx(bclr.border_box.x, 0.0)
+    assert approx(bclr.border_box.y, 80.0)
+    assert approx(bclr.border_box.w, 400.0)
+}
+
+test "multi-row table with colspan and border-collapse" {
+    let html = "<html><head><style>
+        body { margin: 0; padding: 0; }
+        table { width: 300px; border-collapse: collapse; }
+        td, th { padding: 0; }
+        .w1 { width: 100px; }
+        .w2 { width: 200px; }
+        .sep { border-collapse: separate; border-spacing: 10px; width: 230px; margin-top: 20px; }
+        .s1 { width: 100px; }
+        .s2 { width: 100px; }
+    </style></head><body>
+        <table>
+            <thead><tr><th colspan=\"2\">SPAN</th></tr></thead>
+            <tbody>
+                <tr><td class=\"w1\">A1</td><td class=\"w2\">B1</td></tr>
+                <tr><td>A2</td><td>B2</td></tr>
+            </tbody>
+        </table>
+        <table class=\"sep\">
+            <tr><td class=\"s1\">S1</td><td class=\"s2\">S2</td></tr>
+        </table>
+    </body></html>"
+    let p = Page.load_html("about:table", html, 800.0, 600.0)
+    let .Some(bs) = find_box_by_text(p.layout, "SPAN") else { assert false; return }
+    let .Some(ba1) = find_box_by_text(p.layout, "A1") else { assert false; return }
+    let .Some(bb1) = find_box_by_text(p.layout, "B1") else { assert false; return }
+    let .Some(ba2) = find_box_by_text(p.layout, "A2") else { assert false; return }
+    let .Some(bb2) = find_box_by_text(p.layout, "B2") else { assert false; return }
+
+    // colspan=2 spans full 300px width
+    assert approx(bs.border_box.w, 300.0)
+    // Proportional column widths: col0 = 100, col1 = 200; border-collapse => 0 spacing
+    assert approx(ba1.border_box.w, 100.0)
+    assert approx(bb1.border_box.w, 200.0)
+    assert approx(bb1.border_box.x, 100.0)
+    // Row 2 aligns with Row 1 columns and touches directly (0 spacing)
+    assert approx(ba2.border_box.x, 0.0)
+    assert approx(ba2.border_box.w, 100.0)
+    assert approx(bb2.border_box.x, 100.0)
+    assert approx(ba2.border_box.y, ba1.border_box.y + ba1.border_box.h)
+
+    // Separate table with 10px spacing: col0 at x=10, col1 at x=120
+    let .Some(bs1) = find_box_by_text(p.layout, "S1") else { assert false; return }
+    let .Some(bs2) = find_box_by_text(p.layout, "S2") else { assert false; return }
+    assert approx(bs1.border_box.x, 10.0)
+    assert approx(bs2.border_box.x, 120.0)
+}
+
+test "nth-child odd even 2n+1 styling verified on framebuffer" {
+    let html = "<html><head><style>
+        body { margin: 0; padding: 0; background-color: #ffffff; }
+        ul { margin: 0; padding: 0; list-style-type: none; }
+        li { height: 20px; margin: 0; padding: 0; }
+        li:nth-child(odd) { background-color: #ff0000; }
+        li:nth-child(even) { background-color: #0000ff; }
+        li:nth-child(2n+1) { border-radius: 0px; }
+        li:nth-child(3) { background-color: #00ff00; }
+    </style></head><body>
+        <ul>
+            <li></li>
+            <li></li>
+            <li></li>
+            <li></li>
+        </ul>
+    </body></html>"
+    let p = Page.load_html("about:nth", html, 200.0, 100.0)
+    let fb = p.render_framebuffer()
+
+    let p1 = fb.get_pixel(100i32, 10i32)
+    assert p1.r == 255u8 && p1.g == 0u8 && p1.b == 0u8
+    let p2 = fb.get_pixel(100i32, 30i32)
+    assert p2.r == 0u8 && p2.g == 0u8 && p2.b == 255u8
+    let p3 = fb.get_pixel(100i32, 50i32)
+    assert p3.r == 0u8 && p3.g == 255u8 && p3.b == 0u8
+    let p4 = fb.get_pixel(100i32, 70i32)
+    assert p4.r == 0u8 && p4.g == 0u8 && p4.b == 255u8
+}
+
+test "overflow hidden clips child pixels on framebuffer" {
+    let html = "<html><head><style>
+        body { margin: 0; padding: 0; background-color: #ffffff; }
+        .clip { width: 50px; height: 50px; overflow: hidden; background-color: #00ff00; }
+        .big { width: 120px; height: 120px; background-color: #ff0000; }
+    </style></head><body>
+        <div class=\"clip\"><div class=\"big\"></div></div>
+    </body></html>"
+    let p = Page.load_html("about:clip", html, 200.0, 200.0)
+    let fb = p.render_framebuffer()
+
+    // Inside clip (25, 25): child red
+    let inside = fb.get_pixel(25i32, 25i32)
+    assert inside.r == 255u8 && inside.g == 0u8 && inside.b == 0u8
+
+    // Outside clip horizontally (80, 25) and vertically (25, 80): white background
+    let out_x = fb.get_pixel(80i32, 25i32)
+    assert out_x.r == 255u8 && out_x.g == 255u8 && out_x.b == 255u8
+    let out_y = fb.get_pixel(25i32, 80i32)
+    assert out_y.r == 255u8 && out_y.g == 255u8 && out_y.b == 255u8
+}
+
+test "transform translate shifts painted pixels and hit box" {
+    let html = "<html><head><style>
+        body { margin: 0; padding: 0; background-color: #ffffff; }
+        .moved { display: block; width: 40px; height: 40px; background-color: #0000ff; transform: translate(60px, 50px); }
+    </style></head><body>
+        <a class=\"moved\" href=\"https://example.com/hit\"></a>
+    </body></html>"
+    let p = Page.load_html("about:transform", html, 200.0, 200.0)
+    let fb = p.render_framebuffer()
+
+    // Original position (20, 20) remains white
+    let orig = fb.get_pixel(20i32, 20i32)
+    assert orig.r == 255u8 && orig.g == 255u8 && orig.b == 255u8
+    // Translated position (80, 70) is blue
+    let shifted = fb.get_pixel(80i32, 70i32)
+    assert shifted.r == 0u8 && shifted.g == 0u8 && shifted.b == 255u8
+
+    // Hit box shifted to (60, 50, 40, 40)
+    assert p.hit_boxes.len() == 1u64
+    let hb = p.hit_boxes[0]
+    assert approx(hb.rect.x, 60.0)
+    assert approx(hb.rect.y, 50.0)
+}
+
+test "box-shadow and linear-gradient render on framebuffer" {
+    let html = "<html><head><style>
+        body { margin: 0; padding: 0; background-color: #ffffff; }
+        .card { width: 80px; height: 40px; background-color: #ffffff; box-shadow: 10px 10px 0px #000000; }
+        .grad { width: 100px; height: 40px; margin-top: 30px; background: linear-gradient(to right, #ff0000, #0000ff); }
+    </style></head><body>
+        <div class=\"card\"></div>
+        <div class=\"grad\"></div>
+    </body></html>"
+    let p = Page.load_html("about:fx", html, 200.0, 200.0)
+    let fb = p.render_framebuffer()
+
+    // Inside card (10, 10) is white
+    let card_px = fb.get_pixel(10i32, 10i32)
+    assert card_px.r == 255u8 && card_px.g == 255u8 && card_px.b == 255u8
+    // Shadow offset (85, 45) is black (offset +10, +10 from 80x40 covers 10..90 x 10..50)
+    let sh_px = fb.get_pixel(85i32, 45i32)
+    assert sh_px.r == 0u8 && sh_px.g == 0u8 && sh_px.b == 0u8
+
+    // Gradient starts at y=70, x=0..100
+    let g_left = fb.get_pixel(2i32, 85i32)
+    let g_mid = fb.get_pixel(50i32, 85i32)
+    let g_right = fb.get_pixel(98i32, 85i32)
+    assert g_left.r > 200u8 && g_left.b < 40u8
+    assert g_mid.r > 80u8 && g_mid.b > 80u8
+    assert g_right.b > 200u8 && g_right.r < 40u8
+}

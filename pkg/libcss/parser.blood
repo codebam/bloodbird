@@ -367,14 +367,16 @@ fn is_supported_property(prop: str, val: str) -> bool {
         | "border" | "border-width" | "border-top" | "border-right" | "border-bottom" | "border-left"
         | "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width"
         | "border-color" | "border-radius"
-        | "color" | "background" | "background-color"
+        | "color" | "background" | "background-color" | "background-image"
         | "font" | "font-size" | "font-weight" | "font-style" | "font-family" | "line-height"
-        | "text-align" | "text-decoration" | "text-decoration-line"
+        | "text-align" | "text-decoration" | "text-decoration-line" | "text-overflow"
         | "flex" | "flex-direction" | "flex-grow" | "justify-content" | "align-items"
         | "gap" | "row-gap" | "column-gap"
         | "grid-template-columns" | "grid-template-rows"
         | "grid-column" | "grid-row"
         | "grid-column-start" | "grid-column-end" | "grid-row-start" | "grid-row-end"
+        | "float" | "clear" | "transform" | "border-collapse" | "border-spacing"
+        | "box-shadow" | "transition" | "animation"
         | "z-index" | "content" | "opacity" | "overflow" | "white-space"
         | "list-style" | "list-style-type" => true
         _ => false
@@ -496,6 +498,110 @@ pub fn eval_supports_condition(cond: str) -> bool {
     sup_eval_or(mut sp)
 }
 
+fn parse_font_face_rule(body: str) -> FontFaceRule {
+    let decls = parse_inline_style(body)
+    let family = ""
+    let src = ""
+    let weight = "normal"
+    let style = "normal"
+    for d in decls {
+        match d.property {
+            "font-family" => { family = strip_quotes(d.value) }
+            "src" => { src = trim_ascii(d.value) }
+            "font-weight" => { weight = trim_ascii(d.value) }
+            "font-style" => { style = trim_ascii(d.value) }
+            _ => {}
+        }
+    }
+    FontFaceRule {
+        family: move family
+        src: move src
+        weight: move weight
+        style: move style
+    }
+}
+
+fn parse_keyframe_offset(raw: str) -> Option<f64> {
+    let s = ascii_lower(trim_ascii(raw))
+    if s == "from" {
+        return .Some(0.0f64)
+    }
+    if s == "to" {
+        return .Some(1.0f64)
+    }
+    if s.ends_with("%") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 1u64)) else { return .None }
+        return .Some(clamp_f64(v / 100.0f64, 0.0f64, 1.0f64))
+    }
+    .None
+}
+
+fn sort_keyframe_stops(mut stops: Vec<KeyframeStop>) {
+    let n = stops.len()
+    let i = 1u64
+    while i < n {
+        let key = stops[i].clone()
+        let j = i
+        while j > 0u64 && stops[j - 1u64].offset > key.offset {
+            stops[j] = stops[j - 1u64].clone()
+            j = j - 1u64
+        }
+        stops[j] = move key
+        i = i + 1u64
+    }
+}
+
+fn parse_keyframes_rule(name: str, body: str) -> Option<KeyframesRule> {
+    let trimmed_name = trim_ascii(name)
+    if trimmed_name.is_empty() {
+        return .None
+    }
+    let stops: Vec<KeyframeStop> = Vec.new()
+    let n = body.len()
+    loop (pos: u64 = 0u64) {
+        let start = loop (i: u64 = pos) {
+            if i >= n { break n }
+            let b = body.byte(i)
+            if is_ascii_ws(b) || b == 125u8 || b == 59u8 {
+                continue(i + 1u64)
+            }
+            break i
+        }
+        if start >= n {
+            break
+        }
+        let delim = find_block_or_semi(body, start)
+        let delim_pos = delim.0
+        let delim_ch = delim.1
+        if delim_ch == 59u8 {
+            continue(delim_pos + 1u64)
+        }
+        if delim_ch == 123u8 {
+            let sel_raw = trim_ascii(substr_safe(body, start, delim_pos))
+            let close_pos = find_matching_brace(body, delim_pos)
+            let stop_body = substr_safe(body, delim_pos + 1u64, close_pos)
+            let next_pos = if close_pos < n { close_pos + 1u64 } else { n }
+            let decls = parse_inline_style(stop_body)
+            let sels = split_top_level(sel_raw, 44u8)
+            for s in sels {
+                if parse_keyframe_offset(s) is .Some(off) {
+                    stops.push(KeyframeStop {
+                        offset: off
+                        declarations: decls.clone()
+                    })
+                }
+            }
+            continue(next_pos)
+        }
+        break
+    }
+    sort_keyframe_stops(mut stops)
+    .Some(KeyframesRule {
+        name: move trimmed_name
+        stops: move stops
+    })
+}
+
 fn parse_rules_into(
     cleaned: str,
     viewport_w: f64,
@@ -504,7 +610,9 @@ fn parse_rules_into(
     current_layer: str,
     mut layer_order: Vec<str>,
     mut anon_counter: u64,
-    mut rules: Vec<Rule>
+    mut rules: Vec<Rule>,
+    mut font_faces: Vec<FontFaceRule>,
+    mut keyframes: Vec<KeyframesRule>
 ) {
     let n = cleaned.len()
     loop (pos: u64 = 0u64) {
@@ -552,12 +660,12 @@ fn parse_rules_into(
                 if low.starts_with("@media") {
                     let query = trim_ascii(substr_safe(prelude, 6u64, prelude.len()))
                     if eval_media_query_list(query, viewport_w, viewport_h, dark_mode) {
-                        parse_rules_into(body, viewport_w, viewport_h, dark_mode, current_layer, mut layer_order, mut anon_counter, mut rules)
+                        parse_rules_into(body, viewport_w, viewport_h, dark_mode, current_layer, mut layer_order, mut anon_counter, mut rules, mut font_faces, mut keyframes)
                     }
                 } else if low.starts_with("@supports") {
                     let cond = trim_ascii(substr_safe(prelude, 9u64, prelude.len()))
                     if eval_supports_condition(cond) {
-                        parse_rules_into(body, viewport_w, viewport_h, dark_mode, current_layer, mut layer_order, mut anon_counter, mut rules)
+                        parse_rules_into(body, viewport_w, viewport_h, dark_mode, current_layer, mut layer_order, mut anon_counter, mut rules, mut font_faces, mut keyframes)
                     }
                 } else if low.starts_with("@layer") {
                     let raw_name = trim_ascii(substr_safe(prelude, 6u64, prelude.len()))
@@ -570,9 +678,17 @@ fn parse_rules_into(
                     }
                     let full_layer = join_layer_name(current_layer, layer_name)
                     register_layer_name(mut layer_order, full_layer)
-                    parse_rules_into(body, viewport_w, viewport_h, dark_mode, full_layer, mut layer_order, mut anon_counter, mut rules)
+                    parse_rules_into(body, viewport_w, viewport_h, dark_mode, full_layer, mut layer_order, mut anon_counter, mut rules, mut font_faces, mut keyframes)
+                } else if low == "@font-face" || (low.starts_with("@font-face") && low.len() > 10u64 && is_ascii_ws(low.byte(10u64))) {
+                    let ff = parse_font_face_rule(body)
+                    font_faces.push(move ff)
+                } else if low.starts_with("@keyframes") && (low.len() == 10u64 || is_ascii_ws(low.byte(10u64))) {
+                    let kf_name = trim_ascii(substr_safe(prelude, 10u64, prelude.len()))
+                    if parse_keyframes_rule(kf_name, body) is .Some(kf) {
+                        keyframes.push(move kf)
+                    }
                 }
-                // Unsupported block at-rules (@font-face, @keyframes, etc.) are skipped cleanly
+                // Other unsupported block at-rules are skipped cleanly
                 continue(next_pos)
             }
             let raw_sels = split_top_level(prelude, 44u8)
@@ -604,9 +720,16 @@ pub fn parse_stylesheet_for_viewport(css: str, viewport_w: f64, viewport_h: f64,
     let cleaned = strip_css_comments(css)
     let rules: Vec<Rule> = Vec.new()
     let layer_order: Vec<str> = Vec.new()
+    let font_faces: Vec<FontFaceRule> = Vec.new()
+    let keyframes: Vec<KeyframesRule> = Vec.new()
     let anon_counter = 0u64
-    parse_rules_into(cleaned, viewport_w, viewport_h, dark_mode, "", mut layer_order, mut anon_counter, mut rules)
-    Stylesheet { rules: move rules, layer_order: move layer_order }
+    parse_rules_into(cleaned, viewport_w, viewport_h, dark_mode, "", mut layer_order, mut anon_counter, mut rules, mut font_faces, mut keyframes)
+    Stylesheet {
+        rules: move rules
+        layer_order: move layer_order
+        font_faces: move font_faces
+        keyframes: move keyframes
+    }
 }
 
 pub fn parse_stylesheet(css: str) -> Stylesheet {
