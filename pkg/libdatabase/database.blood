@@ -1,0 +1,1300 @@
+/// Embedded relational/document store, migrations, IndexedDB, CookieJar, and WebStorage (port of Ladybird LibDatabase).
+namespace libdatabase;
+
+/// Error returned by database, migration, cookie, and storage operations.
+pub struct DbError {
+    pub message: str,
+}
+
+/// Package version.
+pub fn version() -> str {
+    "0.1.0"
+}
+
+// --- Value & Row model ---
+
+/// Dynamic column/record value stored in tables and IndexedDB object stores.
+pub enum DbValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(str),
+    Blob(Vec<u8>),
+}
+
+/// Compares two `DbValue` instances for equality.
+pub fn db_value_eq(a: DbValue, b: DbValue) -> bool {
+    match a {
+        .Null => match b { .Null => true, _ => false },
+        .Bool(x) => match b { .Bool(y) => x == y, _ => false },
+        .Int(x) => match b { .Int(y) => x == y, _ => false },
+        .Float(x) => match b { .Float(y) => x == y, _ => false },
+        .Text(x) => match b { .Text(y) => x == y, _ => false },
+        .Blob(x) => match b {
+            .Blob(y) => {
+                if x.len() != y.len() {
+                    return false
+                }
+                for i in 0u64..x.len() {
+                    if x[i] != y[i] {
+                        return false
+                    }
+                }
+                true
+            },
+            _ => false,
+        },
+    }
+}
+
+/// Extracts string representation for key-path indexing.
+pub fn db_value_to_key(v: DbValue) -> Option<str> {
+    match v {
+        .Text(s) => Option.Some(s.clone()),
+        .Int(n) => Option.Some("$n"),
+        .Bool(b) => if b { Option.Some("true") } else { Option.Some("false") },
+        _ => Option.None,
+    }
+}
+
+/// A named table row keyed by primary key string.
+pub struct Row {
+    pub key: str,
+    pub fields: std.BTreeMap<str, DbValue>,
+}
+
+/// A named relational table storing rows ordered by key.
+pub struct Table {
+    pub name: str,
+    pub rows: std.BTreeMap<str, Row>,
+}
+
+/// Snapshot used to roll back active transactions.
+pub struct DbSnapshot {
+    pub tables: std.BTreeMap<str, Table>,
+    pub schema_versions: std.BTreeMap<str, u32>,
+}
+
+/// Embedded database with tables, schema version tracking, and snapshot transactions.
+pub struct Database {
+    pub name: str,
+    pub tables: std.BTreeMap<str, Table>,
+    pub schema_versions: std.BTreeMap<str, u32>,
+    pub in_tx: bool,
+    pub tx_snapshot: Option<DbSnapshot>,
+}
+
+/// Creates a new in-memory `Database`.
+pub fn db_new(name: str) -> Database {
+    Database {
+        name: name.clone(),
+        tables: std.BTreeMap.new(),
+        schema_versions: std.BTreeMap.new(),
+        in_tx: false,
+        tx_snapshot: Option.None,
+    }
+}
+
+/// Returns whether a table exists.
+pub fn db_table_exists(db: Database, table: str) -> bool {
+    db.tables.contains(table)
+}
+
+/// Creates a table if it does not already exist; fails if it already exists.
+pub fn db_create_table(mut db: Database, name: str) fails { DbError } {
+    if db.tables.contains(name) {
+        fail DbError { message: "table '$name' already exists" }
+    }
+    let tbl = Table { name: name.clone(), rows: std.BTreeMap.new() }
+    db.tables.insert(name.clone(), move tbl)
+}
+
+/// Creates a table only if absent.
+pub fn db_create_table_if_missing(mut db: Database, name: str) {
+    if !db.tables.contains(name) {
+        let tbl = Table { name: name.clone(), rows: std.BTreeMap.new() }
+        db.tables.insert(name.clone(), move tbl)
+    }
+}
+
+/// Drops a table; fails if missing.
+pub fn db_drop_table(mut db: Database, name: str) fails { DbError } {
+    match db.tables.remove(name) {
+        .Some(_) => (),
+        .None => fail DbError { message: "table '$name' does not exist" },
+    }
+}
+
+/// Begins a transaction; fails if one is already active.
+pub fn db_begin_tx(mut db: Database) fails { DbError } {
+    if db.in_tx {
+        fail DbError { message: "transaction already active" }
+    }
+    let snap = DbSnapshot {
+        tables: db.tables.clone(),
+        schema_versions: db.schema_versions.clone(),
+    }
+    db.tx_snapshot = Option.Some(move snap)
+    db.in_tx = true
+}
+
+/// Commits the active transaction.
+pub fn db_commit_tx(mut db: Database) fails { DbError } {
+    if !db.in_tx {
+        fail DbError { message: "no active transaction to commit" }
+    }
+    db.tx_snapshot = Option.None
+    db.in_tx = false
+}
+
+/// Rolls back the active transaction to its starting snapshot.
+pub fn db_rollback_tx(mut db: Database) fails { DbError } {
+    if !db.in_tx {
+        fail DbError { message: "no active transaction to roll back" }
+    }
+    match db.tx_snapshot.clone() {
+        .Some(snap) => {
+            db.tables = move snap.tables
+            db.schema_versions = move snap.schema_versions
+        },
+        .None => (),
+    }
+    db.tx_snapshot = Option.None
+    db.in_tx = false
+}
+
+/// Inserts or replaces a row in `table`.
+pub fn db_put_row(mut db: Database, table: str, key: str, move fields: std.BTreeMap<str, DbValue>) fails { DbError } {
+    let tbl_opt = db.tables.get_cloned(table)
+    match tbl_opt {
+        .Some(tbl) => {
+            let row = Row { key: key.clone(), fields: move fields }
+            tbl.rows.insert(key.clone(), move row)
+            db.tables.insert(table.clone(), move tbl)
+        },
+        .None => fail DbError { message: "table '$table' not found" },
+    }
+}
+
+/// Fetches a row by primary key.
+pub fn db_get_row(db: Database, table: str, key: str) -> Option<Row> fails { DbError } {
+    match db.tables.get_cloned(table) {
+        .Some(tbl) => tbl.rows.get_cloned(key),
+        .None => fail DbError { message: "table '$table' not found" },
+    }
+}
+
+/// Deletes a row by primary key, returning whether a row was removed.
+pub fn db_delete_row(mut db: Database, table: str, key: str) -> bool fails { DbError } {
+    match db.tables.get_cloned(table) {
+        .Some(tbl) => {
+            let removed = tbl.rows.remove(key).is_some()
+            db.tables.insert(table.clone(), move tbl)
+            removed
+        },
+        .None => fail DbError { message: "table '$table' not found" },
+    }
+}
+
+/// Counts rows in `table`.
+pub fn db_count_rows(db: Database, table: str) -> u64 fails { DbError } {
+    match db.tables.get_cloned(table) {
+        .Some(tbl) => tbl.rows.len(),
+        .None => fail DbError { message: "table '$table' not found" },
+    }
+}
+
+/// Returns all rows of `table` ordered by key.
+pub fn db_scan_rows(db: Database, table: str) -> Vec<Row> fails { DbError } {
+    match db.tables.get_cloned(table) {
+        .Some(tbl) => {
+            let out: Vec<Row> = Vec.new()
+            let ks = tbl.rows.keys_cloned()
+            for i in 0u64..ks.len() {
+                match tbl.rows.get_cloned(ks[i]) {
+                    .Some(r) => out.push(move r),
+                    .None => (),
+                }
+            }
+            out
+        },
+        .None => fail DbError { message: "table '$table' not found" },
+    }
+}
+
+// --- Schema Migration runner ---
+
+/// Declarative schema migration operation.
+pub enum MigrationOp {
+    CreateTable(str),
+    DropTable(str),
+    AddColumnDefault(str, str, DbValue),
+    InsertRowIfMissing(str, str, std.BTreeMap<str, DbValue>),
+}
+
+/// A versioned migration step.
+pub struct Migration {
+    pub version: u32,
+    pub name: str,
+    pub ops: Vec<MigrationOp>,
+}
+
+/// Outcome returned by `db_migrate`.
+@derive(Copy, Eq)
+pub enum MigrationOutcome {
+    Success,
+    AlreadyAtLatest,
+    DatabaseTooNew,
+}
+
+/// Returns the recorded schema version for `store`, if any.
+pub fn db_schema_version(db: Database, store: str) -> Option<u32> {
+    db.schema_versions.get_cloned(store)
+}
+
+priv fn apply_migration_op(mut db: Database, op: MigrationOp) fails { DbError } {
+    match op {
+        .CreateTable(tname) => {
+            db_create_table_if_missing(mut db, tname)
+        },
+        .DropTable(tname) => {
+            db_drop_table(mut db, tname)?
+        },
+        .AddColumnDefault(tname, col, default_val) => {
+            match db.tables.get_cloned(tname) {
+                .Some(tbl) => {
+                    let ks = tbl.rows.keys_cloned()
+                    for i in 0u64..ks.len() {
+                        let k = ks[i].clone()
+                        match tbl.rows.get_cloned(k) {
+                            .Some(row) => {
+                                if !row.fields.contains(col) {
+                                    row.fields.insert(col.clone(), default_val.clone())
+                                    tbl.rows.insert(k, move row)
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                    db.tables.insert(tname.clone(), move tbl)
+                },
+                .None => fail DbError { message: "migration AddColumnDefault: table '$tname' not found" },
+            }
+        },
+        .InsertRowIfMissing(tname, key, fields) => {
+            match db.tables.get_cloned(tname) {
+                .Some(tbl) => {
+                    if !tbl.rows.contains(key) {
+                        let row = Row { key: key.clone(), fields: fields.clone() }
+                        tbl.rows.insert(key.clone(), move row)
+                    }
+                    db.tables.insert(tname.clone(), move tbl)
+                },
+                .None => fail DbError { message: "migration InsertRowIfMissing: table '$tname' not found" },
+            }
+        },
+    }
+}
+
+/// Runs all pending schema migrations for `store` atomically (idempotent; rolls back on error).
+pub fn db_migrate(mut db: Database, store: str, migrations: [Migration]) -> MigrationOutcome fails { DbError } {
+    if migrations.len() == 0u64 {
+        return MigrationOutcome.AlreadyAtLatest
+    }
+    let max_ver = 0u32
+    for i in 0u64..migrations.len() {
+        if migrations[i].version > max_ver {
+            max_ver = migrations[i].version
+        }
+    }
+    let current = match db.schema_versions.get_cloned(store) {
+        .Some(v) => v,
+        .None => 0u32,
+    }
+    if current > max_ver {
+        return MigrationOutcome.DatabaseTooNew
+    }
+    if current == max_ver {
+        return MigrationOutcome.AlreadyAtLatest
+    }
+    // Collect pending indices sorted by version ascending
+    let pending: Vec<u64> = Vec.new()
+    for i in 0u64..migrations.len() {
+        if migrations[i].version > current {
+            pending.push(i)
+        }
+    }
+    // Simple insertion sort on pending indices by migration version
+    for i in 1u64..pending.len() {
+        let key_idx = pending[i]
+        let key_ver = migrations[key_idx].version
+        let j = i
+        while j > 0u64 && migrations[pending[j - 1u64]].version > key_ver {
+            pending[j] = pending[j - 1u64]
+            j -= 1u64
+        }
+        pending[j] = key_idx
+    }
+
+    db_begin_tx(mut db)?
+    let last_ver = current
+    let err_opt: Option<DbError> = Option.None
+    for pi in 0u64..pending.len() {
+        let m = migrations[pending[pi]]
+        let ops = m.ops.clone()
+        for oi in 0u64..ops.len() {
+            let step_err: Option<DbError> = try {
+                apply_migration_op(mut db, ops[oi])?
+                Option.None
+            } catch {
+                e => Option.Some(e),
+            }
+            if step_err.is_some() {
+                err_opt = move step_err
+                break
+            }
+        }
+        if err_opt.is_some() {
+            break
+        }
+        last_ver = m.version
+    }
+    match err_opt {
+        .Some(e) => {
+            db_rollback_tx(mut db)?
+            fail e
+        },
+        .None => {
+            db.schema_versions.insert(store.clone(), last_ver)
+            db_commit_tx(mut db)?
+            MigrationOutcome.Success
+        },
+    }
+}
+
+// --- IndexedDB store ---
+
+/// IndexedDB-compatible key range specification.
+pub enum KeyRange {
+    All,
+    Only(str),
+    LowerBound(str, bool),
+    UpperBound(str, bool),
+    Bound(str, str, bool, bool),
+}
+
+priv fn key_matches_range(k: str, range: KeyRange) -> bool {
+    match range {
+        .All => true,
+        .Only(target) => k == target,
+        .LowerBound(lo, lo_open) => if lo_open { k > lo } else { k >= lo },
+        .UpperBound(hi, hi_open) => if hi_open { k < hi } else { k <= hi },
+        .Bound(lo, hi, lo_open, hi_open) => {
+            let ok_lo = if lo_open { k > lo } else { k >= lo }
+            let ok_hi = if hi_open { k < hi } else { k <= hi }
+            ok_lo && ok_hi
+        },
+    }
+}
+
+/// An IndexedDB object store with optional key path and auto-increment counter.
+pub struct ObjectStore {
+    pub name: str,
+    pub key_path: str,
+    pub auto_increment: bool,
+    pub next_id: u64,
+    pub records: std.BTreeMap<str, std.BTreeMap<str, DbValue>>,
+}
+
+/// An IndexedDB database with transactional object stores.
+pub struct IndexedDb {
+    pub name: str,
+    pub version: u64,
+    pub stores: std.BTreeMap<str, ObjectStore>,
+    pub in_tx: bool,
+    pub tx_backup: Option<std.BTreeMap<str, ObjectStore>>,
+}
+
+/// Creates a new `IndexedDb`.
+pub fn idb_new(name: str, version: u64) -> IndexedDb {
+    IndexedDb {
+        name: name.clone(),
+        version: version,
+        stores: std.BTreeMap.new(),
+        in_tx: false,
+        tx_backup: Option.None,
+    }
+}
+
+/// Creates an object store inside `idb`.
+pub fn idb_create_store(mut idb: IndexedDb, name: str, key_path: str, auto_increment: bool) fails { DbError } {
+    if idb.stores.contains(name) {
+        fail DbError { message: "object store '$name' already exists" }
+    }
+    let st = ObjectStore {
+        name: name.clone(),
+        key_path: key_path.clone(),
+        auto_increment: auto_increment,
+        next_id: 1u64,
+        records: std.BTreeMap.new(),
+    }
+    idb.stores.insert(name.clone(), move st)
+}
+
+/// Deletes an object store from `idb`.
+pub fn idb_delete_store(mut idb: IndexedDb, name: str) fails { DbError } {
+    match idb.stores.remove(name) {
+        .Some(_) => (),
+        .None => fail DbError { message: "object store '$name' not found" },
+    }
+}
+
+/// Begins a transaction on `idb`.
+pub fn idb_begin_tx(mut idb: IndexedDb) fails { DbError } {
+    if idb.in_tx {
+        fail DbError { message: "IndexedDB transaction already active" }
+    }
+    idb.tx_backup = Option.Some(idb.stores.clone())
+    idb.in_tx = true
+}
+
+/// Commits the active IndexedDB transaction.
+pub fn idb_commit_tx(mut idb: IndexedDb) fails { DbError } {
+    if !idb.in_tx {
+        fail DbError { message: "no active IndexedDB transaction" }
+    }
+    idb.tx_backup = Option.None
+    idb.in_tx = false
+}
+
+/// Rolls back the active IndexedDB transaction.
+pub fn idb_rollback_tx(mut idb: IndexedDb) fails { DbError } {
+    if !idb.in_tx {
+        fail DbError { message: "no active IndexedDB transaction" }
+    }
+    match idb.tx_backup.clone() {
+        .Some(backup) => idb.stores = move backup,
+        .None => (),
+    }
+    idb.tx_backup = Option.None
+    idb.in_tx = false
+}
+
+/// Stores a record in `store_name`, deriving the key from `explicit_key`, `key_path`, or `auto_increment`.
+pub fn idb_put(
+    mut idb: IndexedDb,
+    store_name: str,
+    explicit_key: Option<str>,
+    move record: std.BTreeMap<str, DbValue>,
+) -> str fails { DbError } {
+    match idb.stores.get_cloned(store_name) {
+        .Some(st) => {
+            let key = match explicit_key {
+                .Some(k) => k.clone(),
+                .None => {
+                    if st.key_path.len() > 0u64 {
+                        match record.get_cloned(st.key_path) {
+                            .Some(v) => match db_value_to_key(v) {
+                                .Some(k) => k.clone(),
+                                .None => fail DbError { message: "key_path value is not a valid key" },
+                            },
+                            .None => {
+                                if st.auto_increment {
+                                    let k = "${st.next_id}"
+                                    st.next_id += 1u64
+                                    k
+                                } else {
+                                    fail DbError { message: "missing key at key_path '${st.key_path}'" }
+                                }
+                            },
+                        }
+                    } else if st.auto_increment {
+                        let k = "${st.next_id}"
+                        st.next_id += 1u64
+                        k
+                    } else {
+                        fail DbError { message: "explicit key required when store has no key_path" }
+                    }
+                },
+            }
+            let ret_key = key.clone()
+            st.records.insert(move key, move record)
+            idb.stores.insert(store_name.clone(), move st)
+            ret_key
+        },
+        .None => fail DbError { message: "object store '$store_name' not found" },
+    }
+}
+
+/// Gets a record by key from `store_name`.
+pub fn idb_get(idb: IndexedDb, store_name: str, key: str) -> Option<std.BTreeMap<str, DbValue>> fails { DbError } {
+    match idb.stores.get_cloned(store_name) {
+        .Some(st) => st.records.get_cloned(key),
+        .None => fail DbError { message: "object store '$store_name' not found" },
+    }
+}
+
+/// Deletes a record by key from `store_name`.
+pub fn idb_delete(mut idb: IndexedDb, store_name: str, key: str) -> bool fails { DbError } {
+    match idb.stores.get_cloned(store_name) {
+        .Some(st) => {
+            let removed = st.records.remove(key).is_some()
+            idb.stores.insert(store_name.clone(), move st)
+            removed
+        },
+        .None => fail DbError { message: "object store '$store_name' not found" },
+    }
+}
+
+/// Counts records in `store_name`.
+pub fn idb_count(idb: IndexedDb, store_name: str) -> u64 fails { DbError } {
+    match idb.stores.get_cloned(store_name) {
+        .Some(st) => st.records.len(),
+        .None => fail DbError { message: "object store '$store_name' not found" },
+    }
+}
+
+/// Returns `(key, record)` pairs matching `range`, ordered by key ascending.
+pub fn idb_query_range(
+    idb: IndexedDb,
+    store_name: str,
+    range: KeyRange,
+) -> Vec<(str, std.BTreeMap<str, DbValue>)> fails { DbError } {
+    match idb.stores.get_cloned(store_name) {
+        .Some(st) => {
+            let out: Vec<(str, std.BTreeMap<str, DbValue>)> = Vec.new()
+            let ks = st.records.keys_cloned()
+            for i in 0u64..ks.len() {
+                let k = ks[i].clone()
+                if key_matches_range(k, range) {
+                    match st.records.get_cloned(k) {
+                        .Some(rec) => out.push((k, move rec)),
+                        .None => (),
+                    }
+                }
+            }
+            out
+        },
+        .None => fail DbError { message: "object store '$store_name' not found" },
+    }
+}
+
+// --- RFC 6265 CookieJar ---
+
+/// Cookie SameSite attribute.
+@derive(Copy, Eq)
+pub enum SameSite {
+    None,
+    Lax,
+    Strict,
+}
+
+/// Request context for matching cookies.
+pub struct CookieRequest {
+    pub host: str,
+    pub path: str,
+    pub secure: bool,
+    pub cross_site: bool,
+    pub now_secs: i64,
+}
+
+/// Stored HTTP cookie (RFC 6265).
+pub struct Cookie {
+    pub name: str,
+    pub value: str,
+    pub domain: str,
+    pub path: str,
+    pub secure: bool,
+    pub http_only: bool,
+    pub host_only: bool,
+    pub same_site: SameSite,
+    pub max_age: Option<i64>,
+    pub created_at: i64,
+    pub expires_at: Option<i64>,
+}
+
+/// In-memory RFC 6265 cookie jar.
+pub struct CookieJar {
+    pub cookies: Vec<Cookie>,
+}
+
+/// Creates an empty `CookieJar`.
+pub fn cookie_jar_new() -> CookieJar {
+    CookieJar { cookies: Vec.new() }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn trim_ascii_str(s: str) -> str {
+    let n = s.len()
+    let start = 0u64
+    while start < n && (s.byte(start) == 32u8 || s.byte(start) == 9u8) {
+        start += 1u64
+    }
+    let end = n
+    while end > start && (s.byte(end - 1u64) == 32u8 || s.byte(end - 1u64) == 9u8) {
+        end -= 1u64
+    }
+    let out = std.bytes.Bytes.new()
+    for i in start..end {
+        out.push_byte(s.byte(i))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn split_byte(s: str, delim: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == delim {
+            out.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur.clear()
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    out.push(std.text.from_utf8_lossy(cur.view_of()))
+    out
+}
+
+priv fn split_once_byte(s: str, delim: u8) -> Option<(str, str)> {
+    for i in 0u64..s.len() {
+        if s.byte(i) == delim {
+            let left = std.bytes.Bytes.new()
+            for j in 0u64..i {
+                left.push_byte(s.byte(j))
+            }
+            let right = std.bytes.Bytes.new()
+            for j in (i + 1u64)..s.len() {
+                right.push_byte(s.byte(j))
+            }
+            return Option.Some((
+                std.text.from_utf8_lossy(left.view_of()),
+                std.text.from_utf8_lossy(right.view_of()),
+            ))
+        }
+    }
+    Option.None
+}
+
+priv fn parse_i64_strict(s: str) -> Option<i64> {
+    let t = trim_ascii_str(s)
+    if t.len() == 0u64 {
+        return Option.None
+    }
+    let neg = false
+    let start = 0u64
+    if t.byte(0u64) == 45u8 {
+        neg = true
+        start = 1u64
+    } else if t.byte(0u64) == 43u8 {
+        start = 1u64
+    }
+    if start >= t.len() {
+        return Option.None
+    }
+    let acc = 0i64
+    for i in start..t.len() {
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return Option.None
+        }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+    }
+    if neg { Option.Some(-acc) } else { Option.Some(acc) }
+}
+
+priv fn default_cookie_path(request_path: str) -> str {
+    if request_path.len() == 0u64 || request_path.byte(0u64) != 47u8 {
+        return "/"
+    }
+    let last_slash = 0u64
+    for i in 0u64..request_path.len() {
+        if request_path.byte(i) == 47u8 {
+            last_slash = i
+        }
+    }
+    if last_slash == 0u64 {
+        return "/"
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..last_slash {
+        out.push_byte(request_path.byte(i))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_ipv4_literal(host: str) -> bool {
+    if host.len() == 0u64 {
+        return false
+    }
+    let parts = split_byte(host, 46u8)
+    if parts.len() != 4u64 {
+        return false
+    }
+    for i in 0u64..4u64 {
+        let p = parts[i]
+        if p.len() == 0u64 {
+            return false
+        }
+        for j in 0u64..p.len() {
+            let b = p.byte(j)
+            if b < 48u8 || b > 57u8 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn str_ends_with(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() {
+        return false
+    }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if s.byte(off + i) != suffix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_starts_with(s: str, prefix: str) -> bool {
+    if prefix.len() > s.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// RFC 6265 §5.1.3 domain match.
+pub fn domain_matches(request_host: str, cookie_domain: str) -> bool {
+    let rh = ascii_lower_str(request_host)
+    let cd = ascii_lower_str(cookie_domain)
+    if rh == cd {
+        return true
+    }
+    if is_ipv4_literal(rh) {
+        return false
+    }
+    if str_ends_with(rh, cd) && rh.len() > cd.len() {
+        return rh.byte(rh.len() - cd.len() - 1u64) == 46u8
+    }
+    false
+}
+
+/// RFC 6265 §5.1.4 path match.
+pub fn path_matches(request_path: str, cookie_path: str) -> bool {
+    if request_path == cookie_path {
+        return true
+    }
+    if str_starts_with(request_path, cookie_path) {
+        if cookie_path.len() > 0u64 && cookie_path.byte(cookie_path.len() - 1u64) == 47u8 {
+            return true
+        }
+        if request_path.len() > cookie_path.len() && request_path.byte(cookie_path.len()) == 47u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Parses a `Set-Cookie` header value per RFC 6265 §5.2.
+pub fn parse_set_cookie(header: str, request_host: str, request_path: str, now_secs: i64) -> Cookie fails { DbError } {
+    let parts = split_byte(header, 59u8)
+    if parts.len() == 0u64 {
+        fail DbError { message: "empty Set-Cookie header" }
+    }
+    let name_val = parts[0u64]
+    let (raw_name, raw_val) = match split_once_byte(name_val, 61u8) {
+        .Some(pair) => pair,
+        .None => fail DbError { message: "Set-Cookie missing '=' separator" },
+    }
+    let name = trim_ascii_str(raw_name)
+    let value = trim_ascii_str(raw_val)
+    if name.len() == 0u64 {
+        fail DbError { message: "Set-Cookie has empty name" }
+    }
+    let req_host_l = ascii_lower_str(request_host)
+    let domain = req_host_l.clone()
+    let host_only = true
+    let path = default_cookie_path(request_path)
+    let secure = false
+    let http_only = false
+    let same_site = SameSite.Lax
+    let max_age: Option<i64> = Option.None
+    let expires_at: Option<i64> = Option.None
+
+    for i in 1u64..parts.len() {
+        let attr = trim_ascii_str(parts[i])
+        if attr.len() == 0u64 {
+            continue
+        }
+        match split_once_byte(attr, 61u8) {
+            .Some((ak, av)) => {
+                let k = ascii_lower_str(trim_ascii_str(ak))
+                let v = trim_ascii_str(av)
+                if k == "domain" {
+                    if v.len() > 0u64 {
+                        let d = if v.byte(0u64) == 46u8 {
+                            let out = std.bytes.Bytes.new()
+                            for j in 1u64..v.len() {
+                                out.push_byte(v.byte(j))
+                            }
+                            ascii_lower_str(std.text.from_utf8_lossy(out.view_of()))
+                        } else {
+                            ascii_lower_str(v)
+                        }
+                        if !domain_matches(req_host_l, d) {
+                            fail DbError { message: "Set-Cookie Domain '$d' rejected for host '$req_host_l'" }
+                        }
+                        domain = move d
+                        host_only = false
+                    }
+                } else if k == "path" {
+                    if v.len() > 0u64 && v.byte(0u64) == 47u8 {
+                        path = move v
+                    }
+                } else if k == "max-age" {
+                    match parse_i64_strict(v) {
+                        .Some(secs) => {
+                            max_age = Option.Some(secs)
+                            expires_at = Option.Some(now_secs + secs)
+                        },
+                        .None => (),
+                    }
+                } else if k == "samesite" {
+                    let sl = ascii_lower_str(v)
+                    if sl == "strict" {
+                        same_site = SameSite.Strict
+                    } else if sl == "lax" {
+                        same_site = SameSite.Lax
+                    } else if sl == "none" {
+                        same_site = SameSite.None
+                    }
+                }
+            },
+            .None => {
+                let k = ascii_lower_str(attr)
+                if k == "secure" {
+                    secure = true
+                } else if k == "httponly" {
+                    http_only = true
+                }
+            },
+        }
+    }
+
+    Cookie {
+        name: name,
+        value: value,
+        domain: domain,
+        path: path,
+        secure: secure,
+        http_only: http_only,
+        host_only: host_only,
+        same_site: same_site,
+        max_age: max_age,
+        created_at: now_secs,
+        expires_at: expires_at,
+    }
+}
+
+priv fn cookie_is_expired(c: Cookie, now_secs: i64) -> bool {
+    match c.max_age {
+        .Some(ma) => if ma <= 0i64 { return true },
+        .None => (),
+    }
+    match c.expires_at {
+        .Some(exp) => now_secs >= exp,
+        .None => false,
+    }
+}
+
+/// Inserts, replaces, or deletes (if expired / Max-Age <= 0) a cookie in `jar`.
+pub fn cookie_jar_store(mut jar: CookieJar, cookie: Cookie, now_secs: i64) {
+    let idx: Option<u64> = Option.None
+    for i in 0u64..jar.cookies.len() {
+        let cur = jar.cookies[i]
+        if cur.name == cookie.name && cur.domain == cookie.domain && cur.path == cookie.path {
+            idx = Option.Some(i)
+            break
+        }
+    }
+    if cookie_is_expired(cookie, now_secs) {
+        match idx {
+            .Some(rem_i) => {
+                let kept: Vec<Cookie> = Vec.new()
+                for j in 0u64..jar.cookies.len() {
+                    if j != rem_i {
+                        kept.push(jar.cookies[j].clone())
+                    }
+                }
+                jar.cookies = move kept
+            },
+            .None => (),
+        }
+        return
+    }
+    match idx {
+        .Some(i) => jar.cookies[i] = cookie.clone(),
+        .None => jar.cookies.push(cookie.clone()),
+    }
+}
+
+/// Parses and stores a `Set-Cookie` header into `jar`.
+pub fn cookie_jar_store_header(
+    mut jar: CookieJar,
+    header: str,
+    request_host: str,
+    request_path: str,
+    now_secs: i64,
+) fails { DbError } {
+    let c = parse_set_cookie(header, request_host, request_path, now_secs)?
+    cookie_jar_store(mut jar, c, now_secs)
+}
+
+/// Returns cookies matching `req` per RFC 6265 §5.4 (domain, path, Secure, SameSite, expiry).
+pub fn cookie_jar_matching(jar: CookieJar, req: CookieRequest) -> Vec<Cookie> {
+    let out: Vec<Cookie> = Vec.new()
+    let rh = ascii_lower_str(req.host)
+    for i in 0u64..jar.cookies.len() {
+        let c = jar.cookies[i]
+        if cookie_is_expired(c, req.now_secs) {
+            continue
+        }
+        let dom_ok = if c.host_only { rh == c.domain } else { domain_matches(rh, c.domain) }
+        if !dom_ok {
+            continue
+        }
+        if !path_matches(req.path, c.path) {
+            continue
+        }
+        if c.secure && !req.secure {
+            continue
+        }
+        if req.cross_site && c.same_site == SameSite.Strict {
+            continue
+        }
+        if req.cross_site && c.same_site == SameSite.Lax {
+            continue
+        }
+        out.push(c.clone())
+    }
+    out
+}
+
+/// Serializes matching cookies into a `Cookie:` header value (`a=1; b=2`).
+pub fn cookie_jar_header(jar: CookieJar, req: CookieRequest) -> str {
+    let matched = cookie_jar_matching(jar, req)
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..matched.len() {
+        if i > 0u64 {
+            out.push_str("; ")
+        }
+        out.push_str(matched[i].name)
+        out.push_byte(61u8)
+        out.push_str(matched[i].value)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Purges expired cookies from `jar`, returning the number removed.
+pub fn cookie_jar_purge_expired(mut jar: CookieJar, now_secs: i64) -> u64 {
+    let kept: Vec<Cookie> = Vec.new()
+    let removed = 0u64
+    for i in 0u64..jar.cookies.len() {
+        let c = jar.cookies[i]
+        if cookie_is_expired(c, now_secs) {
+            removed += 1u64
+        } else {
+            kept.push(c.clone())
+        }
+    }
+    jar.cookies = move kept
+    removed
+}
+
+// --- WebStorage (localStorage / sessionStorage) with quota & JSON snapshots ---
+
+/// Quota-enforced key/value storage (`localStorage` / `sessionStorage`).
+pub struct WebStorage {
+    pub name: str,
+    pub quota_bytes: u64,
+    pub used_bytes: u64,
+    pub entries: std.BTreeMap<str, str>,
+}
+
+/// Creates a new `WebStorage` with the given byte quota.
+pub fn storage_new(name: str, quota_bytes: u64) -> WebStorage {
+    WebStorage {
+        name: name.clone(),
+        quota_bytes: quota_bytes,
+        used_bytes: 0u64,
+        entries: std.BTreeMap.new(),
+    }
+}
+
+/// Sets an item in `s`, enforcing `quota_bytes`.
+pub fn storage_set_item(mut s: WebStorage, key: str, value: str) fails { DbError } {
+    let old_cost = match s.entries.get_cloned(key) {
+        .Some(old_val) => key.len() + old_val.len(),
+        .None => 0u64,
+    }
+    let new_cost = key.len() + value.len()
+    let next_used = s.used_bytes - old_cost + new_cost
+    if next_used > s.quota_bytes {
+        fail DbError { message: "QuotaExceededError: storage quota exceeded" }
+    }
+    s.used_bytes = next_used
+    s.entries.insert(key.clone(), value.clone())
+}
+
+/// Retrieves an item by key.
+pub fn storage_get_item(s: WebStorage, key: str) -> Option<str> {
+    s.entries.get_cloned(key)
+}
+
+/// Removes an item by key, freeing its quota bytes.
+pub fn storage_remove_item(mut s: WebStorage, key: str) -> Option<str> {
+    let removed = s.entries.remove(key)
+    match removed.clone() {
+        .Some(old_val) => {
+            s.used_bytes -= key.len() + old_val.len()
+        },
+        .None => (),
+    }
+    removed
+}
+
+/// Clears all items.
+pub fn storage_clear(mut s: WebStorage) {
+    s.entries.clear()
+    s.used_bytes = 0u64
+}
+
+/// Returns the number of stored entries.
+pub fn storage_len(s: WebStorage) -> u64 {
+    s.entries.len()
+}
+
+/// Returns the key at sorted index `index`.
+pub fn storage_key(s: WebStorage, index: u64) -> Option<str> {
+    let ks = s.entries.keys_cloned()
+    if index >= ks.len() {
+        Option.None
+    } else {
+        Option.Some(ks[index].clone())
+    }
+}
+
+priv fn json_escape_into(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte(34u8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2u64, std.enc.Case.Lower)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+/// Serializes `WebStorage` entries as a JSON object string.
+pub fn storage_to_json(s: WebStorage) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let ks = s.entries.keys_cloned()
+    for i in 0u64..ks.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        let k = ks[i]
+        json_escape_into(k, mut out)
+        out.push_byte(58u8)
+        let v = match s.entries.get_cloned(k) {
+            .Some(val) => val,
+            .None => "",
+        }
+        json_escape_into(v, mut out)
+    }
+    out.push_byte(125u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn skip_json_ws(s: str, start: u64) -> u64 {
+    let pos = start
+    while pos < s.len() {
+        let b = s.byte(pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            pos += 1u64
+        } else {
+            break
+        }
+    }
+    pos
+}
+
+priv fn parse_hex4(s: str, pos: u64) -> Option<u32> {
+    if pos + 4u64 > s.len() {
+        return Option.None
+    }
+    let val = 0u32
+    for i in 0u64..4u64 {
+        let b = s.byte(pos + i)
+        let d = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u32()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u32()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u32()
+        } else {
+            return Option.None
+        }
+        val = (val << 4u32) | d
+    }
+    Option.Some(val)
+}
+
+priv fn parse_json_string(s: str, start: u64) -> (str, u64) fails { DbError } {
+    if start >= s.len() || s.byte(start) != 34u8 {
+        fail DbError { message: "expected JSON string opening quote" }
+    }
+    let pos = start + 1u64
+    let out = std.bytes.Bytes.new()
+    while pos < s.len() {
+        let b = s.byte(pos)
+        if b == 34u8 {
+            return (std.text.from_utf8_lossy(out.view_of()), pos + 1u64)
+        }
+        if b == 92u8 {
+            pos += 1u64
+            if pos >= s.len() {
+                fail DbError { message: "unterminated JSON escape" }
+            }
+            let esc = s.byte(pos)
+            if esc == 34u8 {
+                out.push_byte(34u8)
+                pos += 1u64
+            } else if esc == 92u8 {
+                out.push_byte(92u8)
+                pos += 1u64
+            } else if esc == 47u8 {
+                out.push_byte(47u8)
+                pos += 1u64
+            } else if esc == 110u8 {
+                out.push_byte(10u8)
+                pos += 1u64
+            } else if esc == 114u8 {
+                out.push_byte(13u8)
+                pos += 1u64
+            } else if esc == 116u8 {
+                out.push_byte(9u8)
+                pos += 1u64
+            } else if esc == 98u8 {
+                out.push_byte(8u8)
+                pos += 1u64
+            } else if esc == 102u8 {
+                out.push_byte(12u8)
+                pos += 1u64
+            } else if esc == 117u8 {
+                match parse_hex4(s, pos + 1u64) {
+                    .Some(cp) => {
+                        if cp < 0x80u32 {
+                            out.push_byte(cp.to_u8())
+                        } else if cp < 0x800u32 {
+                            out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+                            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                        } else {
+                            out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+                            out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                        }
+                        pos += 5u64
+                    },
+                    .None => fail DbError { message: "invalid \\uXXXX JSON escape" },
+                }
+            } else {
+                fail DbError { message: "unknown JSON escape character" }
+            }
+        } else {
+            out.push_byte(b)
+            pos += 1u64
+        }
+    }
+    fail DbError { message: "unterminated JSON string" }
+}
+
+/// Restores a `WebStorage` from a JSON object snapshot, enforcing `quota_bytes`.
+pub fn storage_from_json(name: str, quota_bytes: u64, json: str) -> WebStorage fails { DbError } {
+    let st = storage_new(name, quota_bytes)
+    let pos = skip_json_ws(json, 0u64)
+    if pos >= json.len() || json.byte(pos) != 123u8 {
+        fail DbError { message: "expected JSON object '{'" }
+    }
+    pos = skip_json_ws(json, pos + 1u64)
+    if pos < json.len() && json.byte(pos) == 125u8 {
+        pos = skip_json_ws(json, pos + 1u64)
+        if pos != json.len() {
+            fail DbError { message: "trailing data after JSON object" }
+        }
+        return st
+    }
+    while true {
+        let (k, next_pos) = parse_json_string(json, pos)?
+        pos = skip_json_ws(json, next_pos)
+        if pos >= json.len() || json.byte(pos) != 58u8 {
+            fail DbError { message: "expected ':' after JSON key" }
+        }
+        pos = skip_json_ws(json, pos + 1u64)
+        let (v, after_val) = parse_json_string(json, pos)?
+        storage_set_item(mut st, k, v)?
+        pos = skip_json_ws(json, after_val)
+        if pos >= json.len() {
+            fail DbError { message: "unterminated JSON object" }
+        }
+        let delim = json.byte(pos)
+        if delim == 125u8 {
+            pos = skip_json_ws(json, pos + 1u64)
+            if pos != json.len() {
+                fail DbError { message: "trailing data after JSON object" }
+            }
+            return st
+        } else if delim == 44u8 {
+            pos = skip_json_ws(json, pos + 1u64)
+        } else {
+            fail DbError { message: "expected ',' or '}' in JSON object" }
+        }
+    }
+    st
+}

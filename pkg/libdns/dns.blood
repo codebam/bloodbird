@@ -1,0 +1,699 @@
+/// RFC 1035 DNS wire protocol, pointer decompression, TTL cache, and RFC 8484 DoH request builder (port of Ladybird LibDNS).
+namespace libdns;
+
+/// Error returned by DNS wire parsing, encoding, or DoH operations.
+pub struct DnsError {
+    pub message: str,
+}
+
+/// Package version.
+pub fn version() -> str {
+    "0.1.0"
+}
+
+/// DNS record type (RFC 1035 / RFC 2782 / RFC 3596).
+@derive(Copy, Eq)
+pub enum RecordType {
+    A,
+    NS,
+    CNAME,
+    MX,
+    TXT,
+    AAAA,
+    SRV,
+    Unknown(u16),
+}
+
+/// Converts a `RecordType` to its wire code.
+pub fn record_type_code(rt: RecordType) -> u16 {
+    match rt {
+        .A => 1u16,
+        .NS => 2u16,
+        .CNAME => 5u16,
+        .MX => 15u16,
+        .TXT => 16u16,
+        .AAAA => 28u16,
+        .SRV => 33u16,
+        .Unknown(c) => c,
+    }
+}
+
+/// Converts a wire code to `RecordType`.
+pub fn record_type_from_code(code: u16) -> RecordType {
+    if code == 1u16 { RecordType.A }
+    else if code == 2u16 { RecordType.NS }
+    else if code == 5u16 { RecordType.CNAME }
+    else if code == 15u16 { RecordType.MX }
+    else if code == 16u16 { RecordType.TXT }
+    else if code == 28u16 { RecordType.AAAA }
+    else if code == 33u16 { RecordType.SRV }
+    else { RecordType.Unknown(code) }
+}
+
+/// DNS class.
+@derive(Copy, Eq)
+pub enum DnsClass {
+    IN,
+    CS,
+    CH,
+    HS,
+    ANY,
+    Unknown(u16),
+}
+
+/// Converts a `DnsClass` to its wire code.
+pub fn dns_class_code(c: DnsClass) -> u16 {
+    match c {
+        .IN => 1u16,
+        .CS => 2u16,
+        .CH => 3u16,
+        .HS => 4u16,
+        .ANY => 255u16,
+        .Unknown(k) => k,
+    }
+}
+
+/// Converts a wire code to `DnsClass`.
+pub fn dns_class_from_code(code: u16) -> DnsClass {
+    if code == 1u16 { DnsClass.IN }
+    else if code == 2u16 { DnsClass.CS }
+    else if code == 3u16 { DnsClass.CH }
+    else if code == 4u16 { DnsClass.HS }
+    else if code == 255u16 { DnsClass.ANY }
+    else { DnsClass.Unknown(code) }
+}
+
+/// 12-byte RFC 1035 DNS header.
+@derive(Copy)
+pub struct DnsHeader {
+    pub id: u16,
+    pub qr: bool,
+    pub opcode: u8,
+    pub aa: bool,
+    pub tc: bool,
+    pub rd: bool,
+    pub ra: bool,
+    pub rcode: u8,
+    pub qdcount: u16,
+    pub ancount: u16,
+    pub nscount: u16,
+    pub arcount: u16,
+}
+
+/// DNS Question section entry.
+pub struct DnsQuestion {
+    pub name: str,
+    pub qtype: RecordType,
+    pub qclass: DnsClass,
+}
+
+/// MX record payload.
+pub struct MxData {
+    pub preference: u16,
+    pub exchange: str,
+}
+
+/// SRV record payload (RFC 2782).
+pub struct SrvData {
+    pub priority: u16,
+    pub weight: u16,
+    pub port: u16,
+    pub target: str,
+}
+
+/// Parsed DNS resource record RDATA.
+pub enum RData {
+    A([u8; 4]),
+    AAAA([u8; 16]),
+    CNAME(str),
+    NS(str),
+    TXT(Vec<str>),
+    MX(MxData),
+    SRV(SrvData),
+    Raw(Vec<u8>),
+}
+
+/// DNS Resource Record.
+pub struct ResourceRecord {
+    pub name: str,
+    pub rtype: RecordType,
+    pub rclass: DnsClass,
+    pub ttl: u32,
+    pub rdata: RData,
+}
+
+/// Full DNS wire packet.
+pub struct DnsPacket {
+    pub header: DnsHeader,
+    pub questions: Vec<DnsQuestion>,
+    pub answers: Vec<ResourceRecord>,
+    pub authorities: Vec<ResourceRecord>,
+    pub additionals: Vec<ResourceRecord>,
+}
+
+priv fn read_u16_be(data: [u8], off: u64) -> u16 {
+    (data[off].to_u16() << 8u16) | data[off + 1u64].to_u16()
+}
+
+priv fn read_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// --- Domain name encoding / compression decompression (RFC 1035 §3.1, §4.1.4) ---
+
+/// Encodes a domain name into RFC 1035 length-prefixed labels terminated by `0x00`.
+pub fn encode_name(name: str, mut out: Vec<u8>) fails { DnsError } {
+    if name.len() == 0u64 || name == "." {
+        out.push_byte(0u8)
+        return
+    }
+    let start_len = out.len()
+    let label = std.bytes.Bytes.new()
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        if b == 46u8 {
+            if label.len() == 0u64 {
+                fail DnsError { message: "empty DNS label in '$name'" }
+            }
+            if label.len() > 63u64 {
+                fail DnsError { message: "DNS label exceeds 63 bytes" }
+            }
+            out.push_byte(label.len().to_u8())
+            for j in 0u64..label.len() {
+                out.push_byte(label.byte(j))
+            }
+            label.clear()
+        } else {
+            label.push_byte(b)
+        }
+    }
+    if label.len() > 0u64 {
+        if label.len() > 63u64 {
+            fail DnsError { message: "DNS label exceeds 63 bytes" }
+        }
+        out.push_byte(label.len().to_u8())
+        for j in 0u64..label.len() {
+            out.push_byte(label.byte(j))
+        }
+    }
+    out.push_byte(0u8)
+    if (out.len() - start_len) > 255u64 {
+        fail DnsError { message: "encoded DNS name exceeds 255 bytes" }
+    }
+}
+
+/// Decodes a domain name starting at `offset`, resolving RFC 1035 §4.1.4 compression pointers with loop detection.
+pub fn decode_name(packet: [u8], offset: u64) -> (str, u64) fails { DnsError } {
+    let n = packet.len()
+    if offset >= n {
+        fail DnsError { message: "DNS name offset out of bounds" }
+    }
+    let pos = offset
+    let end_offset = 0u64
+    let jumped = false
+    let jumps = 0u64
+    let visited: Set<u64> = Set.new()
+    let out = std.bytes.Bytes.new()
+    let wire_bytes = 0u64
+
+    while true {
+        if pos >= n {
+            fail DnsError { message: "truncated DNS name" }
+        }
+        let len_b = packet[pos]
+        if len_b == 0u8 {
+            if !jumped {
+                end_offset = pos + 1u64
+            }
+            break
+        }
+        let kind = len_b & 0xC0u8
+        if kind == 0xC0u8 {
+            if pos + 1u64 >= n {
+                fail DnsError { message: "truncated DNS compression pointer" }
+            }
+            let ptr = ((len_b & 0x3Fu8).to_u64() << 8u64) | packet[pos + 1u64].to_u64()
+            if ptr >= n {
+                fail DnsError { message: "DNS compression pointer out of bounds" }
+            }
+            if visited.contains(ptr) || jumps >= 64u64 {
+                fail DnsError { message: "DNS compression pointer loop detected" }
+            }
+            let _ = visited.insert(ptr)
+            jumps += 1u64
+            if !jumped {
+                end_offset = pos + 2u64
+                jumped = true
+            }
+            pos = ptr
+        } else if kind == 0x00u8 {
+            let label_len = len_b.to_u64()
+            pos += 1u64
+            if pos + label_len > n {
+                fail DnsError { message: "truncated DNS label" }
+            }
+            wire_bytes += 1u64 + label_len
+            if wire_bytes > 255u64 {
+                fail DnsError { message: "decompressed DNS name exceeds 255 bytes" }
+            }
+            if out.len() > 0u64 {
+                out.push_byte(46u8)
+            }
+            for i in 0u64..label_len {
+                out.push_byte(packet[pos + i])
+            }
+            pos += label_len
+        } else {
+            fail DnsError { message: "invalid DNS label length prefix $len_b" }
+        }
+    }
+    (std.text.from_utf8_lossy(out.view_of()), end_offset)
+}
+
+// --- Packet builder / encoder / decoder ---
+
+/// Constructs a standard recursive DNS query packet.
+pub fn build_query(id: u16, name: str, qtype: RecordType) -> DnsPacket {
+    let qs: Vec<DnsQuestion> = Vec.new()
+    qs.push(DnsQuestion { name: name.clone(), qtype: qtype, qclass: DnsClass.IN })
+    DnsPacket {
+        header: DnsHeader {
+            id: id,
+            qr: false,
+            opcode: 0u8,
+            aa: false,
+            tc: false,
+            rd: true,
+            ra: false,
+            rcode: 0u8,
+            qdcount: 1u16,
+            ancount: 0u16,
+            nscount: 0u16,
+            arcount: 0u16,
+        },
+        questions: move qs,
+        answers: Vec.new(),
+        authorities: Vec.new(),
+        additionals: Vec.new(),
+    }
+}
+
+priv fn encode_rr(rr: ResourceRecord, mut out: Vec<u8>) fails { DnsError } {
+    encode_name(rr.name, mut out)?
+    out.push_u16_be(record_type_code(rr.rtype))
+    out.push_u16_be(dns_class_code(rr.rclass))
+    out.push_u32_be(rr.ttl)
+    let rdata: Vec<u8> = Vec.new()
+    match rr.rdata {
+        .A(addr) => {
+            for i in 0u64..4u64 { rdata.push_byte(addr[i]) }
+        },
+        .AAAA(addr) => {
+            for i in 0u64..16u64 { rdata.push_byte(addr[i]) }
+        },
+        .CNAME(target) => encode_name(target, mut rdata)?,
+        .NS(target) => encode_name(target, mut rdata)?,
+        .TXT(chunks) => {
+            for i in 0u64..chunks.len() {
+                let cb = std.bytes.of_str(chunks[i])
+                if cb.len() > 255u64 {
+                    fail DnsError { message: "TXT character-string exceeds 255 bytes" }
+                }
+                rdata.push_byte(cb.len().to_u8())
+                for j in 0u64..cb.len() { rdata.push_byte(cb[j]) }
+            }
+        },
+        .MX(mx) => {
+            rdata.push_u16_be(mx.preference)
+            encode_name(mx.exchange, mut rdata)?
+        },
+        .SRV(srv) => {
+            rdata.push_u16_be(srv.priority)
+            rdata.push_u16_be(srv.weight)
+            rdata.push_u16_be(srv.port)
+            encode_name(srv.target, mut rdata)?
+        },
+        .Raw(bytes) => {
+            for i in 0u64..bytes.len() { rdata.push_byte(bytes[i]) }
+        },
+    }
+    if rdata.len() > 65535u64 {
+        fail DnsError { message: "DNS RDATA exceeds 65535 bytes" }
+    }
+    out.push_u16_be(rdata.len().to_u16())
+    for i in 0u64..rdata.len() {
+        out.push_byte(rdata[i])
+    }
+}
+
+/// Encodes a `DnsPacket` to RFC 1035 wire bytes.
+pub fn encode_packet(packet: DnsPacket) -> Vec<u8> fails { DnsError } {
+    let out: Vec<u8> = Vec.new()
+    let h = packet.header
+    out.push_u16_be(h.id)
+    let flags = 0u16
+    if h.qr { flags = flags | 0x8000u16 }
+    flags = flags | ((h.opcode.to_u16() & 0x0Fu16) << 11u16)
+    if h.aa { flags = flags | 0x0400u16 }
+    if h.tc { flags = flags | 0x0200u16 }
+    if h.rd { flags = flags | 0x0100u16 }
+    if h.ra { flags = flags | 0x0080u16 }
+    flags = flags | (h.rcode.to_u16() & 0x0Fu16)
+    out.push_u16_be(flags)
+    out.push_u16_be(packet.questions.len().to_u16())
+    out.push_u16_be(packet.answers.len().to_u16())
+    out.push_u16_be(packet.authorities.len().to_u16())
+    out.push_u16_be(packet.additionals.len().to_u16())
+
+    for i in 0u64..packet.questions.len() {
+        let q = packet.questions[i]
+        encode_name(q.name, mut out)?
+        out.push_u16_be(record_type_code(q.qtype))
+        out.push_u16_be(dns_class_code(q.qclass))
+    }
+    for i in 0u64..packet.answers.len() {
+        encode_rr(packet.answers[i].clone(), mut out)?
+    }
+    for i in 0u64..packet.authorities.len() {
+        encode_rr(packet.authorities[i].clone(), mut out)?
+    }
+    for i in 0u64..packet.additionals.len() {
+        encode_rr(packet.additionals[i].clone(), mut out)?
+    }
+    out
+}
+
+priv fn decode_rr(data: [u8], offset: u64) -> (ResourceRecord, u64) fails { DnsError } {
+    let (name, pos) = decode_name(data, offset)?
+    if pos + 10u64 > data.len() {
+        fail DnsError { message: "truncated DNS resource record header" }
+    }
+    let rtype = record_type_from_code(read_u16_be(data, pos))
+    let rclass = dns_class_from_code(read_u16_be(data, pos + 2u64))
+    let ttl = read_u32_be(data, pos + 4u64)
+    let rdlen = read_u16_be(data, pos + 8u64).to_u64()
+    let rstart = pos + 10u64
+    let rend = rstart + rdlen
+    if rend > data.len() {
+        fail DnsError { message: "truncated DNS resource record RDATA" }
+    }
+    let rdata = match rtype {
+        .A => {
+            if rdlen != 4u64 { fail DnsError { message: "A record length must be 4" } }
+            let ip: [u8; 4] = [data[rstart], data[rstart + 1u64], data[rstart + 2u64], data[rstart + 3u64]]
+            RData.A(ip)
+        },
+        .AAAA => {
+            if rdlen != 16u64 { fail DnsError { message: "AAAA record length must be 16" } }
+            let ip6: [u8; 16] = [0u8; 16]
+            for i in 0u64..16u64 { ip6[i] = data[rstart + i] }
+            RData.AAAA(ip6)
+        },
+        .CNAME => {
+            let (target, _) = decode_name(data, rstart)?
+            RData.CNAME(move target)
+        },
+        .NS => {
+            let (target, _) = decode_name(data, rstart)?
+            RData.NS(move target)
+        },
+        .TXT => {
+            let chunks: Vec<str> = Vec.new()
+            let tp = rstart
+            while tp < rend {
+                let clen = data[tp].to_u64()
+                tp += 1u64
+                if tp + clen > rend {
+                    fail DnsError { message: "truncated TXT character-string" }
+                }
+                let cb = std.bytes.Bytes.new()
+                for i in 0u64..clen { cb.push_byte(data[tp + i]) }
+                chunks.push(std.text.from_utf8_lossy(cb.view_of()))
+                tp += clen
+            }
+            RData.TXT(move chunks)
+        },
+        .MX => {
+            if rdlen < 3u64 { fail DnsError { message: "MX record too short" } }
+            let pref = read_u16_be(data, rstart)
+            let (exch, _) = decode_name(data, rstart + 2u64)?
+            RData.MX(MxData { preference: pref, exchange: move exch })
+        },
+        .SRV => {
+            if rdlen < 7u64 { fail DnsError { message: "SRV record too short" } }
+            let prio = read_u16_be(data, rstart)
+            let weight = read_u16_be(data, rstart + 2u64)
+            let port = read_u16_be(data, rstart + 4u64)
+            let (target, _) = decode_name(data, rstart + 6u64)?
+            RData.SRV(SrvData { priority: prio, weight: weight, port: port, target: move target })
+        },
+        .Unknown(_) => {
+            let raw: Vec<u8> = Vec.new()
+            for i in rstart..rend { raw.push_byte(data[i]) }
+            RData.Raw(move raw)
+        },
+    }
+    let rr = ResourceRecord {
+        name: name,
+        rtype: rtype,
+        rclass: rclass,
+        ttl: ttl,
+        rdata: move rdata,
+    }
+    (move rr, rend)
+}
+
+/// Decodes a `DnsPacket` from RFC 1035 wire bytes.
+pub fn decode_packet(data: [u8]) -> DnsPacket fails { DnsError } {
+    if data.len() < 12u64 {
+        fail DnsError { message: "DNS packet shorter than 12-byte header" }
+    }
+    let id = read_u16_be(data, 0u64)
+    let flags = read_u16_be(data, 2u64)
+    let header = DnsHeader {
+        id: id,
+        qr: (flags & 0x8000u16) != 0u16,
+        opcode: ((flags >> 11u16) & 0x0Fu16).to_u8(),
+        aa: (flags & 0x0400u16) != 0u16,
+        tc: (flags & 0x0200u16) != 0u16,
+        rd: (flags & 0x0100u16) != 0u16,
+        ra: (flags & 0x0080u16) != 0u16,
+        rcode: (flags & 0x0Fu16).to_u8(),
+        qdcount: read_u16_be(data, 4u64),
+        ancount: read_u16_be(data, 6u64),
+        nscount: read_u16_be(data, 8u64),
+        arcount: read_u16_be(data, 10u64),
+    }
+    let pos = 12u64
+    let questions: Vec<DnsQuestion> = Vec.new()
+    for _i in 0u64..header.qdcount.to_u64() {
+        let (qname, next_pos) = decode_name(data, pos)?
+        if next_pos + 4u64 > data.len() {
+            fail DnsError { message: "truncated DNS question" }
+        }
+        let qtype = record_type_from_code(read_u16_be(data, next_pos))
+        let qclass = dns_class_from_code(read_u16_be(data, next_pos + 2u64))
+        questions.push(DnsQuestion { name: qname, qtype: qtype, qclass: qclass })
+        pos = next_pos + 4u64
+    }
+    let answers: Vec<ResourceRecord> = Vec.new()
+    for _i in 0u64..header.ancount.to_u64() {
+        let (rr, next_pos) = decode_rr(data, pos)?
+        answers.push(move rr)
+        pos = next_pos
+    }
+    let authorities: Vec<ResourceRecord> = Vec.new()
+    for _i in 0u64..header.nscount.to_u64() {
+        let (rr, next_pos) = decode_rr(data, pos)?
+        authorities.push(move rr)
+        pos = next_pos
+    }
+    let additionals: Vec<ResourceRecord> = Vec.new()
+    for _i in 0u64..header.arcount.to_u64() {
+        let (rr, next_pos) = decode_rr(data, pos)?
+        additionals.push(move rr)
+        pos = next_pos
+    }
+    DnsPacket {
+        header: header,
+        questions: move questions,
+        answers: move answers,
+        authorities: move authorities,
+        additionals: move additionals,
+    }
+}
+
+/// Formats an IPv4 address as dotted decimal.
+pub fn format_ipv4(addr: [u8; 4]) -> str {
+    "${addr[0u64]}.${addr[1u64]}.${addr[2u64]}.${addr[3u64]}"
+}
+
+/// Formats an IPv6 address as full colon-separated hex groups.
+pub fn format_ipv6(addr: [u8; 16]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..8u64 {
+        if i > 0u64 { out.push_byte(58u8) }
+        let g = (addr[i * 2u64].to_u64() << 8u64) | addr[i * 2u64 + 1u64].to_u64()
+        out.push_hex(g, 1u64, std.enc.Case.Lower)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// --- TTL-aware DnsCache ---
+
+/// Cached DNS record set with absolute expiry timestamp.
+pub struct CacheEntry {
+    pub key: str,
+    pub records: Vec<ResourceRecord>,
+    pub expires_at: u64,
+}
+
+/// TTL-aware in-memory DNS cache.
+pub struct DnsCache {
+    pub entries: Map<str, CacheEntry>,
+    pub max_entries: u64,
+}
+
+/// Creates a new `DnsCache`.
+pub fn cache_new(max_entries: u64) -> DnsCache {
+    DnsCache {
+        entries: Map.new(),
+        max_entries: max_entries,
+    }
+}
+
+priv fn cache_key(name: str, rtype: RecordType) -> str {
+    let norm = ascii_lower_str(name)
+    let code = record_type_code(rtype)
+    "$norm:$code"
+}
+
+/// Inserts `records` into `cache` using the minimum TTL across records (TTL=0 skips caching).
+pub fn cache_insert(mut cache: DnsCache, name: str, rtype: RecordType, move records: Vec<ResourceRecord>, now_secs: u64) {
+    if records.len() == 0u64 || cache.max_entries == 0u64 {
+        return
+    }
+    let min_ttl = records[0u64].ttl
+    for i in 1u64..records.len() {
+        if records[i].ttl < min_ttl {
+            min_ttl = records[i].ttl
+        }
+    }
+    if min_ttl == 0u32 {
+        return
+    }
+    if cache.entries.len() >= cache.max_entries {
+        let _ = cache_purge_expired(mut cache, now_secs)
+    }
+    let k = cache_key(name, rtype)
+    if !cache.entries.contains(k) && cache.entries.len() >= cache.max_entries {
+        return
+    }
+    let entry = CacheEntry {
+        key: k.clone(),
+        records: move records,
+        expires_at: now_secs + min_ttl.to_u64(),
+    }
+    cache.entries.insert(move k, move entry)
+}
+
+/// Looks up non-expired cached records for `(name, rtype)`.
+pub fn cache_lookup(cache: DnsCache, name: str, rtype: RecordType, now_secs: u64) -> Option<Vec<ResourceRecord>> {
+    let k = cache_key(name, rtype)
+    match cache.entries.get_cloned(k) {
+        .Some(entry) => {
+            if now_secs < entry.expires_at {
+                Option.Some(move entry.records)
+            } else {
+                Option.None
+            }
+        },
+        .None => Option.None,
+    }
+}
+
+/// Purges all expired entries from `cache`, returning the count removed.
+pub fn cache_purge_expired(mut cache: DnsCache, now_secs: u64) -> u64 {
+    let expired: Vec<str> = Vec.new()
+    cache.entries.for_each { k, entry =>
+        if now_secs >= entry.expires_at {
+            expired.push(k.clone())
+        }
+    }
+    for i in 0u64..expired.len() {
+        let _ = cache.entries.remove(expired[i])
+    }
+    expired.len()
+}
+
+// --- DoH (RFC 8484) request builder ---
+
+/// An HTTP request prepared for DNS-over-HTTPS (`application/dns-message`).
+pub struct DohRequest {
+    pub method: str,
+    pub url: str,
+    pub accept: str,
+    pub content_type: str,
+    pub body: Vec<u8>,
+}
+
+priv fn base64url_nopad(data: [u8]) -> str {
+    let std_b64 = std.enc.base64_str(data, std.enc.Base64.Standard)
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..std_b64.len() {
+        let b = std_b64.byte(i)
+        if b == 43u8 { out.push_byte(45u8) }
+        else if b == 47u8 { out.push_byte(95u8) }
+        else if b == 61u8 { break }
+        else { out.push_byte(b) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Builds an RFC 8484 DoH POST request with `application/dns-message` body.
+pub fn build_doh_post(endpoint: str, id: u16, name: str, qtype: RecordType) -> DohRequest fails { DnsError } {
+    let pkt = build_query(id, name, qtype)
+    let wire = encode_packet(pkt)?
+    DohRequest {
+        method: "POST",
+        url: endpoint.clone(),
+        accept: "application/dns-message",
+        content_type: "application/dns-message",
+        body: move wire,
+    }
+}
+
+/// Builds an RFC 8484 DoH GET request with base64url `?dns=...` query parameter.
+pub fn build_doh_get(endpoint: str, id: u16, name: str, qtype: RecordType) -> DohRequest fails { DnsError } {
+    let pkt = build_query(id, name, qtype)
+    let wire = encode_packet(pkt)?
+    let b64u = base64url_nopad(wire.view_of())
+    let has_q = false
+    for i in 0u64..endpoint.len() {
+        if endpoint.byte(i) == 63u8 { has_q = true }
+    }
+    let sep = if has_q { "&" } else { "?" }
+    DohRequest {
+        method: "GET",
+        url: "${endpoint}${sep}dns=$b64u",
+        accept: "application/dns-message",
+        content_type: "",
+        body: Vec.new(),
+    }
+}

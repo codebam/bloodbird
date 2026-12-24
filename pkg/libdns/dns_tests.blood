@@ -1,0 +1,233 @@
+/// Unit tests for `libdns` (RFC 1035 / RFC 8484).
+namespace libdns;
+
+test "query encode and decode roundtrip" {
+    let q = build_query(0x1234u16, "www.example.com", RecordType.A)
+    let wire = encode_packet(q)?
+    assert wire.len() == 33u64
+    let dec = decode_packet(wire.view_of())?
+    assert dec.header.id == 0x1234u16
+    assert !dec.header.qr
+    assert dec.header.rd
+    assert dec.questions.len() == 1u64
+    assert dec.questions[0u64].name == "www.example.com"
+    assert dec.questions[0u64].qtype == RecordType.A
+    assert dec.questions[0u64].qclass == DnsClass.IN
+}
+
+test "domain label validation rejects oversized and empty labels" {
+    let buf: Vec<u8> = Vec.new()
+    let bad_empty = try {
+        encode_name("a..b", mut buf)?
+        false
+    } catch {
+        DnsError { message: _ } => true,
+    }
+    assert bad_empty
+
+    let long_label = std.bytes.Bytes.new()
+    for _i in 0u64..64u64 { long_label.push_byte(97u8) }
+    let long_s = std.text.from_utf8_lossy(long_label.view_of())
+    let buf2: Vec<u8> = Vec.new()
+    let bad_len = try {
+        encode_name(long_s, mut buf2)?
+        false
+    } catch {
+        DnsError { message: _ } => true,
+    }
+    assert bad_len
+}
+
+test "rfc1035 pointer compression single and chained" {
+    // offset 0: \x03com\x00 (5 bytes)
+    // offset 5: \x07example\xC0\x00 (10 bytes -> "example.com")
+    // offset 15: \x03www\xC0\x05 (6 bytes -> "www.example.com")
+    let pkt: [u8] = [
+        3u8, 99u8, 111u8, 109u8, 0u8,
+        7u8, 101u8, 120u8, 97u8, 109u8, 112u8, 108u8, 101u8, 0xC0u8, 0x00u8,
+        3u8, 119u8, 119u8, 119u8, 0xC0u8, 0x05u8,
+    ]
+    let (name, end_off) = decode_name(pkt, 15u64)?
+    assert name == "www.example.com"
+    assert end_off == 21u64
+}
+
+test "compression loop self and cycle rejected" {
+    // Self loop at offset 0: 0xC0 0x00
+    let self_loop: [u8] = [0xC0u8, 0x00u8]
+    let f1 = try {
+        let _ = decode_name(self_loop, 0u64)?
+        false
+    } catch {
+        DnsError { message: _ } => true,
+    }
+    assert f1
+
+    // 2-node cycle: offset 0 -> 2, offset 2 -> 0
+    let cycle: [u8] = [0xC0u8, 0x02u8, 0xC0u8, 0x00u8]
+    let f2 = try {
+        let _ = decode_name(cycle, 0u64)?
+        false
+    } catch {
+        DnsError { message: _ } => true,
+    }
+    assert f2
+}
+
+test "parse and encode A and AAAA records" {
+    let ans: Vec<ResourceRecord> = Vec.new()
+    ans.push(ResourceRecord {
+        name: "example.com",
+        rtype: RecordType.A,
+        rclass: DnsClass.IN,
+        ttl: 300u32,
+        rdata: RData.A([93u8, 184u8, 216u8, 34u8]),
+    })
+    ans.push(ResourceRecord {
+        name: "example.com",
+        rtype: RecordType.AAAA,
+        rclass: DnsClass.IN,
+        ttl: 600u32,
+        rdata: RData.AAAA([0x26u8, 0x06u8, 0x28u8, 0x00u8, 0x02u8, 0x20u8, 0x00u8, 0x01u8, 0x02u8, 0x48u8, 0x18u8, 0x93u8, 0x25u8, 0xc8u8, 0x19u8, 0x46u8]),
+    })
+    let pkt = DnsPacket {
+        header: DnsHeader { id: 42u16, qr: true, opcode: 0u8, aa: false, tc: false, rd: true, ra: true, rcode: 0u8, qdcount: 0u16, ancount: 2u16, nscount: 0u16, arcount: 0u16 },
+        questions: Vec.new(),
+        answers: move ans,
+        authorities: Vec.new(),
+        additionals: Vec.new(),
+    }
+    let wire = encode_packet(pkt)?
+    let dec = decode_packet(wire.view_of())?
+    assert dec.header.qr
+    assert dec.answers.len() == 2u64
+    match dec.answers[0u64].rdata {
+        .A(ip) => assert format_ipv4(ip) == "93.184.216.34",
+        _ => assert false,
+    }
+    match dec.answers[1u64].rdata {
+        .AAAA(ip6) => assert format_ipv6(ip6) == "2606:2800:220:1:248:1893:25c8:1946",
+        _ => assert false,
+    }
+}
+
+test "parse and encode CNAME NS and TXT records" {
+    let txts: Vec<str> = Vec.new()
+    txts.push("v=spf1")
+    txts.push(" -all")
+    let ans: Vec<ResourceRecord> = Vec.new()
+    ans.push(ResourceRecord { name: "www.example.com", rtype: RecordType.CNAME, rclass: DnsClass.IN, ttl: 120u32, rdata: RData.CNAME("example.com") })
+    ans.push(ResourceRecord { name: "example.com", rtype: RecordType.NS, rclass: DnsClass.IN, ttl: 3600u32, rdata: RData.NS("ns1.example.com") })
+    ans.push(ResourceRecord { name: "example.com", rtype: RecordType.TXT, rclass: DnsClass.IN, ttl: 60u32, rdata: RData.TXT(move txts) })
+    let pkt = DnsPacket {
+        header: DnsHeader { id: 7u16, qr: true, opcode: 0u8, aa: true, tc: false, rd: false, ra: false, rcode: 0u8, qdcount: 0u16, ancount: 3u16, nscount: 0u16, arcount: 0u16 },
+        questions: Vec.new(),
+        answers: move ans,
+        authorities: Vec.new(),
+        additionals: Vec.new(),
+    }
+    let wire = encode_packet(pkt)?
+    let dec = decode_packet(wire.view_of())?
+    assert dec.answers.len() == 3u64
+    match dec.answers[0u64].rdata {
+        .CNAME(t) => assert t == "example.com",
+        _ => assert false,
+    }
+    match dec.answers[1u64].rdata {
+        .NS(t) => assert t == "ns1.example.com",
+        _ => assert false,
+    }
+    match dec.answers[2u64].rdata {
+        .TXT(cs) => {
+            assert cs.len() == 2u64
+            assert cs[0u64] == "v=spf1"
+            assert cs[1u64] == " -all"
+        },
+        _ => assert false,
+    }
+}
+
+test "parse and encode MX and SRV records" {
+    let ans: Vec<ResourceRecord> = Vec.new()
+    ans.push(ResourceRecord { name: "example.com", rtype: RecordType.MX, rclass: DnsClass.IN, ttl: 300u32, rdata: RData.MX(MxData { preference: 10u16, exchange: "mail.example.com" }) })
+    ans.push(ResourceRecord { name: "_https._tcp.example.com", rtype: RecordType.SRV, rclass: DnsClass.IN, ttl: 60u32, rdata: RData.SRV(SrvData { priority: 1u16, weight: 5u16, port: 443u16, target: "svc.example.com" }) })
+    let pkt = DnsPacket {
+        header: DnsHeader { id: 9u16, qr: true, opcode: 0u8, aa: false, tc: false, rd: true, ra: true, rcode: 0u8, qdcount: 0u16, ancount: 2u16, nscount: 0u16, arcount: 0u16 },
+        questions: Vec.new(),
+        answers: move ans,
+        authorities: Vec.new(),
+        additionals: Vec.new(),
+    }
+    let wire = encode_packet(pkt)?
+    let dec = decode_packet(wire.view_of())?
+    assert dec.answers.len() == 2u64
+    match dec.answers[0u64].rdata {
+        .MX(mx) => {
+            assert mx.preference == 10u16
+            assert mx.exchange == "mail.example.com"
+        },
+        _ => assert false,
+    }
+    match dec.answers[1u64].rdata {
+        .SRV(srv) => {
+            assert srv.priority == 1u16
+            assert srv.weight == 5u16
+            assert srv.port == 443u16
+            assert srv.target == "svc.example.com"
+        },
+        _ => assert false,
+    }
+}
+
+test "truncated packet rejected" {
+    let short_pkt: [u8] = [0u8, 1u8, 2u8, 3u8]
+    let failed = try {
+        let _ = decode_packet(short_pkt)?
+        false
+    } catch {
+        DnsError { message: _ } => true,
+    }
+    assert failed
+}
+
+test "dns cache ttl lookup case insensitivity and expiry" {
+    let cache = cache_new(4u64)
+    let recs: Vec<ResourceRecord> = Vec.new()
+    recs.push(ResourceRecord { name: "Example.COM", rtype: RecordType.A, rclass: DnsClass.IN, ttl: 120u32, rdata: RData.A([1u8, 2u8, 3u8, 4u8]) })
+    recs.push(ResourceRecord { name: "Example.COM", rtype: RecordType.A, rclass: DnsClass.IN, ttl: 30u32, rdata: RData.A([5u8, 6u8, 7u8, 8u8]) })
+    cache_insert(mut cache, "Example.COM", RecordType.A, move recs, 1000u64)
+
+    let hit = cache_lookup(cache, "example.com", RecordType.A, 1029u64)
+    assert hit.is_some()
+    let miss = cache_lookup(cache, "example.com", RecordType.A, 1030u64)
+    assert miss.is_none()
+    assert cache_purge_expired(mut cache, 1030u64) == 1u64
+
+    // TTL=0 must not be cached
+    let zero_recs: Vec<ResourceRecord> = Vec.new()
+    zero_recs.push(ResourceRecord { name: "ephemeral.test", rtype: RecordType.A, rclass: DnsClass.IN, ttl: 0u32, rdata: RData.A([127u8, 0u8, 0u8, 1u8]) })
+    cache_insert(mut cache, "ephemeral.test", RecordType.A, move zero_recs, 1030u64)
+    assert cache_lookup(cache, "ephemeral.test", RecordType.A, 1030u64).is_none()
+}
+
+test "doh post and get request builders" {
+    let post = build_doh_post("https://dns.example/dns-query", 0xABCDu16, "example.com", RecordType.AAAA)?
+    assert post.method == "POST"
+    assert post.accept == "application/dns-message"
+    assert post.content_type == "application/dns-message"
+    let dec = decode_packet(post.body.view_of())?
+    assert dec.header.id == 0xABCDu16
+    assert dec.questions[0u64].qtype == RecordType.AAAA
+
+    let get = build_doh_get("https://dns.example/dns-query", 0x0001u16, "example.com", RecordType.A)?
+    assert get.method == "GET"
+    assert get.accept == "application/dns-message"
+    assert get.body.len() == 0u64
+    let found_param = false
+    for i in 0u64..(get.url.len() - 4u64) {
+        if get.url.byte(i) == 63u8 && get.url.byte(i + 1u64) == 100u8 && get.url.byte(i + 2u64) == 110u8 && get.url.byte(i + 3u64) == 115u8 && get.url.byte(i + 4u64) == 61u8 {
+            found_param = true
+        }
+    }
+    assert found_param
+}

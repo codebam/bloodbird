@@ -1,0 +1,249 @@
+/// Unit tests for `libdatabase`.
+namespace libdatabase;
+
+test "database crud and commit" {
+    let db = db_new("app")
+    db_create_table(mut db, "users")?
+    assert db_table_exists(db, "users")
+
+    let fields: std.BTreeMap<str, DbValue> = std.BTreeMap.new()
+    fields.insert("name", DbValue.Text("Ada"))
+    fields.insert("age", DbValue.Int(36i64))
+    db_put_row(mut db, "users", "u1", move fields)?
+
+    assert db_count_rows(db, "users")? == 1u64
+
+    let row_opt = db_get_row(db, "users", "u1")?
+    match row_opt {
+        .Some(r) => {
+            assert r.key == "u1"
+            match r.fields.get_cloned("name") {
+                .Some(v) => assert db_value_eq(v, DbValue.Text("Ada")),
+                .None => assert false,
+            }
+        },
+        .None => assert false,
+    }
+
+    assert db_delete_row(mut db, "users", "u1")?
+    assert db_count_rows(db, "users")? == 0u64
+}
+
+test "database transaction rollback restores state" {
+    let db = db_new("tx_test")
+    db_create_table(mut db, "items")?
+    let f1: std.BTreeMap<str, DbValue> = std.BTreeMap.new()
+    f1.insert("v", DbValue.Text("orig"))
+    db_put_row(mut db, "items", "k1", move f1)?
+
+    db_begin_tx(mut db)?
+    let f2: std.BTreeMap<str, DbValue> = std.BTreeMap.new()
+    f2.insert("v", DbValue.Text("modified"))
+    db_put_row(mut db, "items", "k1", move f2)?
+    let f3: std.BTreeMap<str, DbValue> = std.BTreeMap.new()
+    f3.insert("v", DbValue.Text("temp"))
+    db_put_row(mut db, "items", "k2", move f3)?
+    db_rollback_tx(mut db)?
+
+    assert db_count_rows(db, "items")? == 1u64
+    let r = db_get_row(db, "items", "k1")?
+    match r {
+        .Some(row) => match row.fields.get_cloned("v") {
+            .Some(v) => assert db_value_eq(v, DbValue.Text("orig")),
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "migrations fresh idempotent and partial upgrade" {
+    let db = db_new("mig")
+    let ops1: Vec<MigrationOp> = Vec.new()
+    ops1.push(MigrationOp.CreateTable("Pets"))
+    let seed: std.BTreeMap<str, DbValue> = std.BTreeMap.new()
+    seed.insert("name", DbValue.Text("Biscuit"))
+    ops1.push(MigrationOp.InsertRowIfMissing("Pets", "p1", move seed))
+    let m1 = Migration { version: 1u32, name: "init", ops: move ops1 }
+
+    let v1: Vec<Migration> = Vec.new()
+    v1.push(m1.clone())
+    assert db_migrate(mut db, "Pets", v1.view_of())? == MigrationOutcome.Success
+    assert db_schema_version(db, "Pets") == Option.Some(1u32)
+
+    assert db_migrate(mut db, "Pets", v1.view_of())? == MigrationOutcome.AlreadyAtLatest
+    assert db_count_rows(db, "Pets")? == 1u64
+
+    let ops2: Vec<MigrationOp> = Vec.new()
+    ops2.push(MigrationOp.AddColumnDefault("Pets", "species", DbValue.Text("dog")))
+    let m2 = Migration { version: 2u32, name: "add_species", ops: move ops2 }
+    let v2: Vec<Migration> = Vec.new()
+    v2.push(move m1)
+    v2.push(move m2)
+    assert db_migrate(mut db, "Pets", v2.view_of())? == MigrationOutcome.Success
+    assert db_schema_version(db, "Pets") == Option.Some(2u32)
+
+    let row = db_get_row(db, "Pets", "p1")?
+    match row {
+        .Some(r) => match r.fields.get_cloned("species") {
+            .Some(v) => assert db_value_eq(v, DbValue.Text("dog")),
+            .None => assert false,
+        },
+        .None => assert false,
+    }
+}
+
+test "migration newer database untouched and failed rollback" {
+    let db = db_new("mig2")
+    db.schema_versions.insert("Pets", 99u32)
+    let ops: Vec<MigrationOp> = Vec.new()
+    ops.push(MigrationOp.CreateTable("Pets"))
+    let m1: Vec<Migration> = Vec.new()
+    m1.push(Migration { version: 1u32, name: "init", ops: move ops })
+    assert db_migrate(mut db, "Pets", m1.view_of())? == MigrationOutcome.DatabaseTooNew
+    assert !db_table_exists(db, "Pets")
+
+    let db2 = db_new("mig_fail")
+    let o1: Vec<MigrationOp> = Vec.new()
+    o1.push(MigrationOp.CreateTable("Pets"))
+    let o2: Vec<MigrationOp> = Vec.new()
+    o2.push(MigrationOp.DropTable("DoesNotExist"))
+    let ms: Vec<Migration> = Vec.new()
+    ms.push(Migration { version: 1u32, name: "ok", ops: move o1 })
+    ms.push(Migration { version: 2u32, name: "boom", ops: move o2 })
+    let failed = try {
+        let _ = db_migrate(mut db2, "Pets", ms.view_of())?
+        false
+    } catch {
+        DbError { message: _ } => true,
+    }
+    assert failed
+    assert !db_table_exists(db2, "Pets")
+    assert db_schema_version(db2, "Pets").is_none()
+}
+
+test "indexeddb key_path auto_increment and key range queries" {
+    let idb = idb_new("browser", 1u64)
+    idb_create_store(mut idb, "notes", "id", true)?
+
+    let keys: [str] = ["a", "b", "c", "d", "e"]
+    for i in 0u64..keys.len() {
+        let rec: std.BTreeMap<str, DbValue> = std.BTreeMap.new()
+        let key_s = keys[i].clone()
+        rec.insert("id", DbValue.Text(key_s))
+        rec.insert("idx", DbValue.Int(i.to_i64()))
+        let _ = idb_put(mut idb, "notes", Option.None, move rec)?
+    }
+    let only_c = idb_query_range(idb, "notes", KeyRange.Only("c"))?
+    assert only_c.len() == 1u64
+
+    let bounded = idb_query_range(idb, "notes", KeyRange.Bound("b", "d", false, true))?
+    assert bounded.len() == 2u64
+    let (k0, _) = bounded[0u64]
+    let (k1, _) = bounded[1u64]
+    assert k0 == "b"
+    assert k1 == "c"
+
+    let lower = idb_query_range(idb, "notes", KeyRange.LowerBound("d", false))?
+    assert lower.len() == 2u64
+
+    let upper = idb_query_range(idb, "notes", KeyRange.UpperBound("b", true))?
+    assert upper.len() == 1u64
+
+    // Auto-increment when key_path absent
+    let auto_rec: std.BTreeMap<str, DbValue> = std.BTreeMap.new()
+    auto_rec.insert("body", DbValue.Text("hi"))
+    let ak = idb_put(mut idb, "notes", Option.None, move auto_rec)?
+    assert ak == "1"
+}
+
+test "indexeddb transaction rollback" {
+    let idb = idb_new("txdb", 1u64)
+    idb_create_store(mut idb, "kv", "", true)?
+    let r1: std.BTreeMap<str, DbValue> = std.BTreeMap.new()
+    r1.insert("v", DbValue.Text("keep"))
+    let _ = idb_put(mut idb, "kv", Option.Some("k1"), move r1)?
+
+    idb_begin_tx(mut idb)?
+    let r2: std.BTreeMap<str, DbValue> = std.BTreeMap.new()
+    r2.insert("v", DbValue.Text("drop"))
+    let _ = idb_put(mut idb, "kv", Option.Some("k2"), move r2)?
+    let _ = idb_delete(mut idb, "kv", "k1")?
+    idb_rollback_tx(mut idb)?
+
+    assert idb_count(idb, "kv")? == 1u64
+    assert idb_get(idb, "kv", "k1")?.is_some()
+}
+
+test "cookiejar rfc6265 domain path matching" {
+    assert domain_matches("example.com", "example.com")
+    assert domain_matches("sub.example.com", "example.com")
+    assert !domain_matches("notexample.com", "example.com")
+    assert !domain_matches("192.168.1.1", "1.1")
+
+    assert path_matches("/a/b", "/a")
+    assert path_matches("/a/", "/a/")
+    assert path_matches("/a/b", "/a/")
+    assert !path_matches("/ab", "/a")
+}
+
+test "cookiejar secure samesite max_age and serialization" {
+    let jar = cookie_jar_new()
+    let now = 1000i64
+    cookie_jar_store_header(mut jar, "sid=abc; Domain=example.com; Path=/app; Secure; HttpOnly; SameSite=Strict; Max-Age=60", "www.example.com", "/app/login", now)?
+    cookie_jar_store_header(mut jar, "theme=dark; Path=/", "www.example.com", "/", now)?
+
+    let ok_req = CookieRequest { host: "www.example.com", path: "/app/home", secure: true, cross_site: false, now_secs: now + 10i64 }
+    assert cookie_jar_header(jar, ok_req) == "sid=abc; theme=dark"
+
+    let http_req = CookieRequest { host: "www.example.com", path: "/app/home", secure: false, cross_site: false, now_secs: now + 10i64 }
+    assert cookie_jar_header(jar, http_req) == "theme=dark"
+
+    let xsite_req = CookieRequest { host: "www.example.com", path: "/app/home", secure: true, cross_site: true, now_secs: now + 10i64 }
+    assert cookie_jar_header(jar, xsite_req) == ""
+
+    // Expired after 60 seconds
+    let late_req = CookieRequest { host: "www.example.com", path: "/app/home", secure: true, cross_site: false, now_secs: now + 61i64 }
+    assert cookie_jar_header(jar, late_req) == "theme=dark"
+
+    // Max-Age=0 deletes immediately
+    cookie_jar_store_header(mut jar, "theme=gone; Path=/; Max-Age=0", "www.example.com", "/", now)?
+    assert cookie_jar_purge_expired(mut jar, now + 61i64) == 1u64
+    assert jar.cookies.len() == 0u64
+}
+
+test "webstorage quota enforcement and replacement" {
+    let st = storage_new("localStorage", 10u64)
+    storage_set_item(mut st, "ab", "1234")?
+    assert st.used_bytes == 6u64
+    storage_set_item(mut st, "ab", "12345678")?
+    assert st.used_bytes == 10u64
+    let over = try {
+        storage_set_item(mut st, "c", "x")?
+        false
+    } catch {
+        DbError { message: _ } => true,
+    }
+    assert over
+    let _ = storage_remove_item(mut st, "ab")
+    assert st.used_bytes == 0u64
+    assert storage_len(st) == 0u64
+}
+
+test "webstorage json snapshot roundtrip with escapes" {
+    let st = storage_new("sessionStorage", 1024u64)
+    storage_set_item(mut st, "greeting", "hello \"world\"\nline2\t\\end")?
+    storage_set_item(mut st, "num", "42")?
+    let snap = storage_to_json(st)
+    let restored = storage_from_json("sessionStorage", 1024u64, snap)?
+    assert storage_len(restored) == 2u64
+    assert storage_get_item(restored, "greeting") == Option.Some("hello \"world\"\nline2\t\\end")
+    assert storage_get_item(restored, "num") == Option.Some("42")
+
+    let bad = try {
+        let _ = storage_from_json("x", 64u64, "{not json}")?
+        false
+    } catch {
+        DbError { message: _ } => true,
+    }
+    assert bad
+}

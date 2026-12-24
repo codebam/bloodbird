@@ -1,0 +1,6 @@
+/// RFC 1035 DNS wire protocol, compression, TTL cache, and DoH (port of Ladybird LibDNS).
+Package {
+    name: "libdns"
+    src: "."
+    caps: []
+}

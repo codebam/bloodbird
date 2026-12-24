@@ -1,0 +1,250 @@
+/// Unit tests for `libcrypto` against NIST and RFC test vectors.
+namespace libcrypto;
+
+test "sha1 empty abc and multiblock" {
+    let empty: [u8] = []
+    assert hex_encode(sha1(empty).view_of()) == "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+
+    let abc = std.bytes.of_str("abc")
+    assert hex_encode(sha1(abc.view_of()).view_of()) == "a9993e364706816aba3e25717850c26c9cd0d89d"
+
+    let mb = std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+    assert hex_encode(sha1(mb.view_of()).view_of()) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+
+    // Ladybird TestHash.cpp: 12 * 15 + 9 = 189 'a' bytes
+    let aaa: Vec<u8> = Vec.new()
+    for _i in 0u64..189u64 {
+        aaa.push_byte(97u8)
+    }
+    assert hex_encode(sha1(aaa.view_of()).view_of()) == "d66eced1f408c6d835abf0c90526a4b2b8a37cd3"
+}
+
+test "sha256 empty abc and ladybird vectors" {
+    let empty: [u8] = []
+    assert hex_encode(sha256(empty).view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+    let abc = std.bytes.of_str("abc")
+    assert hex_encode(sha256(abc.view_of()).view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    let whf = std.bytes.of_str("Well hello friends")
+    assert hex_encode(sha256(whf.view_of()).view_of()) == "9acd50f9a2af37e471f761c3fe7b8dea5617e51dac802fe6c177b74abf0abb5a"
+
+    let split = std.bytes.of_str("0123456789012345678901234567890123456789012345678901234567890123abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcd")
+    assert hex_encode(sha256(split.view_of()).view_of()) == "1b9074f99bf35620d3f6bf7d7253b33cd11b7dd8a9a04e55f5724394af276c5c"
+}
+
+test "sha512 empty abc and multiblock" {
+    let empty: [u8] = []
+    assert hex_encode(sha512(empty).view_of()) == "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+
+    let abc = std.bytes.of_str("abc")
+    assert hex_encode(sha512(abc.view_of()).view_of()) == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+
+    let mb = std.bytes.of_str("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")
+    assert hex_encode(sha512(mb.view_of()).view_of()) == "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"
+}
+
+test "hmac_sha256 rfc4231 tc1 and tc2" {
+    let k1: Vec<u8> = Vec.new()
+    for _i in 0u64..20u64 { k1.push_byte(0x0Bu8) }
+    let d1 = std.bytes.of_str("Hi There")
+    assert hex_encode(hmac_sha256(k1.view_of(), d1.view_of()).view_of()) == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+
+    let k2 = std.bytes.of_str("Jefe")
+    let d2 = std.bytes.of_str("what do ya want for nothing?")
+    assert hex_encode(hmac_sha256(k2.view_of(), d2.view_of()).view_of()) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+}
+
+test "hmac_sha256 rfc4231 tc3 tc4 and long key tc6" {
+    let k3: Vec<u8> = Vec.new()
+    for _i in 0u64..20u64 { k3.push_byte(0xAAu8) }
+    let d3: Vec<u8> = Vec.new()
+    for _i in 0u64..50u64 { d3.push_byte(0xDDu8) }
+    assert hex_encode(hmac_sha256(k3.view_of(), d3.view_of()).view_of()) == "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe"
+
+    let k6: Vec<u8> = Vec.new()
+    for _i in 0u64..131u64 { k6.push_byte(0xAAu8) }
+    let d6 = std.bytes.of_str("Test Using Larger Than Block-Size Key - Hash Key First")
+    assert hex_encode(hmac_sha256(k6.view_of(), d6.view_of()).view_of()) == "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+}
+
+test "hmac_sha256 ladybird vectors" {
+    let key = std.bytes.of_str("Well Hello Friends")
+    let data = std.bytes.of_str("Some bogus data")
+    assert hex_encode(hmac_sha256(key.view_of(), data.view_of()).view_of()) == "1af22062de3b8465c125239976151bec1521821f23ca1166dd8c6ef1813b7f1b"
+
+    let empty: [u8] = []
+    assert hex_encode(hmac_sha256(empty, empty).view_of()) == "b613679a0814d9ec772f95d778c35fc5ff1697c493715653c6c712144292c5ad"
+}
+
+test "hmac_sha512 rfc4231 tc1 tc2 and tc6" {
+    let k1: Vec<u8> = Vec.new()
+    for _i in 0u64..20u64 { k1.push_byte(0x0Bu8) }
+    let d1 = std.bytes.of_str("Hi There")
+    assert hex_encode(hmac_sha512(k1.view_of(), d1.view_of()).view_of()) == "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854"
+
+    let k2 = std.bytes.of_str("Jefe")
+    let d2 = std.bytes.of_str("what do ya want for nothing?")
+    assert hex_encode(hmac_sha512(k2.view_of(), d2.view_of()).view_of()) == "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
+
+    let k6: Vec<u8> = Vec.new()
+    for _i in 0u64..131u64 { k6.push_byte(0xAAu8) }
+    let d6 = std.bytes.of_str("Test Using Larger Than Block-Size Key - Hash Key First")
+    assert hex_encode(hmac_sha512(k6.view_of(), d6.view_of()).view_of()) == "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598"
+}
+
+test "hkdf_sha256 rfc5869 tc1 and tc3" {
+    let ikm: Vec<u8> = Vec.new()
+    for _i in 0u64..22u64 { ikm.push_byte(0x0Bu8) }
+    let salt: [u8] = [0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x09u8, 0x0Au8, 0x0Bu8, 0x0Cu8]
+    let info: [u8] = [0xF0u8, 0xF1u8, 0xF2u8, 0xF3u8, 0xF4u8, 0xF5u8, 0xF6u8, 0xF7u8, 0xF8u8, 0xF9u8]
+    let okm = hkdf_sha256(salt, ikm.view_of(), info, 42u64)?
+    assert hex_encode(okm.view_of()) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+
+    let empty: [u8] = []
+    let okm3 = hkdf_sha256(empty, ikm.view_of(), empty, 42u64)?
+    assert hex_encode(okm3.view_of()) == "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8"
+}
+
+test "hkdf_sha256 rejects excessive output length" {
+    let key: [u8] = [1u8, 2u8, 3u8]
+    let empty: [u8] = []
+    let failed = try {
+        let _ = hkdf_sha256(empty, key, empty, 256u64 * 32u64)?
+        false
+    } catch {
+        CryptoError { message: _ } => true,
+    }
+    assert failed
+}
+
+test "pbkdf2_hmac_sha256 standard vectors" {
+    let pw = std.bytes.of_str("password")
+    let salt = std.bytes.of_str("salt")
+    let dk1 = pbkdf2_hmac_sha256(pw.view_of(), salt.view_of(), 1u32, 32u64)?
+    assert hex_encode(dk1.view_of()) == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+
+    let dk2 = pbkdf2_hmac_sha256(pw.view_of(), salt.view_of(), 2u32, 32u64)?
+    assert hex_encode(dk2.view_of()) == "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
+
+    let dk_long = pbkdf2_hmac_sha256(pw.view_of(), salt.view_of(), 1u32, 40u64)?
+    assert dk_long.len() == 40u64
+}
+
+test "aes128 block fips197 appendix b" {
+    let key = hex_decode("2b7e151628aed2a6abf7158809cf4f3c")?
+    let pt = hex_decode("3243f6a8885a308d313198a2e0370734")?
+    let ct = aes_encrypt_block(key.view_of(), pt.view_of())?
+    assert hex_encode(ct.view_of()) == "3925841d02dc09fbdc118597196a0b32"
+}
+
+test "aes128_gcm nist vectors" {
+    let zero16: [u8; 16] = [0u8; 16]
+    let zero12: [u8; 12] = [0u8; 12]
+    let empty: [u8] = []
+
+    // NIST TC1: empty plaintext, zero key, zero IV
+    let ct1 = aes_gcm_encrypt(zero16, zero12, empty, empty)?
+    assert hex_encode(ct1.view_of()) == "58e2fccefa7e3061367f1d57a4e7455a"
+
+    // NIST TC2: 16 zero bytes plaintext
+    let ct2 = aes_gcm_encrypt(zero16, zero12, empty, zero16)?
+    assert hex_encode(ct2.view_of()) == "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf"
+
+    let pt2 = aes_gcm_decrypt(zero16, zero12, empty, ct2.view_of())?
+    assert constant_time_eq(pt2.view_of(), zero16)
+}
+
+test "aes128_gcm aad and tamper detection" {
+    let key = hex_decode("feffe9928665731c6d6a8f9467308308")?
+    let iv = hex_decode("cafebabefacedbaddecaf888")?
+    let aad = hex_decode("feedfacedeadbeeffeedfacedeadbeefabaddad2")?
+    let pt = hex_decode("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")?
+    let out = aes_gcm_encrypt(key.view_of(), iv.view_of(), aad.view_of(), pt.view_of())?
+    let expected = "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47"
+    assert hex_encode(out.view_of()) == expected
+
+    let dec = aes_gcm_decrypt(key.view_of(), iv.view_of(), aad.view_of(), out.view_of())?
+    assert constant_time_eq(dec.view_of(), pt.view_of())
+
+    // Flip 1 bit in ciphertext
+    out[0u64] = out[0u64] ^ 1u8
+    let tampered = try {
+        let _ = aes_gcm_decrypt(key.view_of(), iv.view_of(), aad.view_of(), out.view_of())?
+        false
+    } catch {
+        CryptoError { message: _ } => true,
+    }
+    assert tampered
+}
+
+test "aes256_gcm roundtrip and wrong aad rejected" {
+    let key = hex_decode("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")?
+    let iv = hex_decode("0102030405060708090a0b0c")?
+    let aad = std.bytes.of_str("bloodbird-header")
+    let bad_aad = std.bytes.of_str("bloodbird-header!")
+    let pt = std.bytes.of_str("hello aes-256-gcm world")
+    let ct = aes_gcm_encrypt(key.view_of(), iv.view_of(), aad.view_of(), pt.view_of())?
+    assert ct.len() == pt.len() + 16u64
+
+    let dec = aes_gcm_decrypt(key.view_of(), iv.view_of(), aad.view_of(), ct.view_of())?
+    assert constant_time_eq(dec.view_of(), pt.view_of())
+
+    let rejected = try {
+        let _ = aes_gcm_decrypt(key.view_of(), iv.view_of(), bad_aad.view_of(), ct.view_of())?
+        false
+    } catch {
+        CryptoError { message: _ } => true,
+    }
+    assert rejected
+}
+
+test "constant_time_eq hex and base64 rfc4648" {
+    let a: [u8] = [1u8, 2u8, 3u8]
+    let b: [u8] = [1u8, 2u8, 3u8]
+    let c: [u8] = [1u8, 2u8, 4u8]
+    let d: [u8] = [1u8, 2u8]
+    assert constant_time_eq(a, b)
+    assert !constant_time_eq(a, c)
+    assert !constant_time_eq(a, d)
+
+    let pairs: [(str, str)] = [
+        ("", ""),
+        ("f", "Zg=="),
+        ("fo", "Zm8="),
+        ("foo", "Zm9v"),
+        ("foob", "Zm9vYg=="),
+        ("fooba", "Zm9vYmE="),
+        ("foobar", "Zm9vYmFy"),
+    ]
+    for i in 0u64..pairs.len() {
+        let (raw_s, enc_s) = pairs[i]
+        let raw = std.bytes.of_str(raw_s)
+        assert base64_encode(raw.view_of()) == enc_s
+        let dec = base64_decode(enc_s)?
+        assert constant_time_eq(dec.view_of(), raw.view_of())
+    }
+}
+
+test "subtle_crypto facade operations" {
+    let sc = subtle_new()
+    assert sc.initialized
+    let msg = std.bytes.of_str("abc")
+    assert hex_encode(digest(HashAlgorithm.Sha256, msg.view_of()).view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+    let key = std.bytes.of_str("Jefe")
+    let data = std.bytes.of_str("what do ya want for nothing?")
+    let sig = sign(SubtleAlgorithm.HmacSha256, key.view_of(), data.view_of())?
+    assert verify(SubtleAlgorithm.HmacSha256, key.view_of(), sig.view_of(), data.view_of())?
+    assert !verify(SubtleAlgorithm.HmacSha256, key.view_of(), sig.view_of(), msg.view_of())?
+
+    let aes_key: [u8; 16] = [7u8; 16]
+    let iv: [u8; 12] = [9u8; 12]
+    let empty: [u8] = []
+    let ct = encrypt(aes_key, iv, empty, msg.view_of())?
+    let pt = decrypt(aes_key, iv, empty, ct.view_of())?
+    assert constant_time_eq(pt.view_of(), msg.view_of())
+
+    let derived = derive_bits(SubtleAlgorithm.Pbkdf2Sha256, std.bytes.of_str("password").view_of(), std.bytes.of_str("salt").view_of(), empty, 1u32, 256u64)?
+    assert hex_encode(derived.view_of()) == "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
+}

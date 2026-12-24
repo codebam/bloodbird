@@ -1,0 +1,763 @@
+/// RFC 6455 WebSocket handshake, framing, masking, fragmentation, and state machine (port of Ladybird LibWebSocket).
+namespace libwebsocket;
+
+/// Error returned by WebSocket handshake, frame, or state-machine operations.
+pub struct WsError {
+    pub message: str,
+}
+
+/// Package version.
+pub fn version() -> str {
+    "0.1.0"
+}
+
+/// RFC 6455 §1.3 opening handshake magic GUID.
+pub const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+/// Standard WebSocket close status codes (RFC 6455 §7.4.1).
+pub const CLOSE_NORMAL: u16 = 1000u16
+pub const CLOSE_GOING_AWAY: u16 = 1001u16
+pub const CLOSE_PROTOCOL_ERROR: u16 = 1002u16
+pub const CLOSE_UNSUPPORTED: u16 = 1003u16
+pub const CLOSE_NO_STATUS: u16 = 1005u16
+pub const CLOSE_ABNORMAL: u16 = 1006u16
+pub const CLOSE_INVALID_PAYLOAD: u16 = 1007u16
+pub const CLOSE_POLICY_VIOLATION: u16 = 1008u16
+pub const CLOSE_TOO_BIG: u16 = 1009u16
+pub const CLOSE_INTERNAL_ERROR: u16 = 1011u16
+
+// --- Handshake helpers ---
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn trim_ws(s: str) -> str {
+    let n = s.len()
+    let start = 0u64
+    while start < n {
+        let b = s.byte(start)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            start += 1u64
+        } else {
+            break
+        }
+    }
+    let end = n
+    while end > start {
+        let b = s.byte(end - 1u64)
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in start..end {
+        out.push_byte(s.byte(i))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn split_lines_crlf(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 13u8 && i + 1u64 < raw.len() && raw.byte(i + 1u64) == 10u8 {
+            out.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur.clear()
+            i += 2u64
+        } else if b == 10u8 {
+            out.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur.clear()
+            i += 1u64
+        } else {
+            cur.push_byte(b)
+            i += 1u64
+        }
+    }
+    if cur.len() > 0u64 {
+        out.push(std.text.from_utf8_lossy(cur.view_of()))
+    }
+    out
+}
+
+priv fn split_once_colon(line: str) -> Option<(str, str)> {
+    for i in 0u64..line.len() {
+        if line.byte(i) == 58u8 {
+            let k = std.bytes.Bytes.new()
+            for j in 0u64..i { k.push_byte(line.byte(j)) }
+            let v = std.bytes.Bytes.new()
+            for j in (i + 1u64)..line.len() { v.push_byte(line.byte(j)) }
+            return Option.Some((
+                ascii_lower(trim_ws(std.text.from_utf8_lossy(k.view_of()))),
+                trim_ws(std.text.from_utf8_lossy(v.view_of())),
+            ))
+        }
+    }
+    Option.None
+}
+
+priv fn split_csv(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 44u8 {
+            let item = trim_ws(std.text.from_utf8_lossy(cur.view_of()))
+            if item.len() > 0u64 {
+                out.push(move item)
+            }
+            cur.clear()
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    let last = trim_ws(std.text.from_utf8_lossy(cur.view_of()))
+    if last.len() > 0u64 {
+        out.push(move last)
+    }
+    out
+}
+
+priv fn split_spaces(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 {
+            if cur.len() > 0u64 {
+                out.push(std.text.from_utf8_lossy(cur.view_of()))
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    if cur.len() > 0u64 {
+        out.push(std.text.from_utf8_lossy(cur.view_of()))
+    }
+    out
+}
+
+/// Computes `Sec-WebSocket-Accept` per RFC 6455 §1.3: Base64(SHA-1(sec_key + GUID)).
+pub fn compute_accept_key(sec_key: str) -> str {
+    let combined = "$sec_key$WS_GUID"
+    let raw = std.bytes.of_str(combined)
+    let digest = libcrypto.sha1(raw.view_of())
+    libcrypto.base64_encode(digest.view_of())
+}
+
+/// Parsed or outbound HTTP/1.1 WebSocket Upgrade request.
+pub struct UpgradeRequest {
+    pub path: str,
+    pub host: str,
+    pub sec_key: str,
+    pub origin: Option<str>,
+    pub subprotocols: Vec<str>,
+    pub version: str,
+}
+
+/// Parsed HTTP/1.1 101 Switching Protocols response.
+pub struct UpgradeResponse {
+    pub status: u16,
+    pub upgrade: str,
+    pub connection: str,
+    pub sec_accept: str,
+    pub subprotocol: Option<str>,
+}
+
+/// Builds an HTTP/1.1 WebSocket Upgrade request string.
+pub fn build_upgrade_request(req: UpgradeRequest) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("GET ${req.path} HTTP/1.1\r\n")
+    out.push_str("Host: ${req.host}\r\n")
+    out.push_str("Upgrade: websocket\r\n")
+    out.push_str("Connection: Upgrade\r\n")
+    out.push_str("Sec-WebSocket-Key: ${req.sec_key}\r\n")
+    match req.origin {
+        .Some(o) => out.push_str("Origin: $o\r\n"),
+        .None => (),
+    }
+    if req.subprotocols.len() > 0u64 {
+        out.push_str("Sec-WebSocket-Protocol: ")
+        for i in 0u64..req.subprotocols.len() {
+            if i > 0u64 { out.push_str(", ") }
+            out.push_str(req.subprotocols[i])
+        }
+        out.push_str("\r\n")
+    }
+    let ver = if req.version.len() == 0u64 { "13" } else { req.version }
+    out.push_str("Sec-WebSocket-Version: $ver\r\n\r\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parses an HTTP/1.1 WebSocket Upgrade request.
+pub fn parse_upgrade_request(raw: str) -> UpgradeRequest fails { WsError } {
+    let lines = split_lines_crlf(raw)
+    if lines.len() == 0u64 {
+        fail WsError { message: "empty upgrade request" }
+    }
+    let req_parts = split_spaces(lines[0u64])
+    if req_parts.len() < 3u64 || req_parts[0u64] != "GET" {
+        fail WsError { message: "invalid WebSocket request line" }
+    }
+    let path = req_parts[1u64].clone()
+    let host = ""
+    let sec_key = ""
+    let upgrade = ""
+    let connection = ""
+    let ver = ""
+    let origin: Option<str> = Option.None
+    let subprotocols: Vec<str> = Vec.new()
+
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if line.len() == 0u64 { break }
+        match split_once_colon(line) {
+            .Some((k, v)) => {
+                if k == "host" { host = move v }
+                else if k == "upgrade" { upgrade = ascii_lower(v) }
+                else if k == "connection" { connection = ascii_lower(v) }
+                else if k == "sec-websocket-key" { sec_key = move v }
+                else if k == "sec-websocket-version" { ver = move v }
+                else if k == "origin" { origin = Option.Some(move v) }
+                else if k == "sec-websocket-protocol" { subprotocols = split_csv(v) }
+            },
+            .None => (),
+        }
+    }
+    if upgrade != "websocket" {
+        fail WsError { message: "missing Upgrade: websocket header" }
+    }
+    let conn_tokens = split_csv(connection)
+    let has_upgrade = false
+    for i in 0u64..conn_tokens.len() {
+        if conn_tokens[i] == "upgrade" { has_upgrade = true }
+    }
+    if !has_upgrade {
+        fail WsError { message: "missing Connection: Upgrade header" }
+    }
+    if sec_key.len() == 0u64 {
+        fail WsError { message: "missing Sec-WebSocket-Key header" }
+    }
+    if ver != "13" {
+        fail WsError { message: "unsupported Sec-WebSocket-Version '$ver'" }
+    }
+    UpgradeRequest {
+        path: path,
+        host: host,
+        sec_key: sec_key,
+        origin: origin,
+        subprotocols: subprotocols,
+        version: ver,
+    }
+}
+
+/// Builds an HTTP/1.1 101 Switching Protocols response for `sec_key`.
+pub fn build_upgrade_response(sec_key: str, subprotocol: Option<str>) -> str {
+    let accept = compute_accept_key(sec_key)
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\n")
+    out.push_str("Upgrade: websocket\r\n")
+    out.push_str("Connection: Upgrade\r\n")
+    out.push_str("Sec-WebSocket-Accept: $accept\r\n")
+    match subprotocol {
+        .Some(sp) => out.push_str("Sec-WebSocket-Protocol: $sp\r\n"),
+        .None => (),
+    }
+    out.push_str("\r\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parses an HTTP/1.1 WebSocket Upgrade response.
+pub fn parse_upgrade_response(raw: str) -> UpgradeResponse fails { WsError } {
+    let lines = split_lines_crlf(raw)
+    if lines.len() == 0u64 {
+        fail WsError { message: "empty upgrade response" }
+    }
+    let status_parts = split_spaces(lines[0u64])
+    if status_parts.len() < 2u64 {
+        fail WsError { message: "invalid HTTP status line" }
+    }
+    let status = 0u16
+    let code_s = status_parts[1u64]
+    for i in 0u64..code_s.len() {
+        let b = code_s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            fail WsError { message: "invalid HTTP status code" }
+        }
+        status = status * 10u16 + (b - 48u8).to_u16()
+    }
+    let upgrade = ""
+    let connection = ""
+    let sec_accept = ""
+    let subprotocol: Option<str> = Option.None
+    for i in 1u64..lines.len() {
+        let line = lines[i]
+        if line.len() == 0u64 { break }
+        match split_once_colon(line) {
+            .Some((k, v)) => {
+                if k == "upgrade" { upgrade = ascii_lower(v) }
+                else if k == "connection" { connection = ascii_lower(v) }
+                else if k == "sec-websocket-accept" { sec_accept = move v }
+                else if k == "sec-websocket-protocol" { subprotocol = Option.Some(move v) }
+            },
+            .None => (),
+        }
+    }
+    UpgradeResponse {
+        status: status,
+        upgrade: upgrade,
+        connection: connection,
+        sec_accept: sec_accept,
+        subprotocol: subprotocol,
+    }
+}
+
+/// Validates an HTTP 101 upgrade response against the client's `Sec-WebSocket-Key`.
+pub fn validate_upgrade_response(resp: UpgradeResponse, expected_sec_key: str) -> bool {
+    if resp.status != 101u16 {
+        return false
+    }
+    if resp.upgrade != "websocket" {
+        return false
+    }
+    let tokens = split_csv(resp.connection)
+    let has_upgrade = false
+    for i in 0u64..tokens.len() {
+        if tokens[i] == "upgrade" { has_upgrade = true }
+    }
+    if !has_upgrade {
+        return false
+    }
+    let expected = compute_accept_key(expected_sec_key)
+    libcrypto.constant_time_eq(
+        std.bytes.of_str(resp.sec_accept).view_of(),
+        std.bytes.of_str(expected).view_of(),
+    )
+}
+
+// --- RFC 6455 Framing ---
+
+/// WebSocket frame opcodes.
+@derive(Copy, Eq)
+pub enum Opcode {
+    Continuation,
+    Text,
+    Binary,
+    Close,
+    Ping,
+    Pong,
+}
+
+priv fn opcode_to_byte(op: Opcode) -> u8 {
+    match op {
+        .Continuation => 0x0u8,
+        .Text => 0x1u8,
+        .Binary => 0x2u8,
+        .Close => 0x8u8,
+        .Ping => 0x9u8,
+        .Pong => 0xAu8,
+    }
+}
+
+priv fn opcode_from_byte(b: u8) -> Result<Opcode, WsError> {
+    if b == 0x0u8 { Result.Ok(Opcode.Continuation) }
+    else if b == 0x1u8 { Result.Ok(Opcode.Text) }
+    else if b == 0x2u8 { Result.Ok(Opcode.Binary) }
+    else if b == 0x8u8 { Result.Ok(Opcode.Close) }
+    else if b == 0x9u8 { Result.Ok(Opcode.Ping) }
+    else if b == 0xAu8 { Result.Ok(Opcode.Pong) }
+    else { Result.Err(WsError { message: "reserved or unknown WebSocket opcode $b" }) }
+}
+
+/// Returns whether `op` is a control frame (Close, Ping, Pong).
+pub fn is_control_opcode(op: Opcode) -> bool {
+    match op {
+        .Close => true,
+        .Ping => true,
+        .Pong => true,
+        _ => false,
+    }
+}
+
+/// A decoded or outbound RFC 6455 frame.
+pub struct Frame {
+    pub fin: bool,
+    pub rsv1: bool,
+    pub rsv2: bool,
+    pub rsv3: bool,
+    pub opcode: Opcode,
+    pub masked: bool,
+    pub mask_key: [u8; 4],
+    pub payload: Vec<u8>,
+}
+
+/// Result of decoding one frame from a stream buffer.
+pub struct DecodedFrame {
+    pub frame: Frame,
+    pub bytes_consumed: u64,
+}
+
+/// XOR-masks or unmasks `data` with a 4-byte RFC 6455 masking key.
+pub fn apply_mask(data: [u8], mask_key: [u8; 4]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in 0u64..data.len() {
+        out.push_byte(data[i] ^ mask_key[i & 3u64])
+    }
+    out
+}
+
+/// Encodes a WebSocket frame to wire bytes (enforcing RFC 6455 §5.5 control frame rules).
+pub fn encode_frame(frame: Frame) -> Vec<u8> fails { WsError } {
+    if is_control_opcode(frame.opcode) {
+        if !frame.fin {
+            fail WsError { message: "control frames must not be fragmented" }
+        }
+        if frame.payload.len() > 125u64 {
+            fail WsError { message: "control frame payload exceeds 125 bytes" }
+        }
+    }
+    let out: Vec<u8> = Vec.new()
+    let b0 = opcode_to_byte(frame.opcode)
+    if frame.fin { b0 = b0 | 0x80u8 }
+    if frame.rsv1 { b0 = b0 | 0x40u8 }
+    if frame.rsv2 { b0 = b0 | 0x20u8 }
+    if frame.rsv3 { b0 = b0 | 0x10u8 }
+    out.push_byte(b0)
+
+    let plen = frame.payload.len()
+    let mask_bit = if frame.masked { 0x80u8 } else { 0u8 }
+    if plen <= 125u64 {
+        out.push_byte(mask_bit | plen.to_u8())
+    } else if plen <= 65535u64 {
+        out.push_byte(mask_bit | 126u8)
+        out.push_u16_be(plen.to_u16())
+    } else {
+        out.push_byte(mask_bit | 127u8)
+        out.push_u64_be(plen)
+    }
+
+    if frame.masked {
+        for i in 0u64..4u64 {
+            out.push_byte(frame.mask_key[i])
+        }
+        for i in 0u64..plen {
+            out.push_byte(frame.payload[i] ^ frame.mask_key[i & 3u64])
+        }
+    } else {
+        for i in 0u64..plen {
+            out.push_byte(frame.payload[i])
+        }
+    }
+    out
+}
+
+/// Decodes one RFC 6455 frame from `data`. Returns `Option.None` if incomplete.
+pub fn decode_frame(data: [u8]) -> Option<DecodedFrame> fails { WsError } {
+    let total = data.len()
+    if total < 2u64 {
+        return Option.None
+    }
+    let b0 = data[0u64]
+    let b1 = data[1u64]
+    let fin = (b0 & 0x80u8) != 0u8
+    let rsv1 = (b0 & 0x40u8) != 0u8
+    let rsv2 = (b0 & 0x20u8) != 0u8
+    let rsv3 = (b0 & 0x10u8) != 0u8
+    if rsv1 || rsv2 || rsv3 {
+        fail WsError { message: "non-zero RSV bits without negotiated extension" }
+    }
+    let opcode = match opcode_from_byte(b0 & 0x0Fu8) {
+        .Ok(op) => op,
+        .Err(e) => fail e,
+    }
+    let masked = (b1 & 0x80u8) != 0u8
+    let len_code = (b1 & 0x7Fu8).to_u64()
+    let pos = 2u64
+    let payload_len = 0u64
+    if len_code <= 125u64 {
+        payload_len = len_code
+    } else if len_code == 126u64 {
+        if total < 4u64 { return Option.None }
+        payload_len = (data[2u64].to_u64() << 8u64) | data[3u64].to_u64()
+        if payload_len < 126u64 {
+            fail WsError { message: "non-minimal 16-bit WebSocket payload length" }
+        }
+        pos = 4u64
+    } else {
+        if total < 10u64 { return Option.None }
+        if (data[2u64] & 0x80u8) != 0u8 {
+            fail WsError { message: "64-bit WebSocket payload length MSB must be 0" }
+        }
+        let acc = 0u64
+        for i in 0u64..8u64 {
+            acc = (acc << 8u64) | data[2u64 + i].to_u64()
+        }
+        if acc <= 65535u64 {
+            fail WsError { message: "non-minimal 64-bit WebSocket payload length" }
+        }
+        payload_len = acc
+        pos = 10u64
+    }
+
+    if is_control_opcode(opcode) {
+        if !fin {
+            fail WsError { message: "fragmented control frame forbidden" }
+        }
+        if payload_len > 125u64 {
+            fail WsError { message: "control frame payload exceeds 125 bytes" }
+        }
+    }
+
+    let mask_key: [u8; 4] = [0u8; 4]
+    if masked {
+        if total < pos + 4u64 { return Option.None }
+        for i in 0u64..4u64 {
+            mask_key[i] = data[pos + i]
+        }
+        pos += 4u64
+    }
+    if total < pos + payload_len {
+        return Option.None
+    }
+    let payload: Vec<u8> = Vec.new()
+    if masked {
+        for i in 0u64..payload_len {
+            payload.push_byte(data[pos + i] ^ mask_key[i & 3u64])
+        }
+    } else {
+        for i in 0u64..payload_len {
+            payload.push_byte(data[pos + i])
+        }
+    }
+    let frame = Frame {
+        fin: fin,
+        rsv1: rsv1,
+        rsv2: rsv2,
+        rsv3: rsv3,
+        opcode: opcode,
+        masked: masked,
+        mask_key: mask_key,
+        payload: move payload,
+    }
+    Option.Some(DecodedFrame {
+        frame: move frame,
+        bytes_consumed: pos + payload_len,
+    })
+}
+
+/// Encodes a Close frame with status `code` and optional UTF-8 `reason`.
+pub fn encode_close_frame(code: u16, reason: str, mask_key: Option<[u8; 4]>) -> Vec<u8> fails { WsError } {
+    let payload: Vec<u8> = Vec.new()
+    payload.push_u16_be(code)
+    let rb = std.bytes.of_str(reason)
+    for i in 0u64..rb.len() {
+        payload.push_byte(rb[i])
+    }
+    let (masked, mk) = match mask_key {
+        .Some(k) => (true, k),
+        .None => (false, [0u8; 4]),
+    }
+    let frame = Frame {
+        fin: true,
+        rsv1: false,
+        rsv2: false,
+        rsv3: false,
+        opcode: Opcode.Close,
+        masked: masked,
+        mask_key: mk,
+        payload: move payload,
+    }
+    encode_frame(frame)?
+}
+
+/// Decodes a Close frame payload into `(status_code, reason)`.
+pub fn decode_close_payload(payload: [u8]) -> (Option<u16>, str) fails { WsError } {
+    if payload.len() == 0u64 {
+        return (Option.None, "")
+    }
+    if payload.len() == 1u64 {
+        fail WsError { message: "Close frame payload length 1 is invalid" }
+    }
+    let code = (payload[0u64].to_u16() << 8u16) | payload[1u64].to_u16()
+    let reason_bytes = std.bytes.Bytes.new()
+    for i in 2u64..payload.len() {
+        reason_bytes.push_byte(payload[i])
+    }
+    (Option.Some(code), std.text.from_utf8_lossy(reason_bytes.view_of()))
+}
+
+// --- Fragmentation Reassembler ---
+
+/// Reassembles fragmented WebSocket data messages while passing control frames through.
+pub struct Reassembler {
+    pub active: bool,
+    pub opcode: Opcode,
+    pub buffer: Vec<u8>,
+}
+
+/// Event produced by feeding a frame to `Reassembler`.
+pub enum ReassemblyEvent {
+    Pending,
+    Complete(Opcode, Vec<u8>),
+    Control(Frame),
+}
+
+/// Creates a new `Reassembler`.
+pub fn reassembler_new() -> Reassembler {
+    Reassembler {
+        active: false,
+        opcode: Opcode.Text,
+        buffer: Vec.new(),
+    }
+}
+
+/// Feeds one decoded frame into `r`.
+pub fn reassembler_push(mut r: Reassembler, move frame: Frame) -> ReassemblyEvent fails { WsError } {
+    if is_control_opcode(frame.opcode) {
+        return ReassemblyEvent.Control(move frame)
+    }
+    if frame.opcode == Opcode.Continuation {
+        if !r.active {
+            fail WsError { message: "unexpected Continuation frame without start frame" }
+        }
+        for i in 0u64..frame.payload.len() {
+            r.buffer.push_byte(frame.payload[i])
+        }
+        if frame.fin {
+            let op = r.opcode
+            let msg = move r.buffer
+            r.buffer = Vec.new()
+            r.active = false
+            ReassemblyEvent.Complete(op, move msg)
+        } else {
+            ReassemblyEvent.Pending
+        }
+    } else {
+        if r.active {
+            fail WsError { message: "new data frame started before fragmented message finished" }
+        }
+        if frame.fin {
+            ReassemblyEvent.Complete(frame.opcode, move frame.payload)
+        } else {
+            r.active = true
+            r.opcode = frame.opcode
+            r.buffer = move frame.payload
+            ReassemblyEvent.Pending
+        }
+    }
+}
+
+// --- Connection State Machine ---
+
+/// WebSocket connection lifecycle state (RFC 6455 §4, §7).
+@derive(Copy, Eq)
+pub enum WsState {
+    Connecting,
+    Open,
+    Closing,
+    Closed,
+}
+
+/// Action emitted by the WebSocket state machine on an inbound frame.
+pub enum WsAction {
+    None,
+    DeliverMessage(Opcode, Vec<u8>),
+    SendPong(Vec<u8>),
+    SendCloseAndClose(u16, str),
+    Closed(Option<u16>, str),
+}
+
+/// WebSocket connection state machine.
+pub struct Connection {
+    pub state: WsState,
+    pub close_code: Option<u16>,
+    pub close_reason: str,
+    pub reassembler: Reassembler,
+}
+
+/// Creates a new connection in `WsState.Connecting`.
+pub fn conn_new() -> Connection {
+    Connection {
+        state: WsState.Connecting,
+        close_code: Option.None,
+        close_reason: "",
+        reassembler: reassembler_new(),
+    }
+}
+
+/// Transitions a connecting connection to `WsState.Open` after handshake completes.
+pub fn conn_on_open(mut c: Connection) fails { WsError } {
+    if c.state != WsState.Connecting {
+        fail WsError { message: "cannot open WebSocket unless in Connecting state" }
+    }
+    c.state = WsState.Open
+}
+
+/// Initiates an orderly close handshake (`Open` -> `Closing`).
+pub fn conn_initiate_close(mut c: Connection, code: u16, reason: str) fails { WsError } {
+    if c.state != WsState.Open {
+        fail WsError { message: "cannot initiate close when not Open" }
+    }
+    c.state = WsState.Closing
+    c.close_code = Option.Some(code)
+    c.close_reason = reason.clone()
+}
+
+/// Processes a decoded inbound frame through the connection state machine.
+pub fn conn_on_frame(mut c: Connection, move frame: Frame) -> WsAction fails { WsError } {
+    if c.state == WsState.Connecting || c.state == WsState.Closed {
+        fail WsError { message: "received frame while WebSocket is not Open or Closing" }
+    }
+    let evt = reassembler_push(mut c.reassembler, move frame)?
+    match evt {
+        .Pending => WsAction.None,
+        .Complete(op, data) => {
+            if c.state == WsState.Closing {
+                WsAction.None
+            } else {
+                WsAction.DeliverMessage(op, move data)
+            }
+        },
+        .Control(ctrl) => {
+            match ctrl.opcode {
+                .Ping => WsAction.SendPong(move ctrl.payload),
+                .Pong => WsAction.None,
+                .Close => {
+                    let (code_opt, reason) = decode_close_payload(ctrl.payload.view_of())?
+                    let reply_code = match code_opt {
+                        .Some(k) => k,
+                        .None => CLOSE_NORMAL,
+                    }
+                    if c.state == WsState.Open {
+                        c.state = WsState.Closed
+                        c.close_code = code_opt
+                        c.close_reason = reason.clone()
+                        WsAction.SendCloseAndClose(reply_code, move reason)
+                    } else {
+                        c.state = WsState.Closed
+                        if c.close_code.is_none() {
+                            c.close_code = code_opt
+                            c.close_reason = reason.clone()
+                        }
+                        WsAction.Closed(code_opt, move reason)
+                    }
+                },
+                _ => WsAction.None,
+            }
+        },
+    }
+}

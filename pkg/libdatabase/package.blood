@@ -1,0 +1,7 @@
+/// Embedded database, migrations, IndexedDB, CookieJar, WebStorage (port of Ladybird LibDatabase).
+Package {
+    name: "libdatabase"
+    src: "."
+    caps: []
+    test_caps: [.Fs, .Env]
+}

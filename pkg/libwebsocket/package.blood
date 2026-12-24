@@ -1,0 +1,9 @@
+/// RFC 6455 WebSocket handshake, framing, masking, and state machine (port of Ladybird LibWebSocket).
+Package {
+    name: "libwebsocket"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "libcrypto" },
+    ]
+}

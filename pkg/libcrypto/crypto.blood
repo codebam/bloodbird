@@ -1,0 +1,1109 @@
+/// Pure-Blood cryptographic primitives and WebCrypto `SubtleCrypto` facade (port of Ladybird LibCrypto).
+namespace libcrypto;
+
+/// Error returned by cryptographic operations.
+pub struct CryptoError {
+    pub message: str,
+}
+
+/// Package version.
+pub fn version() -> str {
+    "0.1.0"
+}
+
+// --- Endian helpers ---
+
+priv fn load_u32_be(data: [u8], off: u64) -> u32 {
+    (data[off].to_u32() << 24u32)
+        | (data[off + 1u64].to_u32() << 16u32)
+        | (data[off + 2u64].to_u32() << 8u32)
+        | data[off + 3u64].to_u32()
+}
+
+priv fn load_u64_be(data: [u8], off: u64) -> u64 {
+    (data[off].to_u64() << 56u64)
+        | (data[off + 1u64].to_u64() << 48u64)
+        | (data[off + 2u64].to_u64() << 40u64)
+        | (data[off + 3u64].to_u64() << 32u64)
+        | (data[off + 4u64].to_u64() << 24u64)
+        | (data[off + 5u64].to_u64() << 16u64)
+        | (data[off + 6u64].to_u64() << 8u64)
+        | data[off + 7u64].to_u64()
+}
+
+priv fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push_u32_be(v)
+}
+
+priv fn push_u64_be(mut out: Vec<u8>, v: u64) {
+    out.push_u64_be(v)
+}
+
+priv fn write_u32_be(mut out: Vec<u8>, off: u64, v: u32) {
+    out[off] = ((v >> 24u32) & 0xFFu32).to_u8()
+    out[off + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[off + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[off + 3u64] = (v & 0xFFu32).to_u8()
+}
+
+// --- Constant-time comparison, Hex, Base64 ---
+
+/// Compares two byte slices without early-exit data-dependent branches on contents.
+pub fn constant_time_eq(a: [u8], b: [u8]) -> bool {
+    let al = a.len()
+    let bl = b.len()
+    let n = if al < bl { al } else { bl }
+    let diff = al ^ bl
+    for i in 0u64..n {
+        diff = diff | (a[i] ^ b[i]).to_u64()
+    }
+    diff == 0u64
+}
+
+priv fn hex_nibble_lower(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        Option.Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        Option.Some(b - 87u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        Option.Some(b - 55u8)
+    } else {
+        Option.None
+    }
+}
+
+/// Encodes bytes as lowercase hexadecimal.
+pub fn hex_encode(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..data.len() {
+        let b = data[i]
+        out.push_byte(hex_nibble_lower((b >> 4u8) & 0x0Fu8))
+        out.push_byte(hex_nibble_lower(b & 0x0Fu8))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Decodes hexadecimal text into bytes.
+pub fn hex_decode(s: str) -> Vec<u8> fails { CryptoError } {
+    let n = s.len()
+    if (n & 1u64) != 0u64 {
+        fail CryptoError { message: "hex string has odd length" }
+    }
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < n {
+        let hi = match hex_val(s.byte(i)) {
+            .Some(v) => v,
+            .None => fail CryptoError { message: "invalid hex digit" },
+        }
+        let lo = match hex_val(s.byte(i + 1u64)) {
+            .Some(v) => v,
+            .None => fail CryptoError { message: "invalid hex digit" },
+        }
+        out.push_byte((hi << 4u8) | lo)
+        i += 2u64
+    }
+    out
+}
+
+priv fn b64_char(idx: u8) -> u8 {
+    if idx < 26u8 {
+        65u8 + idx
+    } else if idx < 52u8 {
+        97u8 + (idx - 26u8)
+    } else if idx < 62u8 {
+        48u8 + (idx - 52u8)
+    } else if idx == 62u8 {
+        43u8
+    } else {
+        47u8
+    }
+}
+
+priv fn b64_val(b: u8) -> Option<u8> {
+    if b >= 65u8 && b <= 90u8 {
+        Option.Some(b - 65u8)
+    } else if b >= 97u8 && b <= 122u8 {
+        Option.Some(26u8 + (b - 97u8))
+    } else if b >= 48u8 && b <= 57u8 {
+        Option.Some(52u8 + (b - 48u8))
+    } else if b == 43u8 {
+        Option.Some(62u8)
+    } else if b == 47u8 {
+        Option.Some(63u8)
+    } else {
+        Option.None
+    }
+}
+
+/// Encodes bytes as standard RFC 4648 Base64 with `=` padding.
+pub fn base64_encode(data: [u8]) -> str {
+    let n = data.len()
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i + 3u64 <= n {
+        let a = data[i].to_u32()
+        let b = data[i + 1u64].to_u32()
+        let c = data[i + 2u64].to_u32()
+        let triple = (a << 16u32) | (b << 8u32) | c
+        out.push_byte(b64_char(((triple >> 18u32) & 0x3Fu32).to_u8()))
+        out.push_byte(b64_char(((triple >> 12u32) & 0x3Fu32).to_u8()))
+        out.push_byte(b64_char(((triple >> 6u32) & 0x3Fu32).to_u8()))
+        out.push_byte(b64_char((triple & 0x3Fu32).to_u8()))
+        i += 3u64
+    }
+    let rem = n - i
+    if rem == 1u64 {
+        let a = data[i].to_u32()
+        let triple = a << 16u32
+        out.push_byte(b64_char(((triple >> 18u32) & 0x3Fu32).to_u8()))
+        out.push_byte(b64_char(((triple >> 12u32) & 0x3Fu32).to_u8()))
+        out.push_byte(61u8)
+        out.push_byte(61u8)
+    } else if rem == 2u64 {
+        let a = data[i].to_u32()
+        let b = data[i + 1u64].to_u32()
+        let triple = (a << 16u32) | (b << 8u32)
+        out.push_byte(b64_char(((triple >> 18u32) & 0x3Fu32).to_u8()))
+        out.push_byte(b64_char(((triple >> 12u32) & 0x3Fu32).to_u8()))
+        out.push_byte(b64_char(((triple >> 6u32) & 0x3Fu32).to_u8()))
+        out.push_byte(61u8)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Decodes standard RFC 4648 Base64 text into bytes.
+pub fn base64_decode(s: str) -> Vec<u8> fails { CryptoError } {
+    let n = s.len()
+    if n == 0u64 {
+        return Vec.new()
+    }
+    if (n % 4u64) != 0u64 {
+        fail CryptoError { message: "base64 length must be a multiple of 4" }
+    }
+    let out: Vec<u8> = Vec.new()
+    let i = 0u64
+    while i < n {
+        let b0 = s.byte(i)
+        let b1 = s.byte(i + 1u64)
+        let b2 = s.byte(i + 2u64)
+        let b3 = s.byte(i + 3u64)
+        let v0 = match b64_val(b0) {
+            .Some(v) => v.to_u32(),
+            .None => fail CryptoError { message: "invalid base64 character" },
+        }
+        let v1 = match b64_val(b1) {
+            .Some(v) => v.to_u32(),
+            .None => fail CryptoError { message: "invalid base64 character" },
+        }
+        if b2 == 61u8 {
+            if b3 != 61u8 || i + 4u64 != n {
+                fail CryptoError { message: "invalid base64 padding" }
+            }
+            let triple = (v0 << 18u32) | (v1 << 12u32)
+            out.push_byte(((triple >> 16u32) & 0xFFu32).to_u8())
+        } else if b3 == 61u8 {
+            if i + 4u64 != n {
+                fail CryptoError { message: "invalid base64 padding" }
+            }
+            let v2 = match b64_val(b2) {
+                .Some(v) => v.to_u32(),
+                .None => fail CryptoError { message: "invalid base64 character" },
+            }
+            let triple = (v0 << 18u32) | (v1 << 12u32) | (v2 << 6u32)
+            out.push_byte(((triple >> 16u32) & 0xFFu32).to_u8())
+            out.push_byte(((triple >> 8u32) & 0xFFu32).to_u8())
+        } else {
+            let v2 = match b64_val(b2) {
+                .Some(v) => v.to_u32(),
+                .None => fail CryptoError { message: "invalid base64 character" },
+            }
+            let v3 = match b64_val(b3) {
+                .Some(v) => v.to_u32(),
+                .None => fail CryptoError { message: "invalid base64 character" },
+            }
+            let triple = (v0 << 18u32) | (v1 << 12u32) | (v2 << 6u32) | v3
+            out.push_byte(((triple >> 16u32) & 0xFFu32).to_u8())
+            out.push_byte(((triple >> 8u32) & 0xFFu32).to_u8())
+            out.push_byte((triple & 0xFFu32).to_u8())
+        }
+        i += 4u64
+    }
+    out
+}
+
+// --- SHA-1 (FIPS 180-4) ---
+
+/// Computes the 20-byte SHA-1 digest of `data`.
+pub fn sha1(data: [u8]) -> Vec<u8> {
+    let msg: Vec<u8> = Vec.new()
+    for i in 0u64..data.len() {
+        msg.push_byte(data[i])
+    }
+    let bit_len = data.len() * 8u64
+    msg.push_byte(0x80u8)
+    while (msg.len() % 64u64) != 56u64 {
+        msg.push_byte(0u8)
+    }
+    push_u64_be(mut msg, bit_len)
+
+    let h0 = 0x67452301u32
+    let h1 = 0xEFCDAB89u32
+    let h2 = 0x98BADCFEu32
+    let h3 = 0x10325476u32
+    let h4 = 0xC3D2E1F0u32
+
+    let w: [u32; 80] = [0u32; 80]
+    let off = 0u64
+    while off < msg.len() {
+        for t in 0u64..16u64 {
+            w[t] = load_u32_be(msg.view_of(), off + t * 4u64)
+        }
+        for t in 16u64..80u64 {
+            let x = w[t - 3u64] ^ w[t - 8u64] ^ w[t - 14u64] ^ w[t - 16u64]
+            w[t] = std.u32.rotate_left(x, 1u32)
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        for t in 0u64..80u64 {
+            let f = 0u32
+            let k = 0u32
+            if t < 20u64 {
+                f = (b & c) | ((~b) & d)
+                k = 0x5A827999u32
+            } else if t < 40u64 {
+                f = b ^ c ^ d
+                k = 0x6ED9EBA1u32
+            } else if t < 60u64 {
+                f = (b & c) | (b & d) | (c & d)
+                k = 0x8F1BBCDCu32
+            } else {
+                f = b ^ c ^ d
+                k = 0xCA62C1D6u32
+            }
+            let tmp = std.u32.wrapping_add(
+                std.u32.wrapping_add(std.u32.rotate_left(a, 5u32), f),
+                std.u32.wrapping_add(e, std.u32.wrapping_add(k, w[t])),
+            )
+            e = d
+            d = c
+            c = std.u32.rotate_left(b, 30u32)
+            b = a
+            a = tmp
+        }
+        h0 = std.u32.wrapping_add(h0, a)
+        h1 = std.u32.wrapping_add(h1, b)
+        h2 = std.u32.wrapping_add(h2, c)
+        h3 = std.u32.wrapping_add(h3, d)
+        h4 = std.u32.wrapping_add(h4, e)
+        off += 64u64
+    }
+
+    let out: Vec<u8> = Vec.new()
+    push_u32_be(mut out, h0)
+    push_u32_be(mut out, h1)
+    push_u32_be(mut out, h2)
+    push_u32_be(mut out, h3)
+    push_u32_be(mut out, h4)
+    out
+}
+
+// --- SHA-256 (FIPS 180-4) ---
+
+priv fn sha256_k(i: u64) -> u32 {
+    let ks: [u32; 64] = [
+        0x428A2F98u32, 0x71374491u32, 0xB5C0FBCFu32, 0xE9B5DBA5u32,
+        0x3956C25Bu32, 0x59F111F1u32, 0x923F82A4u32, 0xAB1C5ED5u32,
+        0xD807AA98u32, 0x12835B01u32, 0x243185BEu32, 0x550C7DC3u32,
+        0x72BE5D74u32, 0x80DEB1FEu32, 0x9BDC06A7u32, 0xC19BF174u32,
+        0xE49B69C1u32, 0xEFBE4786u32, 0x0FC19DC6u32, 0x240CA1CCu32,
+        0x2DE92C6Fu32, 0x4A7484AAu32, 0x5CB0A9DCu32, 0x76F988DAu32,
+        0x983E5152u32, 0xA831C66Du32, 0xB00327C8u32, 0xBF597FC7u32,
+        0xC6E00BF3u32, 0xD5A79147u32, 0x06CA6351u32, 0x14292967u32,
+        0x27B70A85u32, 0x2E1B2138u32, 0x4D2C6DFCu32, 0x53380D13u32,
+        0x650A7354u32, 0x766A0ABBu32, 0x81C2C92Eu32, 0x92722C85u32,
+        0xA2BFE8A1u32, 0xA81A664Bu32, 0xC24B8B70u32, 0xC76C51A3u32,
+        0xD192E819u32, 0xD6990624u32, 0xF40E3585u32, 0x106AA070u32,
+        0x19A4C116u32, 0x1E376C08u32, 0x2748774Cu32, 0x34B0BCB5u32,
+        0x391C0CB3u32, 0x4ED8AA4Au32, 0x5B9CCA4Fu32, 0x682E6FF3u32,
+        0x748F82EEu32, 0x78A5636Fu32, 0x84C87814u32, 0x8CC70208u32,
+        0x90BEFFFAu32, 0xA4506CEBu32, 0xBEF9A3F7u32, 0xC67178F2u32,
+    ]
+    ks[i]
+}
+
+/// Computes the 32-byte SHA-256 digest of `data`.
+pub fn sha256(data: [u8]) -> Vec<u8> {
+    let msg: Vec<u8> = Vec.new()
+    for i in 0u64..data.len() {
+        msg.push_byte(data[i])
+    }
+    let bit_len = data.len() * 8u64
+    msg.push_byte(0x80u8)
+    while (msg.len() % 64u64) != 56u64 {
+        msg.push_byte(0u8)
+    }
+    push_u64_be(mut msg, bit_len)
+
+    let h0 = 0x6A09E667u32
+    let h1 = 0xBB67AE85u32
+    let h2 = 0x3C6EF372u32
+    let h3 = 0xA54FF53Au32
+    let h4 = 0x510E527Fu32
+    let h5 = 0x9B05688Cu32
+    let h6 = 0x1F83D9ABu32
+    let h7 = 0x5BE0CD19u32
+
+    let w: [u32; 64] = [0u32; 64]
+    let off = 0u64
+    while off < msg.len() {
+        for t in 0u64..16u64 {
+            w[t] = load_u32_be(msg.view_of(), off + t * 4u64)
+        }
+        for t in 16u64..64u64 {
+            let x0 = w[t - 15u64]
+            let s0 = std.u32.rotate_right(x0, 7u32) ^ std.u32.rotate_right(x0, 18u32) ^ (x0 >> 3u32)
+            let x1 = w[t - 2u64]
+            let s1 = std.u32.rotate_right(x1, 17u32) ^ std.u32.rotate_right(x1, 19u32) ^ (x1 >> 10u32)
+            w[t] = std.u32.wrapping_add(
+                std.u32.wrapping_add(w[t - 16u64], s0),
+                std.u32.wrapping_add(w[t - 7u64], s1),
+            )
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        let f = h5
+        let g = h6
+        let h = h7
+        for t in 0u64..64u64 {
+            let big_s1 = std.u32.rotate_right(e, 6u32) ^ std.u32.rotate_right(e, 11u32) ^ std.u32.rotate_right(e, 25u32)
+            let ch = (e & f) ^ ((~e) & g)
+            let t1 = std.u32.wrapping_add(
+                std.u32.wrapping_add(h, big_s1),
+                std.u32.wrapping_add(ch, std.u32.wrapping_add(sha256_k(t), w[t])),
+            )
+            let big_s0 = std.u32.rotate_right(a, 2u32) ^ std.u32.rotate_right(a, 13u32) ^ std.u32.rotate_right(a, 22u32)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let t2 = std.u32.wrapping_add(big_s0, maj)
+            h = g
+            g = f
+            f = e
+            e = std.u32.wrapping_add(d, t1)
+            d = c
+            c = b
+            b = a
+            a = std.u32.wrapping_add(t1, t2)
+        }
+        h0 = std.u32.wrapping_add(h0, a)
+        h1 = std.u32.wrapping_add(h1, b)
+        h2 = std.u32.wrapping_add(h2, c)
+        h3 = std.u32.wrapping_add(h3, d)
+        h4 = std.u32.wrapping_add(h4, e)
+        h5 = std.u32.wrapping_add(h5, f)
+        h6 = std.u32.wrapping_add(h6, g)
+        h7 = std.u32.wrapping_add(h7, h)
+        off += 64u64
+    }
+
+    let out: Vec<u8> = Vec.new()
+    push_u32_be(mut out, h0)
+    push_u32_be(mut out, h1)
+    push_u32_be(mut out, h2)
+    push_u32_be(mut out, h3)
+    push_u32_be(mut out, h4)
+    push_u32_be(mut out, h5)
+    push_u32_be(mut out, h6)
+    push_u32_be(mut out, h7)
+    out
+}
+
+// --- SHA-512 (FIPS 180-4) ---
+
+priv fn sha512_k(i: u64) -> u64 {
+    let ks: [u64; 80] = [
+        0x428A2F98D728AE22u64, 0x7137449123EF65CDu64, 0xB5C0FBCFEC4D3B2Fu64, 0xE9B5DBA58189DBBCu64,
+        0x3956C25BF348B538u64, 0x59F111F1B605D019u64, 0x923F82A4AF194F9Bu64, 0xAB1C5ED5DA6D8118u64,
+        0xD807AA98A3030242u64, 0x12835B0145706FBEu64, 0x243185BE4EE4B28Cu64, 0x550C7DC3D5FFB4E2u64,
+        0x72BE5D74F27B896Fu64, 0x80DEB1FE3B1696B1u64, 0x9BDC06A725C71235u64, 0xC19BF174CF692694u64,
+        0xE49B69C19EF14AD2u64, 0xEFBE4786384F25E3u64, 0x0FC19DC68B8CD5B5u64, 0x240CA1CC77AC9C65u64,
+        0x2DE92C6F592B0275u64, 0x4A7484AA6EA6E483u64, 0x5CB0A9DCBD41FBD4u64, 0x76F988DA831153B5u64,
+        0x983E5152EE66DFABu64, 0xA831C66D2DB43210u64, 0xB00327C898FB213Fu64, 0xBF597FC7BEEF0EE4u64,
+        0xC6E00BF33DA88FC2u64, 0xD5A79147930AA725u64, 0x06CA6351E003826Fu64, 0x142929670A0E6E70u64,
+        0x27B70A8546D22FFCu64, 0x2E1B21385C26C926u64, 0x4D2C6DFC5AC42AEDu64, 0x53380D139D95B3DFu64,
+        0x650A73548BAF63DEu64, 0x766A0ABB3C77B2A8u64, 0x81C2C92E47EDAEE6u64, 0x92722C851482353Bu64,
+        0xA2BFE8A14CF10364u64, 0xA81A664BBC423001u64, 0xC24B8B70D0F89791u64, 0xC76C51A30654BE30u64,
+        0xD192E819D6EF5218u64, 0xD69906245565A910u64, 0xF40E35855771202Au64, 0x106AA07032BBD1B8u64,
+        0x19A4C116B8D2D0C8u64, 0x1E376C085141AB53u64, 0x2748774CDF8EEB99u64, 0x34B0BCB5E19B48A8u64,
+        0x391C0CB3C5C95A63u64, 0x4ED8AA4AE3418ACBu64, 0x5B9CCA4F7763E373u64, 0x682E6FF3D6B2B8A3u64,
+        0x748F82EE5DEFB2FCu64, 0x78A5636F43172F60u64, 0x84C87814A1F0AB72u64, 0x8CC702081A6439ECu64,
+        0x90BEFFFA23631E28u64, 0xA4506CEBDE82BDE9u64, 0xBEF9A3F7B2C67915u64, 0xC67178F2E372532Bu64,
+        0xCA273ECEEA26619Cu64, 0xD186B8C721C0C207u64, 0xEADA7DD6CDE0EB1Eu64, 0xF57D4F7FEE6ED178u64,
+        0x06F067AA72176FBAu64, 0x0A637DC5A2C898A6u64, 0x113F9804BEF90DAEu64, 0x1B710B35131C471Bu64,
+        0x28DB77F523047D84u64, 0x32CAAB7B40C72493u64, 0x3C9EBE0A15C9BEBCu64, 0x431D67C49C100D4Cu64,
+        0x4CC5D4BECB3E42B6u64, 0x597F299CFC657E2Au64, 0x5FCB6FAB3AD6FAECu64, 0x6C44198C4A475817u64,
+    ]
+    ks[i]
+}
+
+/// Computes the 64-byte SHA-512 digest of `data`.
+pub fn sha512(data: [u8]) -> Vec<u8> {
+    let msg: Vec<u8> = Vec.new()
+    for i in 0u64..data.len() {
+        msg.push_byte(data[i])
+    }
+    let bit_len_lo = data.len() * 8u64
+    let bit_len_hi = data.len() >> 61u64
+    msg.push_byte(0x80u8)
+    while (msg.len() % 128u64) != 112u64 {
+        msg.push_byte(0u8)
+    }
+    push_u64_be(mut msg, bit_len_hi)
+    push_u64_be(mut msg, bit_len_lo)
+
+    let h0 = 0x6A09E667F3BCC908u64
+    let h1 = 0xBB67AE8584CAA73Bu64
+    let h2 = 0x3C6EF372FE94F82Bu64
+    let h3 = 0xA54FF53A5F1D36F1u64
+    let h4 = 0x510E527FADE682D1u64
+    let h5 = 0x9B05688C2B3E6C1Fu64
+    let h6 = 0x1F83D9ABFB41BD6Bu64
+    let h7 = 0x5BE0CD19137E2179u64
+
+    let w: [u64; 80] = [0u64; 80]
+    let off = 0u64
+    while off < msg.len() {
+        for t in 0u64..16u64 {
+            w[t] = load_u64_be(msg.view_of(), off + t * 8u64)
+        }
+        for t in 16u64..80u64 {
+            let x0 = w[t - 15u64]
+            let s0 = std.u64.rotate_right(x0, 1u64) ^ std.u64.rotate_right(x0, 8u64) ^ (x0 >> 7u64)
+            let x1 = w[t - 2u64]
+            let s1 = std.u64.rotate_right(x1, 19u64) ^ std.u64.rotate_right(x1, 61u64) ^ (x1 >> 6u64)
+            w[t] = std.u64.wrapping_add(
+                std.u64.wrapping_add(w[t - 16u64], s0),
+                std.u64.wrapping_add(w[t - 7u64], s1),
+            )
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        let f = h5
+        let g = h6
+        let h = h7
+        for t in 0u64..80u64 {
+            let big_s1 = std.u64.rotate_right(e, 14u64) ^ std.u64.rotate_right(e, 18u64) ^ std.u64.rotate_right(e, 41u64)
+            let ch = (e & f) ^ ((~e) & g)
+            let t1 = std.u64.wrapping_add(
+                std.u64.wrapping_add(h, big_s1),
+                std.u64.wrapping_add(ch, std.u64.wrapping_add(sha512_k(t), w[t])),
+            )
+            let big_s0 = std.u64.rotate_right(a, 28u64) ^ std.u64.rotate_right(a, 34u64) ^ std.u64.rotate_right(a, 39u64)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let t2 = std.u64.wrapping_add(big_s0, maj)
+            h = g
+            g = f
+            f = e
+            e = std.u64.wrapping_add(d, t1)
+            d = c
+            c = b
+            b = a
+            a = std.u64.wrapping_add(t1, t2)
+        }
+        h0 = std.u64.wrapping_add(h0, a)
+        h1 = std.u64.wrapping_add(h1, b)
+        h2 = std.u64.wrapping_add(h2, c)
+        h3 = std.u64.wrapping_add(h3, d)
+        h4 = std.u64.wrapping_add(h4, e)
+        h5 = std.u64.wrapping_add(h5, f)
+        h6 = std.u64.wrapping_add(h6, g)
+        h7 = std.u64.wrapping_add(h7, h)
+        off += 128u64
+    }
+
+    let out: Vec<u8> = Vec.new()
+    push_u64_be(mut out, h0)
+    push_u64_be(mut out, h1)
+    push_u64_be(mut out, h2)
+    push_u64_be(mut out, h3)
+    push_u64_be(mut out, h4)
+    push_u64_be(mut out, h5)
+    push_u64_be(mut out, h6)
+    push_u64_be(mut out, h7)
+    out
+}
+
+// --- HMAC (RFC 2104 / RFC 4231) ---
+
+/// Computes HMAC-SHA256 over `msg` with `key`.
+pub fn hmac_sha256(key: [u8], msg: [u8]) -> Vec<u8> {
+    let kblock: [u8; 64] = [0u8; 64]
+    if key.len() > 64u64 {
+        let hk = sha256(key)
+        for i in 0u64..hk.len() {
+            kblock[i] = hk[i]
+        }
+    } else {
+        for i in 0u64..key.len() {
+            kblock[i] = key[i]
+        }
+    }
+    let inner: Vec<u8> = Vec.new()
+    for i in 0u64..64u64 {
+        inner.push_byte(kblock[i] ^ 0x36u8)
+    }
+    for i in 0u64..msg.len() {
+        inner.push_byte(msg[i])
+    }
+    let ihash = sha256(inner.view_of())
+    let outer: Vec<u8> = Vec.new()
+    for i in 0u64..64u64 {
+        outer.push_byte(kblock[i] ^ 0x5Cu8)
+    }
+    for i in 0u64..ihash.len() {
+        outer.push_byte(ihash[i])
+    }
+    sha256(outer.view_of())
+}
+
+/// Computes HMAC-SHA512 over `msg` with `key`.
+pub fn hmac_sha512(key: [u8], msg: [u8]) -> Vec<u8> {
+    let kblock: [u8; 128] = [0u8; 128]
+    if key.len() > 128u64 {
+        let hk = sha512(key)
+        for i in 0u64..hk.len() {
+            kblock[i] = hk[i]
+        }
+    } else {
+        for i in 0u64..key.len() {
+            kblock[i] = key[i]
+        }
+    }
+    let inner: Vec<u8> = Vec.new()
+    for i in 0u64..128u64 {
+        inner.push_byte(kblock[i] ^ 0x36u8)
+    }
+    for i in 0u64..msg.len() {
+        inner.push_byte(msg[i])
+    }
+    let ihash = sha512(inner.view_of())
+    let outer: Vec<u8> = Vec.new()
+    for i in 0u64..128u64 {
+        outer.push_byte(kblock[i] ^ 0x5Cu8)
+    }
+    for i in 0u64..ihash.len() {
+        outer.push_byte(ihash[i])
+    }
+    sha512(outer.view_of())
+}
+
+// --- HKDF-SHA256 (RFC 5869) ---
+
+/// RFC 5869 HKDF-Extract using HMAC-SHA256.
+pub fn hkdf_extract_sha256(salt: [u8], ikm: [u8]) -> Vec<u8> {
+    if salt.len() == 0u64 {
+        let zeros: [u8; 32] = [0u8; 32]
+        hmac_sha256(zeros, ikm)
+    } else {
+        hmac_sha256(salt, ikm)
+    }
+}
+
+/// RFC 5869 HKDF-Expand using HMAC-SHA256.
+pub fn hkdf_expand_sha256(prk: [u8], info: [u8], out_len: u64) -> Vec<u8> fails { CryptoError } {
+    if out_len > 255u64 * 32u64 {
+        fail CryptoError { message: "HKDF output length exceeds 255 * 32 bytes" }
+    }
+    let okm: Vec<u8> = Vec.new()
+    let prev: Vec<u8> = Vec.new()
+    let counter = 1u8
+    while okm.len() < out_len {
+        let input: Vec<u8> = Vec.new()
+        for i in 0u64..prev.len() {
+            input.push_byte(prev[i])
+        }
+        for i in 0u64..info.len() {
+            input.push_byte(info[i])
+        }
+        input.push_byte(counter)
+        let block = hmac_sha256(prk, input.view_of())
+        let take = out_len - okm.len()
+        if take > block.len() {
+            take = block.len()
+        }
+        for i in 0u64..take {
+            okm.push_byte(block[i])
+        }
+        prev = move block
+        counter = std.u8.wrapping_add(counter, 1u8)
+    }
+    okm
+}
+
+/// Combined RFC 5869 HKDF-SHA256 (Extract + Expand).
+pub fn hkdf_sha256(salt: [u8], ikm: [u8], info: [u8], out_len: u64) -> Vec<u8> fails { CryptoError } {
+    let prk = hkdf_extract_sha256(salt, ikm)
+    hkdf_expand_sha256(prk.view_of(), info, out_len)?
+}
+
+// --- PBKDF2-HMAC-SHA256 (RFC 6070 / RFC 8018) ---
+
+/// Derives `dk_len` bytes using PBKDF2-HMAC-SHA256.
+pub fn pbkdf2_hmac_sha256(password: [u8], salt: [u8], iterations: u32, dk_len: u64) -> Vec<u8> fails { CryptoError } {
+    if iterations == 0u32 {
+        fail CryptoError { message: "PBKDF2 iterations must be >= 1" }
+    }
+    if dk_len == 0u64 {
+        fail CryptoError { message: "PBKDF2 dk_len must be >= 1" }
+    }
+    let blocks = (dk_len + 31u64) / 32u64
+    let dk: Vec<u8> = Vec.new()
+    for b in 1u64..(blocks + 1u64) {
+        let init: Vec<u8> = Vec.new()
+        for i in 0u64..salt.len() {
+            init.push_byte(salt[i])
+        }
+        push_u32_be(mut init, b.to_u32())
+        let u = hmac_sha256(password, init.view_of())
+        let t: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 {
+            t[i] = u[i]
+        }
+        for _iter in 1u32..iterations {
+            u = hmac_sha256(password, u.view_of())
+            for i in 0u64..32u64 {
+                t[i] = t[i] ^ u[i]
+            }
+        }
+        let take = dk_len - dk.len()
+        if take > 32u64 {
+            take = 32u64
+        }
+        for i in 0u64..take {
+            dk.push_byte(t[i])
+        }
+    }
+    dk
+}
+
+// --- AES-128 / AES-256 (FIPS 197) + GCM (NIST SP 800-38D) ---
+
+priv fn aes_sbox(i: u8) -> u8 {
+    let sb: [u8; 256] = [
+        0x63u8, 0x7Cu8, 0x77u8, 0x7Bu8, 0xF2u8, 0x6Bu8, 0x6Fu8, 0xC5u8, 0x30u8, 0x01u8, 0x67u8, 0x2Bu8, 0xFEu8, 0xD7u8, 0xABu8, 0x76u8,
+        0xCAu8, 0x82u8, 0xC9u8, 0x7Du8, 0xFAu8, 0x59u8, 0x47u8, 0xF0u8, 0xADu8, 0xD4u8, 0xA2u8, 0xAFu8, 0x9Cu8, 0xA4u8, 0x72u8, 0xC0u8,
+        0xB7u8, 0xFDu8, 0x93u8, 0x26u8, 0x36u8, 0x3Fu8, 0xF7u8, 0xCCu8, 0x34u8, 0xA5u8, 0xE5u8, 0xF1u8, 0x71u8, 0xD8u8, 0x31u8, 0x15u8,
+        0x04u8, 0xC7u8, 0x23u8, 0xC3u8, 0x18u8, 0x96u8, 0x05u8, 0x9Au8, 0x07u8, 0x12u8, 0x80u8, 0xE2u8, 0xEBu8, 0x27u8, 0xB2u8, 0x75u8,
+        0x09u8, 0x83u8, 0x2Cu8, 0x1Au8, 0x1Bu8, 0x6Eu8, 0x5Au8, 0xA0u8, 0x52u8, 0x3Bu8, 0xD6u8, 0xB3u8, 0x29u8, 0xE3u8, 0x2Fu8, 0x84u8,
+        0x53u8, 0xD1u8, 0x00u8, 0xEDu8, 0x20u8, 0xFCu8, 0xB1u8, 0x5Bu8, 0x6Au8, 0xCBu8, 0xBEu8, 0x39u8, 0x4Au8, 0x4Cu8, 0x58u8, 0xCFu8,
+        0xD0u8, 0xEFu8, 0xAAu8, 0xFBu8, 0x43u8, 0x4Du8, 0x33u8, 0x85u8, 0x45u8, 0xF9u8, 0x02u8, 0x7Fu8, 0x50u8, 0x3Cu8, 0x9Fu8, 0xA8u8,
+        0x51u8, 0xA3u8, 0x40u8, 0x8Fu8, 0x92u8, 0x9Du8, 0x38u8, 0xF5u8, 0xBCu8, 0xB6u8, 0xDAu8, 0x21u8, 0x10u8, 0xFFu8, 0xF3u8, 0xD2u8,
+        0xCDu8, 0x0Cu8, 0x13u8, 0xECu8, 0x5Fu8, 0x97u8, 0x44u8, 0x17u8, 0xC4u8, 0xA7u8, 0x7Eu8, 0x3Du8, 0x64u8, 0x5Du8, 0x19u8, 0x73u8,
+        0x60u8, 0x81u8, 0x4Fu8, 0xDCu8, 0x22u8, 0x2Au8, 0x90u8, 0x88u8, 0x46u8, 0xEEu8, 0xB8u8, 0x14u8, 0xDEu8, 0x5Eu8, 0x0Bu8, 0xDBu8,
+        0xE0u8, 0x32u8, 0x3Au8, 0x0Au8, 0x49u8, 0x06u8, 0x24u8, 0x5Cu8, 0xC2u8, 0xD3u8, 0xACu8, 0x62u8, 0x91u8, 0x95u8, 0xE4u8, 0x79u8,
+        0xE7u8, 0xC8u8, 0x37u8, 0x6Du8, 0x8Du8, 0xD5u8, 0x4Eu8, 0xA9u8, 0x6Cu8, 0x56u8, 0xF4u8, 0xEAu8, 0x65u8, 0x7Au8, 0xAEu8, 0x08u8,
+        0xBAu8, 0x78u8, 0x25u8, 0x2Eu8, 0x1Cu8, 0xA6u8, 0xB4u8, 0xC6u8, 0xE8u8, 0xDDu8, 0x74u8, 0x1Fu8, 0x4Bu8, 0xBDu8, 0x8Bu8, 0x8Au8,
+        0x70u8, 0x3Eu8, 0xB5u8, 0x66u8, 0x48u8, 0x03u8, 0xF6u8, 0x0Eu8, 0x61u8, 0x35u8, 0x57u8, 0xB9u8, 0x86u8, 0xC1u8, 0x1Du8, 0x9Eu8,
+        0xE1u8, 0xF8u8, 0x98u8, 0x11u8, 0x69u8, 0xD9u8, 0x8Eu8, 0x94u8, 0x9Bu8, 0x1Eu8, 0x87u8, 0xE9u8, 0xCEu8, 0x55u8, 0x28u8, 0xDFu8,
+        0x8Cu8, 0xA1u8, 0x89u8, 0x0Du8, 0xBFu8, 0xE6u8, 0x42u8, 0x68u8, 0x41u8, 0x99u8, 0x2Du8, 0x0Fu8, 0xB0u8, 0x54u8, 0xBBu8, 0x16u8,
+    ]
+    sb[i.to_u64()]
+}
+
+priv fn aes_rcon(i: u64) -> u8 {
+    let rc: [u8; 11] = [0x00u8, 0x01u8, 0x02u8, 0x04u8, 0x08u8, 0x10u8, 0x20u8, 0x40u8, 0x80u8, 0x1Bu8, 0x36u8]
+    rc[i]
+}
+
+priv fn xtime(a: u8) -> u8 {
+    let hi = (a & 0x80u8) != 0u8
+    let shifted = (a << 1u8) & 0xFFu8
+    if hi { shifted ^ 0x1Bu8 } else { shifted }
+}
+
+priv fn aes_key_expansion(key: [u8]) -> (Vec<u8>, u64) fails { CryptoError } {
+    let kl = key.len()
+    let nk = 0u64
+    let nr = 0u64
+    if kl == 16u64 {
+        nk = 4u64
+        nr = 10u64
+    } else if kl == 32u64 {
+        nk = 8u64
+        nr = 14u64
+    } else {
+        fail CryptoError { message: "AES key must be 16 or 32 bytes" }
+    }
+    let total_bytes = 16u64 * (nr + 1u64)
+    let rk: Vec<u8> = Vec.new()
+    for i in 0u64..total_bytes {
+        rk.push_byte(0u8)
+    }
+    for i in 0u64..kl {
+        rk[i] = key[i]
+    }
+    let total_words = 4u64 * (nr + 1u64)
+    for wi in nk..total_words {
+        let prev = (wi - 1u64) * 4u64
+        let t0 = rk[prev]
+        let t1 = rk[prev + 1u64]
+        let t2 = rk[prev + 2u64]
+        let t3 = rk[prev + 3u64]
+        if (wi % nk) == 0u64 {
+            let tmp = t0
+            t0 = aes_sbox(t1) ^ aes_rcon(wi / nk)
+            t1 = aes_sbox(t2)
+            t2 = aes_sbox(t3)
+            t3 = aes_sbox(tmp)
+        } else if nk > 6u64 && (wi % nk) == 4u64 {
+            t0 = aes_sbox(t0)
+            t1 = aes_sbox(t1)
+            t2 = aes_sbox(t2)
+            t3 = aes_sbox(t3)
+        }
+        let dst = wi * 4u64
+        let src = (wi - nk) * 4u64
+        rk[dst] = rk[src] ^ t0
+        rk[dst + 1u64] = rk[src + 1u64] ^ t1
+        rk[dst + 2u64] = rk[src + 2u64] ^ t2
+        rk[dst + 3u64] = rk[src + 3u64] ^ t3
+    }
+    (rk, nr)
+}
+
+priv fn aes_encrypt_block_rk(rk: [u8], nr: u64, block: [u8]) -> [u8; 16] {
+    let s: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        s[i] = block[i] ^ rk[i]
+    }
+    for round in 1u64..(nr + 1u64) {
+        // SubBytes
+        for i in 0u64..16u64 {
+            s[i] = aes_sbox(s[i])
+        }
+        // ShiftRows (column-major state)
+        let t1 = s[1u64]
+        s[1u64] = s[5u64]
+        s[5u64] = s[9u64]
+        s[9u64] = s[13u64]
+        s[13u64] = t1
+
+        let t2 = s[2u64]
+        let t6 = s[6u64]
+        s[2u64] = s[10u64]
+        s[6u64] = s[14u64]
+        s[10u64] = t2
+        s[14u64] = t6
+
+        let t15 = s[15u64]
+        s[15u64] = s[11u64]
+        s[11u64] = s[7u64]
+        s[7u64] = s[3u64]
+        s[3u64] = t15
+
+        // MixColumns (except final round)
+        if round < nr {
+            for col in 0u64..4u64 {
+                let c = col * 4u64
+                let a0 = s[c]
+                let a1 = s[c + 1u64]
+                let a2 = s[c + 2u64]
+                let a3 = s[c + 3u64]
+                let x = a0 ^ a1 ^ a2 ^ a3
+                s[c] = a0 ^ x ^ xtime(a0 ^ a1)
+                s[c + 1u64] = a1 ^ x ^ xtime(a1 ^ a2)
+                s[c + 2u64] = a2 ^ x ^ xtime(a2 ^ a3)
+                s[c + 3u64] = a3 ^ x ^ xtime(a3 ^ a0)
+            }
+        }
+        // AddRoundKey
+        let roff = round * 16u64
+        for i in 0u64..16u64 {
+            s[i] = s[i] ^ rk[roff + i]
+        }
+    }
+    s
+}
+
+/// Encrypts a single 16-byte block with AES-128 or AES-256.
+pub fn aes_encrypt_block(key: [u8], block: [u8]) -> Vec<u8> fails { CryptoError } {
+    if block.len() != 16u64 {
+        fail CryptoError { message: "AES block must be 16 bytes" }
+    }
+    let (rk, nr) = aes_key_expansion(key)?
+    let out_arr = aes_encrypt_block_rk(rk.view_of(), nr, block)
+    let out: Vec<u8> = Vec.new()
+    for i in 0u64..16u64 {
+        out.push_byte(out_arr[i])
+    }
+    out
+}
+
+// GF(2^128) multiplication for GHASH (NIST SP 800-38D Algorithm 1)
+priv fn gf128_mul(x: [u8; 16], y: [u8; 16]) -> [u8; 16] {
+    let z: [u8; 16] = [0u8; 16]
+    let v: [u8; 16] = y
+    for i in 0u64..16u64 {
+        let xb = x[i]
+        for bit in 0u8..8u8 {
+            let mask = (xb >> (7u8 - bit)) & 1u8
+            if mask != 0u8 {
+                for k in 0u64..16u64 {
+                    z[k] = z[k] ^ v[k]
+                }
+            }
+            let lsb = v[15u64] & 1u8
+            let carry = 0u8
+            for k in 0u64..16u64 {
+                let next_carry = v[k] & 1u8
+                v[k] = ((v[k] >> 1u8) | (carry << 7u8)) & 0xFFu8
+                carry = next_carry
+            }
+            if lsb != 0u8 {
+                v[0u64] = v[0u64] ^ 0xE1u8
+            }
+        }
+    }
+    z
+}
+
+priv fn ghash_update(mut acc: [u8; 16], h: [u8; 16], data: [u8]) -> [u8; 16] {
+    let off = 0u64
+    let n = data.len()
+    while off < n {
+        let chunk = n - off
+        if chunk > 16u64 {
+            chunk = 16u64
+        }
+        for i in 0u64..chunk {
+            acc[i] = acc[i] ^ data[off + i]
+        }
+        acc = gf128_mul(acc, h)
+        off += 16u64
+    }
+    acc
+}
+
+priv fn ghash_compute(h: [u8; 16], aad: [u8], ct: [u8]) -> [u8; 16] {
+    let acc: [u8; 16] = [0u8; 16]
+    acc = ghash_update(mut acc, h, aad)
+    acc = ghash_update(mut acc, h, ct)
+    let lens: [u8; 16] = [0u8; 16]
+    let aad_bits = aad.len() * 8u64
+    let ct_bits = ct.len() * 8u64
+    for i in 0u64..8u64 {
+        let sh = (7u64 - i) * 8u64
+        lens[i] = ((aad_bits >> sh) & 0xFFu64).to_u8()
+        lens[8u64 + i] = ((ct_bits >> sh) & 0xFFu64).to_u8()
+    }
+    for i in 0u64..16u64 {
+        acc[i] = acc[i] ^ lens[i]
+    }
+    gf128_mul(acc, h)
+}
+
+priv fn gcm_j0(h: [u8; 16], iv: [u8]) -> [u8; 16] {
+    let j0: [u8; 16] = [0u8; 16]
+    if iv.len() == 12u64 {
+        for i in 0u64..12u64 {
+            j0[i] = iv[i]
+        }
+        j0[15u64] = 1u8
+        return j0
+    }
+    let acc: [u8; 16] = [0u8; 16]
+    acc = ghash_update(mut acc, h, iv)
+    let iv_bits = iv.len() * 8u64
+    let len_blk: [u8; 16] = [0u8; 16]
+    for i in 0u64..8u64 {
+        let sh = (7u64 - i) * 8u64
+        len_blk[8u64 + i] = ((iv_bits >> sh) & 0xFFu64).to_u8()
+    }
+    for i in 0u64..16u64 {
+        acc[i] = acc[i] ^ len_blk[i]
+    }
+    gf128_mul(acc, h)
+}
+
+priv fn inc32(ctr: [u8; 16]) -> [u8; 16] {
+    let out: [u8; 16] = ctr
+    let v = (out[12u64].to_u32() << 24u32)
+        | (out[13u64].to_u32() << 16u32)
+        | (out[14u64].to_u32() << 8u32)
+        | out[15u64].to_u32()
+    let nv = std.u32.wrapping_add(v, 1u32)
+    out[12u64] = ((nv >> 24u32) & 0xFFu32).to_u8()
+    out[13u64] = ((nv >> 16u32) & 0xFFu32).to_u8()
+    out[14u64] = ((nv >> 8u32) & 0xFFu32).to_u8()
+    out[15u64] = (nv & 0xFFu32).to_u8()
+    out
+}
+
+priv fn gctr(rk: [u8], nr: u64, icb: [u8; 16], input: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let cb = icb
+    let off = 0u64
+    let n = input.len()
+    while off < n {
+        let ks = aes_encrypt_block_rk(rk, nr, cb)
+        let chunk = n - off
+        if chunk > 16u64 {
+            chunk = 16u64
+        }
+        for i in 0u64..chunk {
+            out.push_byte(input[off + i] ^ ks[i])
+        }
+        cb = inc32(cb)
+        off += 16u64
+    }
+    out
+}
+
+/// Encrypts `plaintext` with AES-128-GCM or AES-256-GCM, returning `ciphertext || tag(16)`.
+pub fn aes_gcm_encrypt(key: [u8], iv: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> fails { CryptoError } {
+    if iv.len() == 0u64 {
+        fail CryptoError { message: "AES-GCM IV must be non-empty" }
+    }
+    let (rk, nr) = aes_key_expansion(key)?
+    let zero: [u8; 16] = [0u8; 16]
+    let h = aes_encrypt_block_rk(rk.view_of(), nr, zero)
+    let j0 = gcm_j0(h, iv)
+    let ctr = inc32(j0)
+    let ct = gctr(rk.view_of(), nr, ctr, plaintext)
+    let s = ghash_compute(h, aad, ct.view_of())
+    let t_mask = aes_encrypt_block_rk(rk.view_of(), nr, j0)
+    for i in 0u64..16u64 {
+        ct.push_byte(s[i] ^ t_mask[i])
+    }
+    ct
+}
+
+/// Decrypts and authenticates `ciphertext_and_tag` (`ciphertext || tag(16)`) with AES-128/256-GCM.
+pub fn aes_gcm_decrypt(key: [u8], iv: [u8], aad: [u8], ciphertext_and_tag: [u8]) -> Vec<u8> fails { CryptoError } {
+    if iv.len() == 0u64 {
+        fail CryptoError { message: "AES-GCM IV must be non-empty" }
+    }
+    if ciphertext_and_tag.len() < 16u64 {
+        fail CryptoError { message: "AES-GCM ciphertext too short for 16-byte tag" }
+    }
+    let (rk, nr) = aes_key_expansion(key)?
+    let zero: [u8; 16] = [0u8; 16]
+    let h = aes_encrypt_block_rk(rk.view_of(), nr, zero)
+    let j0 = gcm_j0(h, iv)
+    let ct_len = ciphertext_and_tag.len() - 16u64
+    let ct: Vec<u8> = Vec.new()
+    for i in 0u64..ct_len {
+        ct.push_byte(ciphertext_and_tag[i])
+    }
+    let given_tag: Vec<u8> = Vec.new()
+    for i in ct_len..ciphertext_and_tag.len() {
+        given_tag.push_byte(ciphertext_and_tag[i])
+    }
+    let s = ghash_compute(h, aad, ct.view_of())
+    let t_mask = aes_encrypt_block_rk(rk.view_of(), nr, j0)
+    let expected_tag: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        expected_tag[i] = s[i] ^ t_mask[i]
+    }
+    if !constant_time_eq(expected_tag, given_tag.view_of()) {
+        fail CryptoError { message: "AES-GCM authentication tag mismatch" }
+    }
+    let ctr = inc32(j0)
+    gctr(rk.view_of(), nr, ctr, ct.view_of())
+}
+
+// --- WebCrypto SubtleCrypto facade ---
+
+/// Hash algorithms supported by `SubtleCrypto.digest`.
+@derive(Copy, Eq)
+pub enum HashAlgorithm {
+    Sha1,
+    Sha256,
+    Sha512,
+}
+
+/// Algorithms supported by `SubtleCrypto` signing and key derivation.
+@derive(Copy, Eq)
+pub enum SubtleAlgorithm {
+    HmacSha256,
+    HmacSha512,
+    HkdfSha256,
+    Pbkdf2Sha256,
+}
+
+/// WebCrypto `SubtleCrypto` facade type.
+@derive(Copy)
+pub struct SubtleCrypto {
+    pub initialized: bool,
+}
+
+/// Creates a new `SubtleCrypto` facade instance.
+pub fn subtle_new() -> SubtleCrypto {
+    SubtleCrypto { initialized: true }
+}
+
+/// Computes a message digest via `SubtleCrypto`.
+pub fn digest(algo: HashAlgorithm, data: [u8]) -> Vec<u8> {
+    match algo {
+        .Sha1 => sha1(data),
+        .Sha256 => sha256(data),
+        .Sha512 => sha512(data),
+    }
+}
+
+/// Computes an HMAC signature via `SubtleCrypto`.
+pub fn sign(algo: SubtleAlgorithm, key: [u8], data: [u8]) -> Vec<u8> fails { CryptoError } {
+    match algo {
+        .HmacSha256 => hmac_sha256(key, data),
+        .HmacSha512 => hmac_sha512(key, data),
+        _ => fail CryptoError { message: "algorithm does not support sign" },
+    }
+}
+
+/// Verifies an HMAC signature in constant time via `SubtleCrypto`.
+pub fn verify(algo: SubtleAlgorithm, key: [u8], signature: [u8], data: [u8]) -> bool fails { CryptoError } {
+    let expected = sign(algo, key, data)?
+    constant_time_eq(expected.view_of(), signature)
+}
+
+/// Encrypts data with AES-GCM via `SubtleCrypto`.
+pub fn encrypt(key: [u8], iv: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> fails { CryptoError } {
+    aes_gcm_encrypt(key, iv, aad, plaintext)?
+}
+
+/// Decrypts AES-GCM data via `SubtleCrypto`.
+pub fn decrypt(key: [u8], iv: [u8], aad: [u8], ciphertext_and_tag: [u8]) -> Vec<u8> fails { CryptoError } {
+    aes_gcm_decrypt(key, iv, aad, ciphertext_and_tag)?
+}
+
+/// Derives `bit_len` bits (must be a multiple of 8) using HKDF-SHA256 or PBKDF2-HMAC-SHA256.
+pub fn derive_bits(
+    algo: SubtleAlgorithm,
+    key: [u8],
+    salt: [u8],
+    info: [u8],
+    iterations: u32,
+    bit_len: u64,
+) -> Vec<u8> fails { CryptoError } {
+    if (bit_len % 8u64) != 0u64 {
+        fail CryptoError { message: "derive_bits length must be a multiple of 8" }
+    }
+    let byte_len = bit_len / 8u64
+    match algo {
+        .HkdfSha256 => hkdf_sha256(salt, key, info, byte_len)?,
+        .Pbkdf2Sha256 => pbkdf2_hmac_sha256(key, salt, iterations, byte_len)?,
+        _ => fail CryptoError { message: "algorithm does not support derive_bits" },
+    }
+}

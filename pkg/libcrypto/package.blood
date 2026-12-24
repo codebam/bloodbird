@@ -1,0 +1,6 @@
+/// Cryptographic hashes, MACs, KDFs, AEAD, and WebCrypto facade (port of Ladybird LibCrypto).
+Package {
+    name: "libcrypto"
+    src: "."
+    caps: []
+}
