@@ -1,0 +1,895 @@
+namespace libcompositing
+
+pub fn version() -> str {
+    "0.2.0"
+}
+
+pub const TILE_SIZE: u32 = 256u32
+
+@derive(Copy, Eq)
+pub struct IntRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+pub fn IntRect.empty() -> IntRect {
+    IntRect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+}
+
+pub fn IntRect.new(x: i32, y: i32, w: i32, h: i32) -> IntRect {
+    if w <= 0i32 || h <= 0i32 {
+        return IntRect.empty()
+    }
+    IntRect { x, y, w, h }
+}
+
+pub fn IntRect.is_empty(r: IntRect) -> bool {
+    r.w <= 0i32 || r.h <= 0i32
+}
+
+pub fn IntRect.right(r: IntRect) -> i32 {
+    r.x + r.w
+}
+
+pub fn IntRect.bottom(r: IntRect) -> i32 {
+    r.y + r.h
+}
+
+pub fn IntRect.intersects(a: IntRect, b: IntRect) -> bool {
+    if IntRect.is_empty(a) || IntRect.is_empty(b) {
+        return false
+    }
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+pub fn IntRect.intersection(a: IntRect, b: IntRect) -> IntRect {
+    if !IntRect.intersects(a, b) {
+        return IntRect.empty()
+    }
+    let x0 = std.num.max<i32>(a.x, b.x)
+    let y0 = std.num.max<i32>(a.y, b.y)
+    let x1 = std.num.min<i32>(a.x + a.w, b.x + b.w)
+    let y1 = std.num.min<i32>(a.y + a.h, b.y + b.h)
+    IntRect.new(x0, y0, x1 - x0, y1 - y0)
+}
+
+pub fn IntRect.union_rect(a: IntRect, b: IntRect) -> IntRect {
+    if IntRect.is_empty(a) {
+        return b
+    }
+    if IntRect.is_empty(b) {
+        return a
+    }
+    let x0 = std.num.min<i32>(a.x, b.x)
+    let y0 = std.num.min<i32>(a.y, b.y)
+    let x1 = std.num.max<i32>(a.x + a.w, b.x + b.w)
+    let y1 = std.num.max<i32>(a.y + a.h, b.y + b.h)
+    IntRect.new(x0, y0, x1 - x0, y1 - y0)
+}
+
+priv fn floor_div_i32(n: i32, d: i32) -> i32 {
+    if d <= 0i32 {
+        return 0i32
+    }
+    let q = n / d
+    let r = n % d
+    if r != 0i32 && n < 0i32 { q - 1i32 } else { q }
+}
+
+priv fn floor_i32(x: f64) -> i32 {
+    if !(x >= -2147483000.0f64) { return -2147483000i32 }
+    if x >= 2147483000.0f64 { return 2147483000i32 }
+    let i = x.to_i32()
+    if i.to_f64() > x { i - 1i32 } else { i }
+}
+
+priv fn ceil_i32(x: f64) -> i32 {
+    if !(x >= -2147483000.0f64) { return -2147483000i32 }
+    if x >= 2147483000.0f64 { return 2147483000i32 }
+    let i = x.to_i32()
+    if i.to_f64() < x { i + 1i32 } else { i }
+}
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if !(x >= lo) { lo } else if x > hi { hi } else { x }
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn clamp_u8_f64(v: f64) -> u8 {
+    if v <= 0.0f64 { 0u8 } else if v >= 255.0f64 { 255u8 } else { (v + 0.5f64).to_i32().to_u8() }
+}
+
+priv fn rect_to_int_rect(r: libgfx.Rect) -> IntRect {
+    if r.w <= 0.0f64 || r.h <= 0.0f64 {
+        return IntRect.empty()
+    }
+    let x0 = floor_i32(r.x)
+    let y0 = floor_i32(r.y)
+    let x1 = ceil_i32(r.x + r.w)
+    let y1 = ceil_i32(r.y + r.h)
+    IntRect.new(x0, y0, x1 - x0, y1 - y0)
+}
+
+pub enum LayerBacking {
+    Empty,
+    Framebuffer { fb: libgfx.Framebuffer },
+    DisplayList { dl: libgfx.DisplayList, width: u32, height: u32, bg: libgfx.Rgba },
+}
+
+pub struct CompositorLayer {
+    pub id: u64,
+    pub parent_id: Option<u64>,
+    pub children: Vec<u64>,
+    pub bounds: libgfx.Rect,
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+    pub transform: libgfx.Affine2D,
+    pub opacity: f64,
+    pub clip_rect: Option<libgfx.Rect>,
+    pub blend_mode: libgfx.BlendMode,
+    pub filters: Vec<libgfx.Filter>,
+    pub visible: bool,
+    pub backing: LayerBacking,
+    pub dirty: bool,
+}
+
+pub struct LayerTree {
+    pub layers: Vec<CompositorLayer>,
+    pub root_id: Option<u64>,
+    pub next_id: u64,
+}
+
+priv fn find_layer_idx(tree: LayerTree, layer_id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < tree.layers.len() {
+        if tree.layers[i].id == layer_id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn LayerTree.new() -> LayerTree {
+    LayerTree {
+        layers: Vec.new<CompositorLayer>(),
+        root_id: .None,
+        next_id: 1u64,
+    }
+}
+
+pub fn LayerTree.add_layer(mut tree: LayerTree, bounds: libgfx.Rect) -> u64 {
+    let id = tree.next_id
+    tree.next_id = id + 1u64
+    let layer = CompositorLayer {
+        id,
+        parent_id: .None,
+        children: Vec.new<u64>(),
+        bounds,
+        scroll_x: 0.0f64,
+        scroll_y: 0.0f64,
+        transform: libgfx.Affine2D.identity(),
+        opacity: 1.0f64,
+        clip_rect: .None,
+        blend_mode: .SrcOver,
+        filters: Vec.new<libgfx.Filter>(),
+        visible: true,
+        backing: .Empty,
+        dirty: true,
+    }
+    tree.layers.push(move layer)
+    if tree.root_id is .None {
+        tree.root_id = .Some(id)
+    }
+    id
+}
+
+pub fn LayerTree.add_child(mut tree: LayerTree, parent_id: u64, bounds: libgfx.Rect) -> Option<u64> {
+    let .Some(pidx) = find_layer_idx(tree, parent_id) else {
+        return .None
+    }
+    let id = tree.next_id
+    tree.next_id = id + 1u64
+    let layer = CompositorLayer {
+        id,
+        parent_id: .Some(parent_id),
+        children: Vec.new<u64>(),
+        bounds,
+        scroll_x: 0.0f64,
+        scroll_y: 0.0f64,
+        transform: libgfx.Affine2D.identity(),
+        opacity: 1.0f64,
+        clip_rect: .None,
+        blend_mode: .SrcOver,
+        filters: Vec.new<libgfx.Filter>(),
+        visible: true,
+        backing: .Empty,
+        dirty: true,
+    }
+    tree.layers.push(move layer)
+    tree.layers[pidx].children.push(id)
+    .Some(id)
+}
+
+pub fn LayerTree.layer_count(tree: LayerTree) -> u64 {
+    tree.layers.len()
+}
+
+pub fn LayerTree.get_layer(tree: LayerTree, layer_id: u64) -> Option<CompositorLayer> {
+    let .Some(idx) = find_layer_idx(tree, layer_id) else {
+        return .None
+    }
+    .Some(tree.layers[idx].clone())
+}
+
+pub fn LayerTree.set_bounds(mut tree: LayerTree, layer_id: u64, bounds: libgfx.Rect) {
+    if find_layer_idx(tree, layer_id) is .Some(idx) {
+        tree.layers[idx].bounds = bounds
+        tree.layers[idx].dirty = true
+    }
+}
+
+pub fn LayerTree.set_scroll(mut tree: LayerTree, layer_id: u64, scroll_x: f64, scroll_y: f64) {
+    if find_layer_idx(tree, layer_id) is .Some(idx) {
+        tree.layers[idx].scroll_x = scroll_x
+        tree.layers[idx].scroll_y = scroll_y
+    }
+}
+
+pub fn LayerTree.set_transform(mut tree: LayerTree, layer_id: u64, transform: libgfx.Affine2D) {
+    if find_layer_idx(tree, layer_id) is .Some(idx) {
+        tree.layers[idx].transform = transform
+    }
+}
+
+pub fn LayerTree.set_opacity(mut tree: LayerTree, layer_id: u64, opacity: f64) {
+    if find_layer_idx(tree, layer_id) is .Some(idx) {
+        tree.layers[idx].opacity = clamp_f64(opacity, 0.0f64, 1.0f64)
+    }
+}
+
+pub fn LayerTree.set_clip(mut tree: LayerTree, layer_id: u64, clip_rect: Option<libgfx.Rect>) {
+    if find_layer_idx(tree, layer_id) is .Some(idx) {
+        tree.layers[idx].clip_rect = clip_rect
+    }
+}
+
+pub fn LayerTree.set_blend_mode(mut tree: LayerTree, layer_id: u64, blend_mode: libgfx.BlendMode) {
+    if find_layer_idx(tree, layer_id) is .Some(idx) {
+        tree.layers[idx].blend_mode = blend_mode
+    }
+}
+
+pub fn LayerTree.set_filters(mut tree: LayerTree, layer_id: u64, move filters: Vec<libgfx.Filter>) {
+    if find_layer_idx(tree, layer_id) is .Some(idx) {
+        tree.layers[idx].filters = move filters
+        tree.layers[idx].dirty = true
+    }
+}
+
+pub fn LayerTree.set_visible(mut tree: LayerTree, layer_id: u64, visible: bool) {
+    if find_layer_idx(tree, layer_id) is .Some(idx) {
+        tree.layers[idx].visible = visible
+    }
+}
+
+pub fn LayerTree.set_backing_framebuffer(mut tree: LayerTree, layer_id: u64, move fb: libgfx.Framebuffer) {
+    if find_layer_idx(tree, layer_id) is .Some(idx) {
+        tree.layers[idx].backing = .Framebuffer { fb: move fb }
+        tree.layers[idx].dirty = true
+    }
+}
+
+pub fn LayerTree.set_backing_display_list(
+    mut tree: LayerTree,
+    layer_id: u64,
+    move dl: libgfx.DisplayList,
+    width: u32,
+    height: u32,
+    bg: libgfx.Rgba,
+) {
+    if find_layer_idx(tree, layer_id) is .Some(idx) {
+        tree.layers[idx].backing = .DisplayList { dl: move dl, width, height, bg }
+        tree.layers[idx].dirty = true
+    }
+}
+
+pub fn LayerTree.remove_layer(mut tree: LayerTree, layer_id: u64) -> bool {
+    let .Some(idx) = find_layer_idx(tree, layer_id) else {
+        return false
+    }
+    let parent_opt = tree.layers[idx].parent_id
+    if parent_opt is .Some(pid) {
+        if find_layer_idx(tree, pid) is .Some(pidx) {
+            let kept = Vec.new<u64>()
+            let ci = 0u64
+            while ci < tree.layers[pidx].children.len() {
+                let cid = tree.layers[pidx].children[ci]
+                if cid != layer_id {
+                    kept.push(cid)
+                }
+                ci = ci + 1u64
+            }
+            tree.layers[pidx].children = move kept
+        }
+    }
+    let removed_children = tree.layers[idx].children.clone()
+    let _ = try { tree.layers.remove(idx)? } catch { std.NotFound { .. } => return false }
+    if tree.root_id is .Some(rid) {
+        if rid == layer_id {
+            tree.root_id = .None
+        }
+    }
+    let ri = 0u64
+    while ri < removed_children.len() {
+        let _ = LayerTree.remove_layer(mut tree, removed_children[ri])
+        ri = ri + 1u64
+    }
+    true
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TileKey {
+    pub layer_id: u64,
+    pub tx: i32,
+    pub ty: i32,
+}
+
+pub struct Tile {
+    pub key: TileKey,
+    pub width: u32,
+    pub height: u32,
+    pub fb: libgfx.Framebuffer,
+    pub dirty: bool,
+}
+
+pub struct TileGrid {
+    pub tile_size: u32,
+    pub tiles: Map<TileKey, u64>,
+    pub entries: Vec<Tile>,
+    pub rasterizations: u64,
+}
+
+priv fn find_tile_idx(grid: TileGrid, key: TileKey) -> Option<u64> {
+    try {
+        .Some(grid.tiles.get(key)?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+}
+
+pub fn TileGrid.new() -> TileGrid {
+    TileGrid.new_with_size(TILE_SIZE)
+}
+
+pub fn TileGrid.new_with_size(tile_size: u32) -> TileGrid {
+    let ts = if tile_size == 0u32 { TILE_SIZE } else { tile_size }
+    TileGrid {
+        tile_size: ts,
+        tiles: Map.new<TileKey, u64>(),
+        entries: Vec.new<Tile>(),
+        rasterizations: 0u64,
+    }
+}
+
+pub fn TileGrid.tile_count(grid: TileGrid) -> u64 {
+    grid.entries.len()
+}
+
+pub fn TileGrid.is_cached(grid: TileGrid, key: TileKey) -> bool {
+    if find_tile_idx(grid, key) is .Some(idx) {
+        !grid.entries[idx].dirty
+    } else {
+        false
+    }
+}
+
+pub fn TileGrid.invalidate_tile(mut grid: TileGrid, key: TileKey) {
+    if find_tile_idx(grid, key) is .Some(idx) {
+        grid.entries[idx].dirty = true
+    }
+}
+
+pub fn TileGrid.invalidate_rect(mut grid: TileGrid, layer_id: u64, rect: IntRect) {
+    if IntRect.is_empty(rect) {
+        return
+    }
+    let ts = grid.tile_size.to_i32()
+    let tx0 = floor_div_i32(rect.x, ts)
+    let ty0 = floor_div_i32(rect.y, ts)
+    let tx1 = floor_div_i32(rect.x + rect.w - 1i32, ts)
+    let ty1 = floor_div_i32(rect.y + rect.h - 1i32, ts)
+    let ty = ty0
+    while ty <= ty1 {
+        let tx = tx0
+        while tx <= tx1 {
+            TileGrid.invalidate_tile(mut grid, TileKey { layer_id, tx, ty })
+            tx = tx + 1i32
+        }
+        ty = ty + 1i32
+    }
+}
+
+pub fn TileGrid.invalidate_layer(mut grid: TileGrid, layer_id: u64) {
+    let i = 0u64
+    while i < grid.entries.len() {
+        if grid.entries[i].key.layer_id == layer_id {
+            grid.entries[i].dirty = true
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn TileGrid.clear(mut grid: TileGrid) {
+    grid.tiles = Map.new<TileKey, u64>()
+    grid.entries = Vec.new<Tile>()
+}
+
+priv fn copy_subrect(src: libgfx.Framebuffer, origin_x: i32, origin_y: i32, w: u32, h: u32) -> libgfx.Framebuffer {
+    let out = libgfx.Framebuffer.new(w, h, libgfx.Rgba.transparent())
+    let sw = src.width.to_i32()
+    let sh = src.height.to_i32()
+    let y = 0i32
+    while y < h.to_i32() {
+        let sy = origin_y + y
+        if sy >= 0i32 && sy < sh {
+            let x = 0i32
+            while x < w.to_i32() {
+                let sx = origin_x + x
+                if sx >= 0i32 && sx < sw {
+                    let src_off = (sy.to_u64() * src.width.to_u64() + sx.to_u64()) * 4u64
+                    let dst_off = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+                    out.pixels[dst_off] = src.pixels[src_off]
+                    out.pixels[dst_off + 1u64] = src.pixels[src_off + 1u64]
+                    out.pixels[dst_off + 2u64] = src.pixels[src_off + 2u64]
+                    out.pixels[dst_off + 3u64] = src.pixels[src_off + 3u64]
+                }
+                x = x + 1i32
+            }
+        }
+        y = y + 1i32
+    }
+    out
+}
+
+pub fn TileGrid.store_tile_from_fb(
+    mut grid: TileGrid,
+    key: TileKey,
+    src: libgfx.Framebuffer,
+) {
+    let ts = grid.tile_size.to_i32()
+    let ox = key.tx * ts
+    let oy = key.ty * ts
+    let tile_fb = copy_subrect(src, ox, oy, grid.tile_size, grid.tile_size)
+    let tile = Tile {
+        key,
+        width: grid.tile_size,
+        height: grid.tile_size,
+        fb: move tile_fb,
+        dirty: false,
+    }
+    if find_tile_idx(grid, key) is .Some(idx) {
+        grid.entries[idx] = move tile
+    } else {
+        let idx = grid.entries.len()
+        grid.entries.push(move tile)
+        let _ = grid.tiles.insert(key, idx)
+    }
+    grid.rasterizations = grid.rasterizations + 1u64
+}
+
+pub struct DamageTracker {
+    pub dirty_rects: Vec<IntRect>,
+    pub union_rect: IntRect,
+}
+
+pub fn DamageTracker.new() -> DamageTracker {
+    DamageTracker {
+        dirty_rects: Vec.new<IntRect>(),
+        union_rect: IntRect.empty(),
+    }
+}
+
+pub fn DamageTracker.add_rect(mut dt: DamageTracker, rect: IntRect) {
+    if IntRect.is_empty(rect) {
+        return
+    }
+    dt.dirty_rects.push(rect)
+    dt.union_rect = IntRect.union_rect(dt.union_rect, rect)
+}
+
+pub fn DamageTracker.add_rect_f64(mut dt: DamageTracker, rect: libgfx.Rect) {
+    DamageTracker.add_rect(mut dt, rect_to_int_rect(rect))
+}
+
+pub fn DamageTracker.is_empty(dt: DamageTracker) -> bool {
+    IntRect.is_empty(dt.union_rect)
+}
+
+pub fn DamageTracker.bounding_rect(dt: DamageTracker) -> IntRect {
+    dt.union_rect
+}
+
+pub fn DamageTracker.rect_count(dt: DamageTracker) -> u64 {
+    dt.dirty_rects.len()
+}
+
+pub fn DamageTracker.intersects(dt: DamageTracker, rect: IntRect) -> bool {
+    if !IntRect.intersects(dt.union_rect, rect) {
+        return false
+    }
+    let i = 0u64
+    while i < dt.dirty_rects.len() {
+        if IntRect.intersects(dt.dirty_rects[i], rect) {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn DamageTracker.clear(mut dt: DamageTracker) {
+    dt.dirty_rects.clear()
+    dt.union_rect = IntRect.empty()
+}
+
+pub fn DamageTracker.invalidate_tiles(dt: DamageTracker, mut grid: TileGrid, layer_id: u64) {
+    let i = 0u64
+    while i < dt.dirty_rects.len() {
+        TileGrid.invalidate_rect(mut grid, layer_id, dt.dirty_rects[i])
+        i = i + 1u64
+    }
+}
+
+pub struct Compositor {
+    pub tree: LayerTree,
+    pub tiles: TileGrid,
+    pub damage: DamageTracker,
+    pub background: libgfx.Rgba,
+}
+
+pub fn Compositor.new(background: libgfx.Rgba) -> Compositor {
+    Compositor {
+        tree: LayerTree.new(),
+        tiles: TileGrid.new(),
+        damage: DamageTracker.new(),
+        background,
+    }
+}
+
+pub fn Compositor.add_damage(mut comp: Compositor, rect: IntRect) {
+    DamageTracker.add_rect(mut comp.damage, rect)
+}
+
+pub fn Compositor.invalidate_layer(mut comp: Compositor, layer_id: u64) {
+    TileGrid.invalidate_layer(mut comp.tiles, layer_id)
+    if find_layer_idx(comp.tree, layer_id) is .Some(idx) {
+        comp.tree.layers[idx].dirty = true
+        DamageTracker.add_rect_f64(mut comp.damage, comp.tree.layers[idx].bounds)
+    }
+}
+
+pub fn Compositor.invalidate_layer_rect(mut comp: Compositor, layer_id: u64, rect: IntRect) {
+    TileGrid.invalidate_rect(mut comp.tiles, layer_id, rect)
+    DamageTracker.add_rect(mut comp.damage, rect)
+}
+
+priv fn scale_color_opacity(c: libgfx.Rgba, opacity: f64) -> libgfx.Rgba {
+    if opacity >= 1.0f64 {
+        return c
+    }
+    if opacity <= 0.0f64 || c.a == 0u8 {
+        return libgfx.Rgba.transparent()
+    }
+    libgfx.Rgba {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+        a: clamp_u8_f64(c.a.to_f64() * opacity),
+    }
+}
+
+priv fn transform_rect_bounds(m: libgfx.Affine2D, r: libgfx.Rect) -> IntRect {
+    let p0 = libgfx.Affine2D.transform_point(m, libgfx.Point.new(r.x, r.y))
+    let p1 = libgfx.Affine2D.transform_point(m, libgfx.Point.new(r.x + r.w, r.y))
+    let p2 = libgfx.Affine2D.transform_point(m, libgfx.Point.new(r.x, r.y + r.h))
+    let p3 = libgfx.Affine2D.transform_point(m, libgfx.Point.new(r.x + r.w, r.y + r.h))
+    let min_x = min_f64(min_f64(p0.x, p1.x), min_f64(p2.x, p3.x))
+    let min_y = min_f64(min_f64(p0.y, p1.y), min_f64(p2.y, p3.y))
+    let max_x = max_f64(max_f64(p0.x, p1.x), max_f64(p2.x, p3.x))
+    let max_y = max_f64(max_f64(p0.y, p1.y), max_f64(p2.y, p3.y))
+    let x0 = floor_i32(min_x)
+    let y0 = floor_i32(min_y)
+    let x1 = ceil_i32(max_x)
+    let y1 = ceil_i32(max_y)
+    IntRect.new(x0, y0, x1 - x0, y1 - y0)
+}
+
+priv fn layer_backing_dims(layer: CompositorLayer) -> (u32, u32) {
+    match layer.backing {
+        .Empty => (0u32, 0u32),
+        .Framebuffer { fb } => (fb.width, fb.height),
+        .DisplayList { width, height, .. } => (width, height),
+    }
+}
+
+priv fn render_layer_surface(layer: CompositorLayer) -> Option<libgfx.Framebuffer> {
+    let base_opt: Option<libgfx.Framebuffer> = match layer.backing {
+        .Empty => return .None,
+        .Framebuffer { fb } => .Some(libgfx.Framebuffer {
+            width: fb.width,
+            height: fb.height,
+            pixels: fb.pixels.clone(),
+        }),
+        .DisplayList { dl, width, height, bg } => .Some(libgfx.rasterize(dl, width, height, bg)),
+    }
+    let .Some(surf) = base_opt else {
+        return .None
+    }
+    if layer.filters.len() > 0u64 {
+        return .Some(libgfx.apply_filters(surf, layer.filters.view_of()))
+    }
+    .Some(surf)
+}
+
+priv fn ensure_layer_tiles(mut comp: Compositor, layer_idx: u64, tx0: i32, ty0: i32, tx1: i32, ty1: i32) {
+    let layer_id = comp.tree.layers[layer_idx].id
+    let layer_dirty = comp.tree.layers[layer_idx].dirty
+    let need_any = false
+    let ty = ty0
+    while ty <= ty1 && !need_any {
+        let tx = tx0
+        while tx <= tx1 && !need_any {
+            let key = TileKey { layer_id, tx, ty }
+            if layer_dirty || !TileGrid.is_cached(comp.tiles, key) {
+                need_any = true
+            }
+            tx = tx + 1i32
+        }
+        ty = ty + 1i32
+    }
+    if !need_any {
+        return
+    }
+    let .Some(surface) = render_layer_surface(comp.tree.layers[layer_idx]) else {
+        comp.tree.layers[layer_idx].dirty = false
+        return
+    }
+    let ry = ty0
+    while ry <= ty1 {
+        let rx = tx0
+        while rx <= tx1 {
+            let key = TileKey { layer_id, tx: rx, ty: ry }
+            if layer_dirty || !TileGrid.is_cached(comp.tiles, key) {
+                TileGrid.store_tile_from_fb(mut comp.tiles, key, surface)
+            }
+            rx = rx + 1i32
+        }
+        ry = ry + 1i32
+    }
+    comp.tree.layers[layer_idx].dirty = false
+}
+
+priv fn composite_layer_tiles(
+    mut out: libgfx.Framebuffer,
+    grid: TileGrid,
+    layer_id: u64,
+    src_w: u32,
+    src_h: u32,
+    world_transform: libgfx.Affine2D,
+    clip: IntRect,
+    opacity: f64,
+    blend_mode: libgfx.BlendMode,
+    tx0: i32,
+    ty0: i32,
+    tx1: i32,
+    ty1: i32,
+) {
+    if IntRect.is_empty(clip) || opacity <= 0.0f64 || src_w == 0u32 || src_h == 0u32 {
+        return
+    }
+    let ts = grid.tile_size.to_i32()
+    let sw_i = src_w.to_i32()
+    let sh_i = src_h.to_i32()
+    if libgfx.Affine2D.is_translation_only(world_transform) {
+        let ox = floor_i32(world_transform.e + 0.5f64)
+        let oy = floor_i32(world_transform.f + 0.5f64)
+        let ty = ty0
+        while ty <= ty1 {
+            let tx = tx0
+            while tx <= tx1 {
+                let key = TileKey { layer_id, tx, ty }
+                if find_tile_idx(grid, key) is .Some(tidx) {
+                    let tile_x = tx * ts
+                    let tile_y = ty * ts
+                    let tile_world = IntRect.new(ox + tile_x, oy + tile_y, ts, ts)
+                    let dst_rect = IntRect.intersection(tile_world, clip)
+                    if !IntRect.is_empty(dst_rect) {
+                        let y = dst_rect.y
+                        while y < dst_rect.y + dst_rect.h {
+                            let ly = y - oy
+                            if ly >= 0i32 && ly < sh_i {
+                                let sty = ly - tile_y
+                                let x = dst_rect.x
+                                while x < dst_rect.x + dst_rect.w {
+                                    let lx = x - ox
+                                    if lx >= 0i32 && lx < sw_i {
+                                        let stx = lx - tile_x
+                                        let px = libgfx.Framebuffer.get_pixel(grid.entries[tidx].fb, stx, sty)
+                                        if px.a > 0u8 {
+                                            libgfx.Framebuffer.set_pixel_blended(
+                                                mut out,
+                                                x,
+                                                y,
+                                                scale_color_opacity(px, opacity),
+                                                blend_mode,
+                                            )
+                                        }
+                                    }
+                                    x = x + 1i32
+                                }
+                            }
+                            y = y + 1i32
+                        }
+                    }
+                }
+                tx = tx + 1i32
+            }
+            ty = ty + 1i32
+        }
+        return
+    }
+    let .Some(inv) = libgfx.Affine2D.inverse(world_transform) else {
+        return
+    }
+    let src_bounds = transform_rect_bounds(
+        world_transform,
+        libgfx.Rect { x: 0.0f64, y: 0.0f64, w: src_w.to_f64(), h: src_h.to_f64() },
+    )
+    let dst_rect = IntRect.intersection(src_bounds, clip)
+    if IntRect.is_empty(dst_rect) {
+        return
+    }
+    let y = dst_rect.y
+    while y < dst_rect.y + dst_rect.h {
+        let dy = y.to_f64() + 0.5f64
+        let x = dst_rect.x
+        while x < dst_rect.x + dst_rect.w {
+            let dx = x.to_f64() + 0.5f64
+            let lp = libgfx.Affine2D.transform_point(inv, libgfx.Point.new(dx, dy))
+            let lx = floor_i32(lp.x)
+            let ly = floor_i32(lp.y)
+            if lx >= 0i32 && lx < sw_i && ly >= 0i32 && ly < sh_i {
+                let tx = floor_div_i32(lx, ts)
+                let ty = floor_div_i32(ly, ts)
+                let key = TileKey { layer_id, tx, ty }
+                if find_tile_idx(grid, key) is .Some(tidx) {
+                    let stx = lx - tx * ts
+                    let sty = ly - ty * ts
+                    let px = libgfx.Framebuffer.get_pixel(grid.entries[tidx].fb, stx, sty)
+                    if px.a > 0u8 {
+                        libgfx.Framebuffer.set_pixel_blended(
+                            mut out,
+                            x,
+                            y,
+                            scale_color_opacity(px, opacity),
+                            blend_mode,
+                        )
+                    }
+                }
+            }
+            x = x + 1i32
+        }
+        y = y + 1i32
+    }
+}
+
+priv fn composite_node(
+    mut comp: Compositor,
+    mut out: libgfx.Framebuffer,
+    layer_id: u64,
+    parent_transform: libgfx.Affine2D,
+    parent_clip: IntRect,
+    parent_opacity: f64,
+) {
+    let .Some(idx) = find_layer_idx(comp.tree, layer_id) else {
+        return
+    }
+    if !comp.tree.layers[idx].visible {
+        return
+    }
+    let eff_opacity = parent_opacity * clamp_f64(comp.tree.layers[idx].opacity, 0.0f64, 1.0f64)
+    if eff_opacity <= 0.0f64 {
+        return
+    }
+    let bounds = comp.tree.layers[idx].bounds
+    let local_shift = libgfx.Affine2D.translate(
+        bounds.x - comp.tree.layers[idx].scroll_x,
+        bounds.y - comp.tree.layers[idx].scroll_y,
+    )
+    let world_t = libgfx.Affine2D.multiply(
+        parent_transform,
+        libgfx.Affine2D.multiply(local_shift, comp.tree.layers[idx].transform),
+    )
+    let eff_clip = parent_clip
+    if comp.tree.layers[idx].clip_rect is .Some(crect) {
+        let local_clip = transform_rect_bounds(world_t, crect)
+        eff_clip = IntRect.intersection(eff_clip, local_clip)
+    }
+    if IntRect.is_empty(eff_clip) {
+        return
+    }
+    let (src_w, src_h) = layer_backing_dims(comp.tree.layers[idx])
+    if src_w > 0u32 && src_h > 0u32 {
+        let ts = comp.tiles.tile_size.to_i32()
+        let max_tx = (src_w.to_i32() - 1i32) / ts
+        let max_ty = (src_h.to_i32() - 1i32) / ts
+        let tx0 = 0i32
+        let ty0 = 0i32
+        let tx1 = max_tx
+        let ty1 = max_ty
+        if libgfx.Affine2D.inverse(world_t) is .Some(inv) {
+            let local_vis = transform_rect_bounds(
+                inv,
+                libgfx.Rect {
+                    x: eff_clip.x.to_f64(),
+                    y: eff_clip.y.to_f64(),
+                    w: eff_clip.w.to_f64(),
+                    h: eff_clip.h.to_f64(),
+                },
+            )
+            if !IntRect.is_empty(local_vis) {
+                tx0 = std.num.clamp<i32>(floor_div_i32(local_vis.x, ts), 0i32, max_tx)
+                ty0 = std.num.clamp<i32>(floor_div_i32(local_vis.y, ts), 0i32, max_ty)
+                tx1 = std.num.clamp<i32>(floor_div_i32(local_vis.x + local_vis.w - 1i32, ts), 0i32, max_tx)
+                ty1 = std.num.clamp<i32>(floor_div_i32(local_vis.y + local_vis.h - 1i32, ts), 0i32, max_ty)
+                ensure_layer_tiles(mut comp, idx, tx0, ty0, tx1, ty1)
+                let blend_mode = comp.tree.layers[idx].blend_mode
+                composite_layer_tiles(
+                    mut out,
+                    comp.tiles,
+                    layer_id,
+                    src_w,
+                    src_h,
+                    world_t,
+                    eff_clip,
+                    eff_opacity,
+                    blend_mode,
+                    tx0,
+                    ty0,
+                    tx1,
+                    ty1,
+                )
+            }
+        }
+    }
+    let child_ids = comp.tree.layers[idx].children.clone()
+    let ci = 0u64
+    while ci < child_ids.len() {
+        composite_node(mut comp, mut out, child_ids[ci], world_t, eff_clip, eff_opacity)
+        ci = ci + 1u64
+    }
+}
+
+pub fn Compositor.composite(mut comp: Compositor, viewport_w: u32, viewport_h: u32) -> libgfx.Framebuffer {
+    let out = libgfx.Framebuffer.new(viewport_w, viewport_h, comp.background)
+    if viewport_w == 0u32 || viewport_h == 0u32 {
+        DamageTracker.clear(mut comp.damage)
+        return out
+    }
+    if comp.tree.root_id is .Some(root_id) {
+        let vp_clip = IntRect.new(0i32, 0i32, viewport_w.to_i32(), viewport_h.to_i32())
+        composite_node(mut comp, mut out, root_id, libgfx.Affine2D.identity(), vp_clip, 1.0f64)
+    }
+    DamageTracker.clear(mut comp.damage)
+    out
+}

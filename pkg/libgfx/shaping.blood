@@ -1,0 +1,417 @@
+namespace libgfx
+
+@derive(Copy, Eq)
+pub enum TextDirection {
+    Ltr,
+    Rtl,
+}
+
+@derive(Copy, Eq)
+pub enum BreakOpportunity {
+    None,
+    Soft,
+    Mandatory,
+}
+
+@derive(Copy)
+pub struct TextMetrics {
+    pub width: f64,
+    pub height: f64,
+    pub ascent: f64,
+    pub descent: f64,
+    pub line_height: f64,
+}
+
+@derive(Copy)
+pub struct PositionedGlyph {
+    pub codepoint: u32,
+    pub x: f64,
+    pub y: f64,
+    pub advance: f64,
+    pub glyph_idx: u64,
+    pub cluster: u64,
+}
+
+pub struct ShapedRun {
+    pub glyphs: Vec<PositionedGlyph>,
+    pub width: f64,
+    pub font_size: f64,
+    pub bold: bool,
+    pub direction: TextDirection,
+}
+
+pub struct BidiRun {
+    pub text: str,
+    pub direction: TextDirection,
+}
+
+priv fn is_rtl_codepoint(cp: u32) -> bool {
+    (cp >= 0x0590u32 && cp <= 0x05FFu32)
+        || (cp >= 0x0600u32 && cp <= 0x06FFu32)
+        || (cp >= 0x0750u32 && cp <= 0x077Fu32)
+        || (cp >= 0x08A0u32 && cp <= 0x08FFu32)
+        || (cp >= 0xFB1Du32 && cp <= 0xFDFFu32)
+        || (cp >= 0xFE70u32 && cp <= 0xFEFFu32)
+}
+
+priv fn is_ltr_codepoint(cp: u32) -> bool {
+    (cp >= 0x0041u32 && cp <= 0x005Au32)
+        || (cp >= 0x0061u32 && cp <= 0x007Au32)
+        || (cp >= 0x00C0u32 && cp <= 0x024Fu32)
+        || (cp >= 0x0370u32 && cp <= 0x052Fu32)
+        || (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+}
+
+pub fn detect_base_direction(text: str) -> TextDirection {
+    for ch in text.chars() {
+        if is_rtl_codepoint(ch) {
+            return .Rtl
+        }
+        if is_ltr_codepoint(ch) {
+            return .Ltr
+        }
+    }
+    .Ltr
+}
+
+pub fn kerning_pair_offset(prev_cp: u32, next_cp: u32, font_size: f64) -> f64 {
+    if font_size <= 0.0f64 {
+        return 0.0f64
+    }
+    let scale = font_size / GLYPH_BASE_HEIGHT
+    // Pairs are in base 5x8 glyph units (negative tightens spacing).
+    let kern = match prev_cp {
+        65u32 => match next_cp {
+            86u32 | 87u32 | 89u32 => -1.0f64,
+            84u32 => -0.75f64,
+            _ => 0.0f64,
+        },
+        70u32 | 80u32 => match next_cp {
+            46u32 | 44u32 => -1.0f64,
+            _ => 0.0f64,
+        },
+        76u32 => match next_cp {
+            84u32 | 86u32 | 89u32 => -0.75f64,
+            _ => 0.0f64,
+        },
+        84u32 => match next_cp {
+            46u32 | 44u32 | 97u32 | 101u32 | 111u32 | 114u32 => -0.75f64,
+            _ => 0.0f64,
+        },
+        86u32 | 87u32 | 89u32 => match next_cp {
+            46u32 | 44u32 | 97u32 | 101u32 | 111u32 => -0.75f64,
+            _ => 0.0f64,
+        },
+        _ => 0.0f64,
+    }
+    kern * scale
+}
+
+pub fn glyph_advance(cp: u32, font_size: f64, bold: bool) -> f64 {
+    if font_size <= 0.0f64 {
+        return 0.0f64
+    }
+    let adv = glyph_advance_px(font_size, bold)
+    if cp == 9u32 {
+        adv * 4.0f64
+    } else if cp >= 32u32 {
+        adv
+    } else {
+        0.0f64
+    }
+}
+
+pub fn measure_text(text: str, font_size: f64, bold: bool) -> TextMetrics {
+    if font_size <= 0.0f64 {
+        return TextMetrics {
+            width: 0.0f64,
+            height: 0.0f64,
+            ascent: 0.0f64,
+            descent: 0.0f64,
+            line_height: 0.0f64,
+        }
+    }
+    let width = 0.0f64
+    let prev_cp: u32 = 0u32
+    let has_prev = false
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if has_prev {
+            width = width + kerning_pair_offset(prev_cp, cp, font_size)
+        }
+        let adv = glyph_advance(cp, font_size, bold)
+        width = width + adv
+        if cp >= 32u32 || cp == 9u32 {
+            prev_cp = cp
+            has_prev = true
+        } else {
+            has_prev = false
+        }
+    }
+    let scale = font_size / GLYPH_BASE_HEIGHT
+    let ascent = 7.0f64 * scale
+    let descent = 1.0f64 * scale
+    TextMetrics {
+        width: max_f64(width, 0.0f64),
+        height: font_size,
+        ascent,
+        descent,
+        line_height: font_size * 1.25f64,
+    }
+}
+
+pub fn shape_text(text: str, font_size: f64, bold: bool, direction: TextDirection) -> ShapedRun {
+    let glyphs = Vec.new<PositionedGlyph>()
+    if font_size <= 0.0f64 {
+        return ShapedRun { glyphs: move glyphs, width: 0.0f64, font_size, bold, direction }
+    }
+    let pen_x = 0.0f64
+    let prev_cp: u32 = 0u32
+    let has_prev = false
+    let cluster = 0u64
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if cp >= 32u32 || cp == 9u32 {
+            if has_prev {
+                pen_x = pen_x + kerning_pair_offset(prev_cp, cp, font_size)
+            }
+            let adv = glyph_advance(cp, font_size, bold)
+            let gidx = if cp == 9u32 { 0u64 } else { map_codepoint_to_glyph_idx(cp) }
+            glyphs.push(PositionedGlyph {
+                codepoint: cp,
+                x: pen_x,
+                y: 0.0f64,
+                advance: adv,
+                glyph_idx: gidx,
+                cluster,
+            })
+            pen_x = pen_x + adv
+            prev_cp = cp
+            has_prev = true
+        }
+        cluster = cluster + 1u64
+    }
+    let total_w = max_f64(pen_x, 0.0f64)
+    if direction == .Rtl {
+        let rev = Vec.new<PositionedGlyph>()
+        let rpen = total_w
+        let i = 0u64
+        while i < glyphs.len() {
+            let g = glyphs[i]
+            rpen = rpen - g.advance
+            rev.push(PositionedGlyph {
+                codepoint: g.codepoint,
+                x: max_f64(rpen, 0.0f64),
+                y: g.y,
+                advance: g.advance,
+                glyph_idx: g.glyph_idx,
+                cluster: g.cluster,
+            })
+            i = i + 1u64
+        }
+        return ShapedRun { glyphs: move rev, width: total_w, font_size, bold, direction }
+    }
+    ShapedRun { glyphs: move glyphs, width: total_w, font_size, bold, direction }
+}
+
+priv fn char_break_opportunity(ch: u32) -> BreakOpportunity {
+    if ch == 10u32 || ch == 13u32 {
+        return .Mandatory
+    }
+    if ch == 32u32 || ch == 9u32 || ch == 45u32 || ch == 47u32 {
+        return .Soft
+    }
+    .None
+}
+
+/// Returns byte offsets in `text` where a line break is permitted (after whitespace,
+/// hyphens, slashes, or at mandatory newlines) plus the end-of-string byte offset.
+pub fn find_line_breaks(text: str) -> Vec<u64> {
+    let breaks = Vec.new<u64>()
+    let n = text.len()
+    let i = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == 13u8 {
+            if i + 1u64 < n && text.byte(i + 1u64) == 10u8 {
+                breaks.push(i + 2u64)
+                i = i + 2u64
+            } else {
+                breaks.push(i + 1u64)
+                i = i + 1u64
+            }
+            continue
+        }
+        let opp = char_break_opportunity(b.to_u32())
+        if opp != .None {
+            breaks.push(i + 1u64)
+        }
+        i = i + 1u64
+    }
+    if n > 0u64 && (breaks.len() == 0u64 || breaks[breaks.len() - 1u64] != n) {
+        breaks.push(n)
+    }
+    breaks
+}
+
+priv fn bytes_to_str_opt(buf: std.bytes.Bytes) -> Option<str> {
+    try {
+        .Some(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn bytes_to_str(buf: std.bytes.Bytes) -> str {
+    if bytes_to_str_opt(buf) is .Some(s) {
+        s
+    } else {
+        ""
+    }
+}
+
+priv fn push_codepoint_utf8(mut buf: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        buf.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        buf.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        buf.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn trim_trailing_spaces(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == 32u8 {
+        end = end - 1u64
+    }
+    if end == s.len() {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < end {
+        out.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    bytes_to_str(out)
+}
+
+pub fn wrap_text(text: str, max_width: f64, font_size: f64, bold: bool) -> Vec<str> {
+    let lines = Vec.new<str>()
+    if text.len() == 0u64 {
+        return lines
+    }
+    if max_width <= 0.0f64 || font_size <= 0.0f64 {
+        lines.push(text.clone())
+        return lines
+    }
+    let cur = std.bytes.Bytes.new()
+    let cur_w = 0.0f64
+    let word = std.bytes.Bytes.new()
+    let word_w = 0.0f64
+    for ch in text.chars() {
+        if ch == 10u32 {
+            if word.len() > 0u64 {
+                let ws = bytes_to_str(word)
+                word = std.bytes.Bytes.new()
+                if cur.len() > 0u64 && cur_w + word_w > max_width {
+                    lines.push(trim_trailing_spaces(bytes_to_str(cur)))
+                    cur = std.bytes.Bytes.new()
+                    cur_w = 0.0f64
+                }
+                cur.push_str(ws)
+                cur_w = cur_w + word_w
+                word_w = 0.0f64
+            }
+            lines.push(trim_trailing_spaces(bytes_to_str(cur)))
+            cur = std.bytes.Bytes.new()
+            cur_w = 0.0f64
+            continue
+        }
+        if ch == 13u32 {
+            continue
+        }
+        let adv = glyph_advance(ch, font_size, bold)
+        if ch == 32u32 || ch == 9u32 {
+            if word.len() > 0u64 {
+                let ws = bytes_to_str(word)
+                word = std.bytes.Bytes.new()
+                if cur.len() > 0u64 && cur_w + word_w > max_width {
+                    lines.push(trim_trailing_spaces(bytes_to_str(cur)))
+                    cur = std.bytes.Bytes.new()
+                    cur_w = 0.0f64
+                }
+                cur.push_str(ws)
+                cur_w = cur_w + word_w
+                word_w = 0.0f64
+            }
+            if cur.len() > 0u64 && cur_w + adv <= max_width {
+                push_codepoint_utf8(mut cur, ch)
+                cur_w = cur_w + adv
+            } else if cur.len() > 0u64 {
+                lines.push(trim_trailing_spaces(bytes_to_str(cur)))
+                cur = std.bytes.Bytes.new()
+                cur_w = 0.0f64
+            }
+        } else {
+            if word.len() > 0u64 && cur.len() == 0u64 && word_w + adv > max_width {
+                lines.push(bytes_to_str(word))
+                word = std.bytes.Bytes.new()
+                word_w = 0.0f64
+            }
+            push_codepoint_utf8(mut word, ch)
+            word_w = word_w + adv
+        }
+    }
+    if word.len() > 0u64 {
+        let ws = bytes_to_str(word)
+        if cur.len() > 0u64 && cur_w + word_w > max_width {
+            lines.push(trim_trailing_spaces(bytes_to_str(cur)))
+            cur = std.bytes.Bytes.new()
+        }
+        cur.push_str(ws)
+    }
+    if cur.len() > 0u64 {
+        lines.push(trim_trailing_spaces(bytes_to_str(cur)))
+    }
+    lines
+}
+
+/// Splits text into contiguous directional runs using strong LTR/RTL codepoints.
+/// Neutrals (spaces, digits, punctuation) inherit the current run's direction.
+pub fn resolve_bidi_runs(text: str) -> Vec<BidiRun> {
+    let runs = Vec.new<BidiRun>()
+    if text.len() == 0u64 {
+        return runs
+    }
+    let cur_dir = detect_base_direction(text)
+    let buf = std.bytes.Bytes.new()
+    for ch in text.chars() {
+        let next_dir: TextDirection = if is_rtl_codepoint(ch) {
+            TextDirection.Rtl
+        } else if is_ltr_codepoint(ch) {
+            TextDirection.Ltr
+        } else {
+            cur_dir
+        }
+        if next_dir != cur_dir && buf.len() > 0u64 {
+            runs.push(BidiRun { text: bytes_to_str(buf), direction: cur_dir })
+            buf = std.bytes.Bytes.new()
+        }
+        cur_dir = next_dir
+        push_codepoint_utf8(mut buf, ch)
+    }
+    if buf.len() > 0u64 {
+        runs.push(BidiRun { text: bytes_to_str(buf), direction: cur_dir })
+    }
+    runs
+}

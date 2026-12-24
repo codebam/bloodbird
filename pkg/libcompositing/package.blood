@@ -1,0 +1,9 @@
+/// Tiled GPU/software compositor and layer tree (port of Ladybird LibCompositing).
+Package {
+    name: "libcompositing"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "libgfx" },
+    ]
+}

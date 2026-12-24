@@ -319,3 +319,295 @@ test "save_png writes readable file" {
         assert data[3u64] == 0x47u8
     }
 }
+
+test "path fill triangle nonzero and bounds" {
+    let p = Path.new()
+    Path.move_to(mut p, 10.0f64, 2.0f64)
+    Path.line_to(mut p, 22.0f64, 22.0f64)
+    Path.line_to(mut p, 2.0f64, 22.0f64)
+    Path.close(mut p)
+    assert !Path.is_empty(p)
+    let .Some(b) = Path.bounds(p) else {
+        assert false
+        return
+    }
+    assert abs_f64(b.x - 2.0f64) < 1.0e-6f64
+    assert abs_f64(b.y - 2.0f64) < 1.0e-6f64
+    assert abs_f64(b.w - 20.0f64) < 1.0e-6f64
+    assert abs_f64(b.h - 20.0f64) < 1.0e-6f64
+
+    let fb = Framebuffer.new(28u32, 28u32, Rgba.white())
+    let red = Rgba.rgb(255u8, 0u8, 0u8)
+    fill_path(mut fb, p, red, .NonZero)
+    // Interior point inside triangle
+    assert Framebuffer.get_pixel(fb, 11i32, 16i32) == red
+    // Exterior top-left corner outside triangle
+    assert Framebuffer.get_pixel(fb, 2i32, 2i32) == Rgba.white()
+}
+
+test "path fill circle via arc" {
+    let p = Path.new()
+    Path.add_circle(mut p, 16.0f64, 16.0f64, 10.0f64)
+    let fb = Framebuffer.new(32u32, 32u32, Rgba.white())
+    let blue = Rgba.rgb(0u8, 0u8, 255u8)
+    fill_path(mut fb, p, blue, .NonZero)
+    assert Framebuffer.get_pixel(fb, 16i32, 16i32) == blue
+    assert Framebuffer.get_pixel(fb, 1i32, 1i32) == Rgba.white()
+    let filled = count_non_bg(fb, Rgba.white(), 0i32, 0i32, 32i32, 32i32)
+    // Area of circle r=10 is ~314 px
+    assert filled >= 270u64 && filled <= 360u64
+}
+
+test "path quad and cubic bezier flatten and fill" {
+    let p = Path.new()
+    Path.move_to(mut p, 2.0f64, 20.0f64)
+    Path.cubic_to(mut p, 2.0f64, 2.0f64, 26.0f64, 2.0f64, 26.0f64, 20.0f64)
+    Path.quad_to(mut p, 14.0f64, 28.0f64, 2.0f64, 20.0f64)
+    Path.close(mut p)
+    let polys = Path.flatten(p, 0.5f64)
+    assert polys.len() == 1u64
+    assert polys[0u64].points.len() > 8u64
+
+    let fb = Framebuffer.new(30u32, 30u32, Rgba.white())
+    let green = Rgba.rgb(0u8, 180u8, 0u8)
+    fill_path(mut fb, p, green, .NonZero)
+    assert Framebuffer.get_pixel(fb, 14i32, 15i32) == green
+    assert Framebuffer.get_pixel(fb, 0i32, 0i32) == Rgba.white()
+}
+
+test "path evenodd vs nonzero fill rule" {
+    // Two concentric squares wound in the SAME clockwise direction.
+    let p = Path.new()
+    Path.add_rect(mut p, Rect { x: 2.0f64, y: 2.0f64, w: 20.0f64, h: 20.0f64 })
+    Path.add_rect(mut p, Rect { x: 8.0f64, y: 8.0f64, w: 8.0f64, h: 8.0f64 })
+
+    let color = Rgba.rgb(200u8, 0u8, 100u8)
+    let fb_nz = Framebuffer.new(24u32, 24u32, Rgba.white())
+    fill_path(mut fb_nz, p, color, .NonZero)
+    assert Framebuffer.get_pixel(fb_nz, 4i32, 4i32) == color
+    assert Framebuffer.get_pixel(fb_nz, 12i32, 12i32) == color
+
+    let fb_eo = Framebuffer.new(24u32, 24u32, Rgba.white())
+    fill_path(mut fb_eo, p, color, .EvenOdd)
+    assert Framebuffer.get_pixel(fb_eo, 4i32, 4i32) == color
+    assert Framebuffer.get_pixel(fb_eo, 12i32, 12i32) == Rgba.white()
+}
+
+test "path stroke width and anti-double-blend" {
+    let p = Path.new()
+    Path.add_rect(mut p, Rect { x: 4.0f64, y: 4.0f64, w: 16.0f64, h: 16.0f64 })
+    let fb = Framebuffer.new(24u32, 24u32, Rgba.white())
+    let semi = Rgba.rgba(255u8, 0u8, 0u8, 128u8)
+    stroke_path(mut fb, p, semi, 2.0f64)
+    let corner = Framebuffer.get_pixel(fb, 4i32, 4i32)
+    let edge = Framebuffer.get_pixel(fb, 12i32, 4i32)
+    let inside = Framebuffer.get_pixel(fb, 12i32, 12i32)
+    assert inside == Rgba.white()
+    assert edge != Rgba.white()
+    // Distance-based single-pass stroke ensures corner matches edge alpha density
+    assert corner.g == edge.g
+}
+
+test "affine2d transforms and inverse" {
+    let id = Affine2D.identity()
+    assert Affine2D.is_identity(id)
+    assert Affine2D.is_translation_only(id)
+
+    let tr = Affine2D.translate(10.0f64, 5.0f64)
+    assert !Affine2D.is_identity(tr)
+    assert Affine2D.is_translation_only(tr)
+    let p1 = Affine2D.transform_point(tr, Point.new(2.0f64, 3.0f64))
+    assert abs_f64(p1.x - 12.0f64) < 1.0e-6f64
+    assert abs_f64(p1.y - 8.0f64) < 1.0e-6f64
+
+    let sc = Affine2D.scale(2.0f64, 3.0f64)
+    let rot = Affine2D.rotate(HALF_PI)
+    let m = Affine2D.multiply(tr, Affine2D.multiply(rot, sc))
+    let pt = Point.new(4.0f64, 1.0f64)
+    let mapped = Affine2D.transform_point(m, pt)
+    let .Some(inv) = Affine2D.inverse(m) else {
+        assert false
+        return
+    }
+    let back = Affine2D.transform_point(inv, mapped)
+    assert abs_f64(back.x - pt.x) < 1.0e-6f64
+    assert abs_f64(back.y - pt.y) < 1.0e-6f64
+
+    let singular = Affine2D.scale(0.0f64, 1.0f64)
+    assert Affine2D.inverse(singular) is .None
+}
+
+test "linear gradient sampling and rect fill" {
+    let g = LinearGradient.new(0.0f64, 0.0f64, 100.0f64, 0.0f64)
+    LinearGradient.add_stop(mut g, 0.0f64, Rgba.rgb(255u8, 0u8, 0u8))
+    LinearGradient.add_stop(mut g, 1.0f64, Rgba.rgb(0u8, 0u8, 255u8))
+    let c0 = LinearGradient.sample(g, 0.0f64, 0.0f64)
+    let cm = LinearGradient.sample(g, 50.0f64, 0.0f64)
+    let c1 = LinearGradient.sample(g, 100.0f64, 0.0f64)
+    assert c0 == Rgba.rgb(255u8, 0u8, 0u8)
+    assert c1 == Rgba.rgb(0u8, 0u8, 255u8)
+    assert cm.r >= 126u8 && cm.r <= 129u8
+    assert cm.b >= 126u8 && cm.b <= 129u8
+
+    let fb = Framebuffer.new(10u32, 4u32, Rgba.white())
+    let g2 = LinearGradient.new(0.0f64, 0.0f64, 10.0f64, 0.0f64)
+    LinearGradient.add_stop(mut g2, 0.0f64, Rgba.black())
+    LinearGradient.add_stop(mut g2, 1.0f64, Rgba.white())
+    fill_rect_linear_gradient(mut fb, Rect { x: 0.0f64, y: 0.0f64, w: 10.0f64, h: 4.0f64 }, g2)
+    assert Framebuffer.get_pixel(fb, 0i32, 1i32).r < Framebuffer.get_pixel(fb, 9i32, 1i32).r
+}
+
+test "radial gradient sampling and rect fill" {
+    let g = RadialGradient.new(10.0f64, 10.0f64, 10.0f64)
+    RadialGradient.add_stop(mut g, 1.0f64, Rgba.black())
+    RadialGradient.add_stop(mut g, 0.0f64, Rgba.white())
+    assert RadialGradient.sample(g, 10.0f64, 10.0f64) == Rgba.white()
+    assert RadialGradient.sample(g, 20.0f64, 10.0f64) == Rgba.black()
+    assert RadialGradient.sample(g, 30.0f64, 10.0f64) == Rgba.black()
+
+    let fb = Framebuffer.new(20u32, 20u32, Rgba.transparent())
+    fill_rect_radial_gradient(mut fb, Rect { x: 0.0f64, y: 0.0f64, w: 20.0f64, h: 20.0f64 }, g)
+    assert Framebuffer.get_pixel(fb, 10i32, 10i32).r > Framebuffer.get_pixel(fb, 0i32, 0i32).r
+}
+
+test "porter-duff blend modes" {
+    let dst = Rgba.rgb(200u8, 100u8, 50u8)
+    let src = Rgba.rgb(100u8, 200u8, 150u8)
+
+    assert blend_mode_rgba(dst, src, .SrcOver) == src
+    let mul = blend_mode_rgba(dst, src, .Multiply)
+    assert mul.r >= 77u8 && mul.r <= 80u8
+    assert mul.g >= 77u8 && mul.g <= 80u8
+    assert mul.b >= 28u8 && mul.b <= 31u8
+
+    let scr = blend_mode_rgba(dst, src, .Screen)
+    assert scr.r > dst.r && scr.g > dst.g && scr.b > dst.b
+
+    let ov = blend_mode_rgba(Rgba.rgb(50u8, 200u8, 128u8), Rgba.rgb(128u8, 128u8, 128u8), .Overlay)
+    assert ov.r <= 60u8
+    assert ov.g >= 195u8
+
+    assert blend_mode_rgba(dst, src, .Darken) == Rgba.rgb(100u8, 100u8, 50u8)
+    assert blend_mode_rgba(dst, src, .Lighten) == Rgba.rgb(200u8, 200u8, 150u8)
+    assert blend_mode_rgba(dst, src, .Difference) == Rgba.rgb(100u8, 100u8, 100u8)
+
+    let fb = Framebuffer.new(4u32, 4u32, dst)
+    Framebuffer.set_pixel_blended(mut fb, 1i32, 1i32, src, .Difference)
+    assert Framebuffer.get_pixel(fb, 1i32, 1i32) == Rgba.rgb(100u8, 100u8, 100u8)
+}
+
+test "css color filters grayscale invert brightness contrast sepia" {
+    let fb = Framebuffer.new(2u32, 2u32, Rgba.rgb(200u8, 100u8, 50u8))
+
+    let gs = filter_grayscale(fb, 1.0f64)
+    let gp = Framebuffer.get_pixel(gs, 0i32, 0i32)
+    assert gp.r == gp.g && gp.g == gp.b
+
+    let inv = filter_invert(fb, 1.0f64)
+    assert Framebuffer.get_pixel(inv, 0i32, 0i32) == Rgba.rgb(55u8, 155u8, 205u8)
+
+    let br = filter_brightness(fb, 0.5f64)
+    assert Framebuffer.get_pixel(br, 0i32, 0i32) == Rgba.rgb(100u8, 50u8, 25u8)
+
+    let ct = filter_contrast(Framebuffer.new(2u32, 2u32, Rgba.rgb(128u8, 128u8, 128u8)), 2.0f64)
+    let cp = Framebuffer.get_pixel(ct, 0i32, 0i32)
+    assert cp.r >= 127u8 && cp.r <= 130u8
+
+    let sep = filter_sepia(fb, 1.0f64)
+    let sp = Framebuffer.get_pixel(sep, 0i32, 0i32)
+    assert sp.r >= sp.g && sp.g >= sp.b
+}
+
+test "css blur filters and filter pipeline" {
+    let fb = Framebuffer.new(9u32, 9u32, Rgba.black())
+    Framebuffer.set_pixel(mut fb, 4i32, 4i32, Rgba.white())
+
+    let box_b = filter_box_blur(fb, 1u32)
+    let bc = Framebuffer.get_pixel(box_b, 4i32, 4i32)
+    let bn = Framebuffer.get_pixel(box_b, 3i32, 4i32)
+    assert bc.r < 255u8 && bc.r > 0u8
+    assert bn.r > 0u8
+
+    let g_b = filter_gaussian_blur(fb, 1.0f64)
+    let gc = Framebuffer.get_pixel(g_b, 4i32, 4i32)
+    let gn = Framebuffer.get_pixel(g_b, 5i32, 4i32)
+    let gf = Framebuffer.get_pixel(g_b, 0i32, 0i32)
+    assert gc.r > gn.r
+    assert gn.r > gf.r
+
+    let filters = Vec.new<Filter>()
+    filters.push(.Invert { amount: 1.0f64 })
+    filters.push(.Brightness { amount: 0.5f64 })
+    let out = apply_filters(Framebuffer.new(2u32, 2u32, Rgba.black()), filters.view_of())
+    let op = Framebuffer.get_pixel(out, 0i32, 0i32)
+    assert op.r >= 127u8 && op.r <= 129u8
+}
+
+test "shaping kerning and text metrics" {
+    let k_av = kerning_pair_offset(65u32, 86u32, 16.0f64)
+    let k_ab = kerning_pair_offset(65u32, 66u32, 16.0f64)
+    assert k_av < 0.0f64
+    assert k_ab == 0.0f64
+
+    let m_av = measure_text("AV", 16.0f64, false)
+    let m_ab = measure_text("AB", 16.0f64, false)
+    assert m_av.width < m_ab.width
+    assert m_av.height == 16.0f64
+    assert m_av.ascent > m_av.descent
+    assert m_av.line_height > m_av.height
+}
+
+test "shaping ltr and rtl runs" {
+    let ltr = shape_text("AVO", 16.0f64, false, .Ltr)
+    assert ltr.glyphs.len() == 3u64
+    assert ltr.direction == .Ltr
+    assert ltr.glyphs[0u64].x < ltr.glyphs[1u64].x
+    assert ltr.glyphs[1u64].x < ltr.glyphs[2u64].x
+
+    let rtl = shape_text("AVO", 16.0f64, false, .Rtl)
+    assert rtl.glyphs.len() == 3u64
+    assert rtl.direction == .Rtl
+    assert rtl.glyphs[0u64].x > rtl.glyphs[1u64].x
+    assert rtl.glyphs[1u64].x > rtl.glyphs[2u64].x
+}
+
+test "shaping bidi detection and runs" {
+    assert detect_base_direction("Hello") == .Ltr
+    assert detect_base_direction("שלום") == .Rtl
+    assert detect_base_direction("123!") == .Ltr
+
+    let runs = resolve_bidi_runs("Hello שלום World")
+    assert runs.len() == 3u64
+    assert runs[0u64].direction == .Ltr
+    assert runs[1u64].direction == .Rtl
+    assert runs[2u64].direction == .Ltr
+}
+
+test "shaping find_line_breaks" {
+    let br = find_line_breaks("hi there-now\nend")
+    assert br.len() >= 4u64
+    assert br[0u64] == 3u64
+    assert br[1u64] == 9u64
+    assert br[2u64] == 13u64
+    assert br[br.len() - 1u64] == 16u64
+}
+
+test "shaping wrap_text words newlines and long token" {
+    // At font_size=8, each char is 6px advance.
+    let lines = wrap_text("hello world test", 40.0f64, 8.0f64, false)
+    assert lines.len() == 3u64
+    assert lines[0u64] == "hello"
+    assert lines[1u64] == "world"
+    assert lines[2u64] == "test"
+
+    let nl = wrap_text("a\nb", 100.0f64, 8.0f64, false)
+    assert nl.len() == 2u64
+    assert nl[0u64] == "a"
+    assert nl[1u64] == "b"
+
+    let long = wrap_text("abcdefgh", 18.0f64, 8.0f64, false)
+    assert long.len() == 3u64
+    assert long[0u64] == "abc"
+    assert long[1u64] == "def"
+    assert long[2u64] == "gh"
+}
