@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Phase 4 ES6, Async, RegExp, Collections</title>
+</head>
+<body>
+  <h1>Phase 4 JS Conformance</h1>
+  <div id="es6-result">pending</div>
+  <div id="promise-result">pending</div>
+  <div id="regex-result">pending</div>
+  <div id="collections-result">pending</div>
+
+  <script>
+    // ES6 classes, inheritance, super, static, instanceof, Object.create
+    class Animal {
+      constructor(name) {
+        this.name = name;
+      }
+      speak() {
+        return this.name + ":sound";
+      }
+      static kind() {
+        return "animal";
+      }
+    }
+    class Dog extends Animal {
+      constructor(name) {
+        super(name);
+      }
+      speak() {
+        return super.speak() + ":woof";
+      }
+    }
+    const d = new Dog("Rex");
+    const proto = { tag: "proto-ok" };
+    const derived = Object.create(proto);
+    const es6El = document.getElementById("es6-result");
+    if (es6El) {
+      es6El.textContent = "ES6:" + d.speak() + "|" + Animal.kind() + "|" + (d instanceof Animal) + "|" + derived.tag;
+    }
+
+    // RegExp literals, new RegExp, capture groups, flags, match/replace/split
+    const m = /foo-(\d+)-([a-z]+)/i.exec("xx FOO-42-bar yy");
+    const re = new RegExp("\\s+", "g");
+    const splitRes = "a   b\tc".split(re).join(",");
+    const replRes = "cat bat mat".replace(/[cb]at/g, "X");
+    const regexEl = document.getElementById("regex-result");
+    if (regexEl) {
+      regexEl.textContent = "REGEX:" + m[1] + ":" + m[2] + "|" + splitRes + "|" + replRes;
+    }
+
+    // Map, Set, Error
+    const map = new Map();
+    map.set("k1", 10);
+    map.set("k2", 20);
+    const set = new Set([1, 2, 2, 3]);
+    let errTag = "none";
+    try {
+      throw new Error("boom");
+    } catch (e) {
+      errTag = e.message;
+    }
+    const colEl = document.getElementById("collections-result");
+    if (colEl) {
+      colEl.textContent = "COL:" + (map.get("k1") + map.get("k2")) + "|" + set.size + "|" + errTag;
+    }
+
+    // Promise chaining, Promise.all, async/await + try/catch
+    async function runAsync() {
+      const chained = await Promise.resolve(2).then(x => x * 10).then(x => x + 1);
+      const all = await Promise.all([Promise.resolve(3), Promise.resolve(4)]);
+      let caught = "";
+      try {
+        await Promise.reject("err");
+      } catch (e) {
+        caught = e;
+      }
+      const pEl = document.getElementById("promise-result");
+      if (pEl) {
+        pEl.textContent = "ASYNC:" + chained + "|" + (all[0] + all[1]) + "|" + caught;
+      }
+    }
+    runAsync();
+  </script>
+</body>
+</html>

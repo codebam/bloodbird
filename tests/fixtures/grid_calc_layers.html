@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Phase 3 Grid, Calc, Layers, Pseudo, Stacking</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: sans-serif;
+      font-size: 16px;
+    }
+
+    .grid-box {
+      display: grid;
+      grid-template-columns: 1fr 2fr;
+      gap: 10px;
+      width: 610px;
+    }
+    .grid-a {
+      background-color: #1f6feb;
+      color: #ffffff;
+      height: 40px;
+    }
+    .grid-b {
+      background-color: #238636;
+      color: #ffffff;
+      height: 40px;
+    }
+
+    .calc-parent {
+      width: 400px;
+    }
+    .calc-child {
+      width: calc(50% - 20px);
+      height: 30px;
+      background-color: #8957e5;
+      color: #ffffff;
+    }
+
+    @layer base, override;
+
+    @layer override {
+      .layer-normal {
+        color: #00aa00;
+      }
+      .layer-important {
+        color: #ff0000 !important;
+      }
+    }
+
+    @layer base {
+      div.layer-normal {
+        color: #ff0000;
+      }
+      .layer-important {
+        color: #0000ff !important;
+      }
+    }
+
+    .pseudo-host::before {
+      content: "[BEFORE] ";
+    }
+    .pseudo-host::after {
+      content: " [AFTER]";
+    }
+
+    .stack-parent {
+      position: relative;
+      width: 300px;
+      height: 100px;
+    }
+    .stack-low {
+      position: absolute;
+      left: 10px;
+      top: 10px;
+      width: 100px;
+      height: 50px;
+      z-index: 1;
+      background-color: #d29922;
+    }
+    .stack-high {
+      position: absolute;
+      left: 40px;
+      top: 25px;
+      width: 120px;
+      height: 50px;
+      z-index: 2;
+      background-color: #f85149;
+    }
+  </style>
+</head>
+<body>
+  <div id="grid" class="grid-box">
+    <div id="grid-a" class="grid-a">GRID-A</div>
+    <div id="grid-b" class="grid-b">GRID-B</div>
+  </div>
+
+  <div id="calc-parent" class="calc-parent">
+    <div id="calc-child" class="calc-child">CALC-180</div>
+  </div>
+
+  <div id="layer-normal" class="layer-normal">LAYER-NORMAL</div>
+  <div id="layer-important" class="layer-important">LAYER-IMPORTANT</div>
+
+  <p id="pseudo" class="pseudo-host">MID</p>
+
+  <div id="stack-parent" class="stack-parent">
+    <div id="stack-low" class="stack-low">LOW</div>
+    <div id="stack-high" class="stack-high">HIGH</div>
+  </div>
+</body>
+</html>

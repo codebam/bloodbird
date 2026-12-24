@@ -1,14 +1,129 @@
 #!/usr/bin/env python3
 """Lockstep parity & smoke test runner for Bloodbird against upstream Ladybird."""
+import argparse
+import glob
 import os
 import re
+import shutil
 import subprocess
 import sys
-import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "build", "bloodbird")
 UPSTREAM = os.path.join(ROOT, "upstream", "ladybird")
+FIXTURES = os.path.join(ROOT, "tests", "fixtures")
+
+LAYOUT_RE = re.compile(
+    r'^(\s*)(\w+)\s+(<[^>]+>)\s+at\s+\((-?[\d.]+),(-?[\d.]+)\)\s+size\s+([\d.]+)x([\d.]+)(?:\s+"(.*)")?$'
+)
+
+
+class DomNode:
+    def __init__(self, line, indent, parent=None):
+        self.line = line.strip()
+        self.indent = indent
+        self.parent = parent
+        self.children = []
+        if self.line.startswith("#text "):
+            self.tag = "#text"
+            self.attrs = ""
+            m = re.match(r'^#text\s+"(.*)"$', self.line)
+            self.text = m.group(1) if m else self.line[6:]
+        elif self.line.startswith("#"):
+            self.tag = self.line
+            self.attrs = ""
+            self.text = ""
+        elif self.line.startswith("<") and self.line.endswith(">"):
+            inner = self.line[1:-1]
+            parts = inner.split(None, 1)
+            self.tag = parts[0]
+            self.attrs = parts[1] if len(parts) > 1 else ""
+            self.text = ""
+        else:
+            self.tag = self.line
+            self.attrs = ""
+            self.text = ""
+
+    def iter_descendants(self):
+        for ch in self.children:
+            yield ch
+            yield from ch.iter_descendants()
+
+    def find_all(self, tag):
+        return [n for n in self.iter_descendants() if n.tag == tag]
+
+    def has_ancestor(self, tag):
+        cur = self.parent
+        while cur is not None:
+            if cur.tag == tag:
+                return True
+            cur = cur.parent
+        return False
+
+    def find_text(self, needle):
+        return [n for n in self.iter_descendants() if n.tag == "#text" and needle in n.text]
+
+
+def parse_dom_tree(stdout):
+    root = DomNode("#root", -1)
+    stack = [root]
+    for raw in stdout.splitlines():
+        if not raw.strip():
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        while len(stack) > 1 and stack[-1].indent >= indent:
+            stack.pop()
+        node = DomNode(raw, indent, parent=stack[-1])
+        stack[-1].children.append(node)
+        stack.append(node)
+    return root
+
+
+class LayoutNode:
+    def __init__(self, indent, kind, tag, x, y, w, h, text, parent=None):
+        self.indent = indent
+        self.kind = kind
+        self.tag = tag
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.text = text
+        self.parent = parent
+        self.children = []
+
+    def iter_descendants(self):
+        for ch in self.children:
+            yield ch
+            yield from ch.iter_descendants()
+
+    def find_text_runs(self, needle):
+        return [
+            n
+            for n in self.iter_descendants()
+            if n.kind == "TextRun" and n.text is not None and needle in n.text
+        ]
+
+
+def parse_layout_tree(stdout):
+    root = LayoutNode(-1, "Root", "<root>", 0.0, 0.0, 0.0, 0.0, None)
+    stack = [root]
+    for raw in stdout.splitlines():
+        m = LAYOUT_RE.match(raw)
+        if not m:
+            continue
+        indent = len(m.group(1))
+        kind = m.group(2)
+        tag = m.group(3)
+        x, y = float(m.group(4)), float(m.group(5))
+        w, h = float(m.group(6)), float(m.group(7))
+        text = m.group(8)
+        while len(stack) > 1 and stack[-1].indent >= indent:
+            stack.pop()
+        node = LayoutNode(indent, kind, tag, x, y, w, h, text, parent=stack[-1])
+        stack[-1].children.append(node)
+        stack.append(node)
+    return root
 
 
 def run_lb(args, timeout=15):
@@ -20,6 +135,65 @@ def run_lb(args, timeout=15):
         env=os.environ.copy(),
     )
 
+
+def discover_ladybird():
+    """Find upstream Ladybird headless browser and standalone js binaries."""
+    lb_bin = os.environ.get("LADYBIRD_BIN") or shutil.which("Ladybird") or shutil.which("ladybird")
+    js_bin = os.environ.get("LADYBIRD_JS_BIN") or shutil.which("js")
+    if not lb_bin or not js_bin:
+        for path in sorted(glob.glob("/nix/store/*-ladybird-*/bin/*"), reverse=True):
+            base = os.path.basename(path)
+            if base == "Ladybird" and not lb_bin and os.access(path, os.X_OK):
+                lb_bin = path
+            elif base == "js" and not js_bin and os.access(path, os.X_OK):
+                js_bin = path
+    return lb_bin, js_bin
+
+
+def run_ladybird_js(js_bin, expr, print_last=True, timeout=10):
+    env = os.environ.copy()
+    env.pop("WAYLAND_DISPLAY", None)
+    env.pop("DISPLAY", None)
+    flags = ["-i", "-r"]
+    if print_last:
+        flags.append("-l")
+    return subprocess.run(
+        [js_bin, *flags, "-c", expr],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+    )
+
+
+def run_ladybird_headless(lb_bin, mode, target, timeout=20):
+    """Run upstream Ladybird strictly headless (no display, offscreen Qt)."""
+    env = os.environ.copy()
+    env.pop("WAYLAND_DISPLAY", None)
+    env.pop("DISPLAY", None)
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    return subprocess.run(
+        [lb_bin, f"--headless={mode}", "--temporary-profile", target],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=env,
+    )
+
+
+def approx(a, b, tol=2.0):
+    return abs(a - b) <= tol
+
+
+def fixture_url(name):
+    return f"file://{os.path.join(FIXTURES, name)}"
+
+
+# ---------------------------------------------------------------------------
+# Baseline Suite (Phase 1 parity — must remain 100% passing)
+# ---------------------------------------------------------------------------
 
 def test_js_vectors():
     vectors = [
@@ -48,8 +222,8 @@ def test_js_vectors():
         if res.returncode == 0 and got == expected:
             passed += 1
         else:
-            failed.append((name, expected, got, res.stderr.strip(), res.returncode))
-    return passed, len(vectors), failed
+            failed.append((name, f"expected={expected!r} got={got!r} rc={res.returncode} err={res.stderr.strip()!r}"))
+    return passed, len(vectors), failed, vectors
 
 
 def test_html_pages():
@@ -57,7 +231,7 @@ def test_html_pages():
         ("about_bloodbird", ["about:bloodbird"], ["Bloodbird", "liburl", "libjs"]),
         (
             "showcase_fixture",
-            [f"file://{os.path.join(ROOT, 'tests', 'fixtures', 'showcase.html')}"],
+            [fixture_url("showcase.html")],
             ["Bloodbird Browser", "JS Executed: scaled = [10, 20, 30, 40] | 6 * 7 = 42"],
         ),
         (
@@ -74,15 +248,15 @@ def test_html_pages():
         if ok:
             passed += 1
         else:
-            failed.append((name, needles, res.stdout[:200], res.stderr[:200], res.returncode))
+            failed.append((name, f"missing={needles!r} rc={res.returncode} out={res.stdout[:200]!r} err={res.stderr[:200]!r}"))
     return passed, len(cases), failed
 
 
-def test_upstream_html_smoke():
+def test_upstream_html_smoke(limit=25):
     html_dir = os.path.join(UPSTREAM, "Tests", "LibWeb", "Text", "input", "HTML")
     if not os.path.isdir(html_dir):
         return 0, 0, []
-    files = sorted(f for f in os.listdir(html_dir) if f.endswith(".html"))[:25]
+    files = sorted(f for f in os.listdir(html_dir) if f.endswith(".html"))[:limit]
     passed = 0
     failed = []
     for f in files:
@@ -92,9 +266,9 @@ def test_upstream_html_smoke():
             if res.returncode == 0 and "#document" in res.stdout:
                 passed += 1
             else:
-                failed.append((f, res.returncode, res.stderr[:120]))
+                failed.append((f, f"rc={res.returncode} err={res.stderr[:120]!r}"))
         except subprocess.TimeoutExpired:
-            failed.append((f, "timeout", ""))
+            failed.append((f, "timeout"))
     return passed, len(files), failed
 
 
@@ -106,30 +280,527 @@ def test_upstream_url_inventory():
     return len(re.findall(r"TEST_CASE\(", text))
 
 
+# ---------------------------------------------------------------------------
+# Phase 2 Suite — HTML5 Tree Construction & Foreign Content
+# ---------------------------------------------------------------------------
+
+def check_adoption_bi(tree):
+    t1 = [n for n in tree.find_text("1") if n.text.strip() == "1"]
+    t2 = [n for n in tree.find_text("2") if n.text.strip() == "2"]
+    if not t1 or not t2:
+        return False, f"missing text nodes t1={len(t1)} t2={len(t2)}"
+    ok1 = t1[0].has_ancestor("b") and t1[0].has_ancestor("i")
+    ok2 = t2[0].has_ancestor("i") and not t2[0].has_ancestor("b")
+    if ok1 and ok2:
+        return True, ""
+    return False, f"t1(b={t1[0].has_ancestor('b')},i={t1[0].has_ancestor('i')}) t2(b={t2[0].has_ancestor('b')},i={t2[0].has_ancestor('i')})"
+
+
+def check_nested_anchors(tree):
+    anchors = tree.find_all("a")
+    if len(anchors) < 2:
+        return False, f"expected >=2 <a> elements, got {len(anchors)}"
+    nested = [a for a in anchors if a.has_ancestor("a")]
+    if nested:
+        return False, f"found nested <a> inside <a>: {[a.line for a in nested]}"
+    return True, ""
+
+
+def check_foster_parenting(tree, needle):
+    texts = tree.find_text(needle)
+    tables = tree.find_all("table")
+    if not texts or not tables:
+        return False, f"missing text={len(texts)} or table={len(tables)}"
+    t = texts[0]
+    tbl = tables[0]
+    if t.has_ancestor("table"):
+        return False, f"#text {needle!r} still inside <table>"
+    if t.parent is not tbl.parent:
+        return False, f"#text parent={t.parent.tag if t.parent else None} != table parent={tbl.parent.tag if tbl.parent else None}"
+    sibs = t.parent.children
+    if sibs.index(t) >= sibs.index(tbl):
+        return False, f"#text {needle!r} not placed before <table>"
+    return True, ""
+
+
+def check_foreign_svg(tree):
+    svgs = tree.find_all("svg")
+    if not svgs:
+        return False, "missing <svg>"
+    svg = svgs[0]
+    if 'viewBox="0 0 100 100"' not in svg.attrs:
+        return False, f"viewBox case not preserved: <{svg.tag} {svg.attrs}>"
+    direct_tags = [c.tag for c in svg.children]
+    if "rect" not in direct_tags or "circle" not in direct_tags:
+        return False, f"<rect>/<circle> not direct sibling children of <svg>: {direct_tags}"
+    return True, ""
+
+
+def test_phase2(expanded_html_count=55):
+    cases = []
+
+    def run_dom_case(name, target, checker):
+        res = run_lb(["--headless", "--dump-dom", target])
+        if res.returncode != 0:
+            return (name, False, f"rc={res.returncode} err={res.stderr[:120]!r}")
+        tree = parse_dom_tree(res.stdout)
+        ok, detail = checker(tree)
+        return (name, ok, detail)
+
+    cases.append(run_dom_case(
+        "adoption_agency_bi",
+        "data:text/html,<b><i>1</b>2</i>",
+        check_adoption_bi,
+    ))
+    cases.append(run_dom_case(
+        "adoption_agency_nested_anchors",
+        'data:text/html,<a href="1">a<a href="2">b</a>c</a>',
+        check_nested_anchors,
+    ))
+    cases.append(run_dom_case(
+        "foster_parenting_table",
+        "data:text/html,<table>foster<tr><td>cell</td></tr></table>",
+        lambda t: check_foster_parenting(t, "foster"),
+    ))
+    cases.append(run_dom_case(
+        "foreign_svg_viewbox",
+        'data:text/html,<svg viewBox="0 0 100 100"><rect/><circle/></svg>',
+        check_foreign_svg,
+    ))
+
+    # Fixture file checks (html5_edge.html)
+    edge_url = fixture_url("html5_edge.html")
+    edge_res = run_lb(["--headless", "--dump-dom", edge_url])
+    if edge_res.returncode != 0:
+        cases.append(("html5_edge_fixture", False, f"rc={edge_res.returncode} err={edge_res.stderr[:120]!r}"))
+    else:
+        edge_tree = parse_dom_tree(edge_res.stdout)
+        subchecks = [
+            ("fixture_adoption_bi", check_adoption_bi(edge_tree)),
+            ("fixture_nested_anchors", check_nested_anchors(edge_tree)),
+            ("fixture_foster_table", check_foster_parenting(edge_tree, "foster-before")),
+            ("fixture_svg_viewbox", check_foreign_svg(edge_tree)),
+        ]
+        for sname, (ok, detail) in subchecks:
+            cases.append((sname, ok, detail))
+
+    passed = sum(1 for _, ok, _ in cases if ok)
+    failed = [(name, detail) for name, ok, detail in cases if not ok]
+
+    up_ok, up_tot, up_fail = test_upstream_html_smoke(limit=expanded_html_count)
+    return passed, len(cases), failed, (up_ok, up_tot, up_fail)
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 Suite — CSS Grid, calc(), @layer, ::before/::after, z-index/position
+# ---------------------------------------------------------------------------
+
+def test_phase3():
+    cases = []
+
+    grid_url = fixture_url("grid_calc_layers.html")
+    layout_res = run_lb(["--headless", "--dump-layout", grid_url])
+    if layout_res.returncode != 0:
+        for n in ("grid_tracks_1fr_2fr_gap", "calc_width_50pct_minus_20", "position_abs_offsets"):
+            cases.append((n, False, f"rc={layout_res.returncode} err={layout_res.stderr[:120]!r}"))
+    else:
+        ltree = parse_layout_tree(layout_res.stdout)
+
+        # 1. Grid: 610px container, 1fr 2fr, gap 10px -> track1=200px @ x=0, track2=400px @ x=210
+        ga = ltree.find_text_runs("GRID-A")
+        gb = ltree.find_text_runs("GRID-B")
+        if not ga or not gb or not ga[0].parent or not gb[0].parent:
+            cases.append(("grid_tracks_1fr_2fr_gap", False, "GRID-A or GRID-B box missing from layout tree"))
+        else:
+            ba, bb = ga[0].parent, gb[0].parent
+            ok = (
+                approx(ba.w, 200.0)
+                and approx(bb.w, 400.0)
+                and approx(bb.x - ba.x, 210.0)
+                and approx(ba.y, bb.y)
+            )
+            detail = "" if ok else f"A=({ba.x},{ba.y},{ba.w}x{ba.h}) B=({bb.x},{bb.y},{bb.w}x{bb.h}) expected A.w=200 B.w=400 dx=210 dy=0"
+            cases.append(("grid_tracks_1fr_2fr_gap", ok, detail))
+
+        # 2. calc(): width: calc(50% - 20px) inside 400px parent -> 180px
+        cc = ltree.find_text_runs("CALC-180")
+        if not cc or not cc[0].parent:
+            cases.append(("calc_width_50pct_minus_20", False, "CALC-180 box missing from layout tree"))
+        else:
+            bc = cc[0].parent
+            ok = approx(bc.w, 180.0)
+            detail = "" if ok else f"calc box width={bc.w} expected=180.0"
+            cases.append(("calc_width_50pct_minus_20", ok, detail))
+
+        # 3. position: relative/absolute + z-index boxes
+        sl = ltree.find_text_runs("LOW")
+        sh = ltree.find_text_runs("HIGH")
+        if not sl or not sh or not sl[0].parent or not sh[0].parent:
+            cases.append(("position_abs_offsets", False, "LOW/HIGH boxes missing from layout tree"))
+        else:
+            bl, bh = sl[0].parent, sh[0].parent
+            ok = (
+                approx(bl.w, 100.0)
+                and approx(bl.h, 50.0)
+                and approx(bh.w, 120.0)
+                and approx(bh.h, 50.0)
+                and approx(bh.x - bl.x, 30.0)
+                and approx(bh.y - bl.y, 15.0)
+            )
+            detail = "" if ok else f"LOW=({bl.x},{bl.y},{bl.w}x{bl.h}) HIGH=({bh.x},{bh.y},{bh.w}x{bh.h}) expected dx=30 dy=15"
+            cases.append(("position_abs_offsets", ok, detail))
+
+    # 4. @layer normal cascade (higher layer beats lower layer despite higher specificity;
+    #    control div verifies @layer blocks are actually parsed and applied)
+    layer_normal_html = (
+        "data:text/html,<style>"
+        "@layer base, override;"
+        "@layer override { .ln { display: block; } }"
+        "@layer base { div.ln { display: none; } .lctrl { display: none; } }"
+        "</style><div class='ln'>LAYER-NORMAL-OK</div><div class='lctrl'>SHOULD-HIDE</div>"
+    )
+    res_ln = run_lb(["--headless", "--dump-text", layer_normal_html])
+    ok_ln = (
+        res_ln.returncode == 0
+        and "LAYER-NORMAL-OK" in res_ln.stdout
+        and "SHOULD-HIDE" not in res_ln.stdout
+    )
+    cases.append((
+        "layer_cascade_normal",
+        ok_ln,
+        "" if ok_ln else f"expected LAYER-NORMAL-OK only, got={res_ln.stdout.strip()!r} rc={res_ln.returncode}",
+    ))
+
+    # 5. @layer !important reversal (earlier layer !important beats later layer !important;
+    #    control div verifies @layer !important blocks are actually parsed and applied)
+    layer_imp_html = (
+        "data:text/html,<style>"
+        "@layer base, override;"
+        "@layer override { .li { display: none !important; } .lctrl-imp { display: none !important; } }"
+        "@layer base { .li { display: block !important; } }"
+        "</style><div class='li'>LAYER-IMPORTANT-OK</div><div class='lctrl-imp'>SHOULD-HIDE-IMP</div>"
+    )
+    res_li = run_lb(["--headless", "--dump-text", layer_imp_html])
+    ok_li = (
+        res_li.returncode == 0
+        and "LAYER-IMPORTANT-OK" in res_li.stdout
+        and "SHOULD-HIDE-IMP" not in res_li.stdout
+    )
+    cases.append((
+        "layer_cascade_important",
+        ok_li,
+        "" if ok_li else f"expected LAYER-IMPORTANT-OK only, got={res_li.stdout.strip()!r} rc={res_li.returncode}",
+    ))
+
+    # 6. ::before / ::after pseudo-element content rendering
+    text_res = run_lb(["--headless", "--dump-text", grid_url])
+    if text_res.returncode != 0:
+        cases.append(("pseudo_before_after", False, f"rc={text_res.returncode} err={text_res.stderr[:120]!r}"))
+    else:
+        txt = text_res.stdout
+        i_b = txt.find("[BEFORE]")
+        i_m = txt.find("MID")
+        i_a = txt.find("[AFTER]")
+        ok_p = i_b != -1 and i_m != -1 and i_a != -1 and (i_b < i_m < i_a)
+        detail = "" if ok_p else f"indices BEFORE={i_b} MID={i_m} AFTER={i_a}"
+        cases.append(("pseudo_before_after", ok_p, detail))
+
+    passed = sum(1 for _, ok, _ in cases if ok)
+    failed = [(name, detail) for name, ok, detail in cases if not ok]
+    return passed, len(cases), failed
+
+
+# ---------------------------------------------------------------------------
+# Phase 4 Suite — ES6 classes, Promises/async/await, RegExp, Map/Set/Error
+# ---------------------------------------------------------------------------
+
+PHASE4_JS_VECTORS = [
+    # ES6 class / extends / super / static / instanceof / Object.create
+    (
+        "es6_class_basic",
+        "class Point { constructor(x, y) { this.x = x; this.y = y; } sum() { return this.x + this.y; } } new Point(3, 4).sum()",
+        "7",
+    ),
+    (
+        "es6_class_extends_super",
+        "class A { constructor(v) { this.v = v; } f() { return this.v * 2; } } class B extends A { constructor(v) { super(v + 1); } f() { return super.f() + 10; } } new B(4).f()",
+        "20",
+    ),
+    (
+        "es6_class_static",
+        "class MathUtil { static sq(n) { return n * n; } } MathUtil.sq(6)",
+        "36",
+    ),
+    (
+        "es6_instanceof",
+        "class A {} class B extends A {} const b = new B(); String(b instanceof B) + ',' + String(b instanceof A)",
+        "true,true",
+    ),
+    (
+        "es6_object_create",
+        "const p = { greet() { return 'hi:' + this.name; } }; const o = Object.create(p); o.name = 'bb'; o.greet()",
+        "hi:bb",
+    ),
+    # Promises & async/await (use console.log so microtasks can resolve asynchronously)
+    (
+        "promise_chain",
+        "Promise.resolve(2).then(x => x * 10).then(x => x + 5).then(x => console.log('P:' + x))",
+        "P:25",
+    ),
+    (
+        "promise_all",
+        "Promise.all([Promise.resolve(1), Promise.resolve(2), Promise.resolve(3)]).then(xs => console.log(xs.join('-')))",
+        "1-2-3",
+    ),
+    (
+        "promise_race",
+        "Promise.race([Promise.resolve('first'), Promise.resolve('second')]).then(x => console.log(x))",
+        "first",
+    ),
+    (
+        "async_await_try_catch",
+        "async function f() { const a = await Promise.resolve(20); let b = 0; try { await Promise.reject(22); } catch (e) { b = e; } console.log(a + b); } f()",
+        "42",
+    ),
+    # RegExp & String regex methods
+    (
+        "regex_literal_capture_i",
+        "/foo-(\\d+)-([a-z]+)/i.exec('xx FOO-42-bar yy').slice(1).join(':')",
+        "42:bar",
+    ),
+    (
+        "regex_new_global_match",
+        "'a1 b22 c333'.match(new RegExp('[a-z]\\\\d+', 'g')).join(',')",
+        "a1,b22,c333",
+    ),
+    (
+        "regex_multiline_flag",
+        "'one\\ntwo\\nthree'.match(/^t\\w+/gm).join(',')",
+        "two,three",
+    ),
+    (
+        "regex_string_replace",
+        "'cat bat mat'.replace(/[cb]at/g, 'X')",
+        "X X mat",
+    ),
+    (
+        "regex_string_split",
+        "'a   b\\tc'.split(/\\s+/).join(',')",
+        "a,b,c",
+    ),
+    # Map / Set / Error
+    (
+        "map_basic",
+        "const m = new Map(); m.set('a', 10); m.set('b', 32); String(m.get('a') + m.get('b')) + ':' + String(m.has('a')) + ':' + m.size",
+        "42:true:2",
+    ),
+    (
+        "set_basic",
+        "const s = new Set([1, 2, 2, 3]); s.add(4); s.delete(1); String(s.size) + ':' + String(s.has(3)) + ':' + String(s.has(1))",
+        "3:true:false",
+    ),
+    (
+        "error_object",
+        "try { throw new TypeError('bad-arg'); } catch (e) { e.name + ':' + e.message + ':' + String(e instanceof Error) }",
+        "TypeError:bad-arg:true",
+    ),
+]
+
+
+def test_phase4():
+    passed = 0
+    failed = []
+    for name, expr, expected in PHASE4_JS_VECTORS:
+        res = run_lb(["--headless", "--eval-js", expr])
+        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        if name.startswith(("promise_", "async_")):
+            ok = res.returncode == 0 and expected in lines
+            got = "|".join(lines)
+        else:
+            got = res.stdout.strip()
+            ok = res.returncode == 0 and got == expected
+        if ok:
+            passed += 1
+        else:
+            failed.append((name, f"expected={expected!r} got={got!r} rc={res.returncode} err={res.stderr.strip()!r}"))
+
+    # End-to-end HTML fixture check
+    fx_res = run_lb(["--headless", "--dump-text", fixture_url("js_es6_async_regex.html")])
+    fx_needles = [
+        "ES6:Rex:sound:woof|animal|true|proto-ok",
+        "REGEX:42:bar|a,b,c|X X mat",
+        "COL:30|3|boom",
+        "ASYNC:21|7|err",
+    ]
+    total = len(PHASE4_JS_VECTORS) + 1
+    if fx_res.returncode == 0 and all(n in fx_res.stdout for n in fx_needles):
+        passed += 1
+    else:
+        missing = [n for n in fx_needles if n not in fx_res.stdout]
+        failed.append(("js_es6_async_regex_fixture", f"missing={missing!r} rc={fx_res.returncode} out={fx_res.stdout[:240]!r}"))
+
+    return passed, total, failed
+
+
+# ---------------------------------------------------------------------------
+# Upstream Ladybird side-by-side comparison (--compare-ladybird)
+# ---------------------------------------------------------------------------
+
+def compare_with_ladybird(js_vectors, verbose=False):
+    lb_bin, js_bin = discover_ladybird()
+    print(f"[Ladybird ref]       Ladybird={lb_bin or 'NOT FOUND'} js={js_bin or 'NOT FOUND'}")
+    if not lb_bin and not js_bin:
+        print("  SKIP: no upstream Ladybird binary found (set LADYBIRD_BIN / LADYBIRD_JS_BIN)")
+        return
+
+    if js_bin:
+        match = 0
+        diffs = []
+        for name, expr, expected in js_vectors:
+            try:
+                is_async = name.startswith(("promise_", "async_"))
+                r_bb = run_lb(["--headless", "--eval-js", expr])
+                r_lb = run_ladybird_js(js_bin, expr, print_last=not is_async)
+                bb_out = r_bb.stdout.strip()
+                lb_out = r_lb.stdout.strip().splitlines()[-1].strip() if r_lb.stdout.strip() else ""
+                if bb_out == lb_out:
+                    match += 1
+                else:
+                    diffs.append((name, bb_out, lb_out, r_lb.returncode))
+            except subprocess.TimeoutExpired:
+                diffs.append((name, "err", "timeout", -1))
+        print(f"[Ladybird JS diff]   {match}/{len(js_vectors)} exact matches")
+        for name, bb_out, lb_out, rc in diffs:
+            print(f"  DIFF {name}: bloodbird={bb_out!r} ladybird={lb_out!r} (lb_rc={rc})")
+
+    if lb_bin:
+        fx_checks = [
+            ("showcase.html", fixture_url("showcase.html")),
+            ("html5_edge.html", fixture_url("html5_edge.html")),
+            ("grid_calc_layers.html", fixture_url("grid_calc_layers.html")),
+            ("js_es6_async_regex.html", fixture_url("js_es6_async_regex.html")),
+        ]
+        ok_count = 0
+        for name, url in fx_checks:
+            try:
+                r_lb = run_ladybird_headless(lb_bin, "text", url, timeout=15)
+                r_bb = run_lb(["--headless", "--dump-text", url], timeout=15)
+                lb_norm = " ".join(r_lb.stdout.split())
+                bb_norm = " ".join(r_bb.stdout.split())
+                if r_lb.returncode == 0 and r_bb.returncode == 0 and lb_norm == bb_norm:
+                    ok_count += 1
+                    if verbose:
+                        print(f"  MATCH {name}")
+                else:
+                    print(f"  DIFF {name}: bb_rc={r_bb.returncode} lb_rc={r_lb.returncode}")
+                    if verbose:
+                        print(f"    bloodbird: {bb_norm[:160]!r}")
+                        print(f"    ladybird:  {lb_norm[:160]!r}")
+            except subprocess.TimeoutExpired:
+                print(f"  TIMEOUT {name} (ladybird headless)")
+        print(f"[Ladybird text diff] {ok_count}/{len(fx_checks)} exact normalized matches")
+
+
+def print_failures(failed, limit=25):
+    for name, detail in failed[:limit]:
+        print(f"  FAIL {name}: {detail}")
+    if len(failed) > limit:
+        print(f"  ... and {len(failed) - limit} more failures")
+
+
 def main():
+    parser = argparse.ArgumentParser(description="Bloodbird lockstep parity runner")
+    parser.add_argument("--baseline-only", action="store_true", help="Run Phase 1 baseline suites only")
+    parser.add_argument("--phases-2-4", action="store_true", help="Run Phase 2-4 suites only")
+    parser.add_argument("--phase", action="append", choices=["baseline", "2", "3", "4"], help="Select specific phase(s)")
+    parser.add_argument("--upstream-html-count", type=int, default=55, help="Expanded Phase 2 upstream HTML fixture count (default: 55)")
+    parser.add_argument("--compare-ladybird", action="store_true", help="Compare outputs side-by-side against upstream headless Ladybird")
+    parser.add_argument("--verbose", action="store_true", help="Verbose comparison output")
+    args = parser.parse_args()
+
     if not os.path.isfile(BIN):
         print(f"ERROR: missing binary {BIN}", file=sys.stderr)
         return 2
 
-    js_ok, js_tot, js_fail = test_js_vectors()
-    print(f"[LibJS lockstep]     {js_ok}/{js_tot} passed")
-    for item in js_fail:
-        print(f"  FAIL {item[0]}: expected={item[1]!r} got={item[2]!r} rc={item[4]} err={item[3]!r}")
+    if args.phase:
+        selected = set(args.phase)
+    elif args.baseline_only:
+        selected = {"baseline"}
+    elif args.phases_2_4:
+        selected = {"2", "3", "4"}
+    else:
+        selected = {"baseline", "2", "3", "4"}
 
-    pg_ok, pg_tot, pg_fail = test_html_pages()
-    print(f"[LibWeb pages]       {pg_ok}/{pg_tot} passed")
-    for item in pg_fail:
-        print(f"  FAIL {item[0]}: missing={item[1]!r} rc={item[4]} out={item[2]!r} err={item[3]!r}")
+    summary = []
+    total_fail = 0
+    js_vectors_for_cmp = []
 
-    up_ok, up_tot, up_fail = test_upstream_html_smoke()
-    print(f"[Upstream HTML DOM]  {up_ok}/{up_tot} upstream Tests/LibWeb/Text/input/HTML fixtures parsed cleanly")
-    for item in up_fail:
-        print(f"  FAIL {item[0]}: rc={item[1]} err={item[2]!r}")
+    if "baseline" in selected:
+        js_ok, js_tot, js_fail, base_vecs = test_js_vectors()
+        js_vectors_for_cmp.extend(base_vecs)
+        print(f"[LibJS lockstep]     {js_ok}/{js_tot} passed")
+        print_failures(js_fail)
+        summary.append(("Baseline LibJS", js_ok, js_tot))
+        total_fail += len(js_fail)
 
-    url_cases = test_upstream_url_inventory()
-    print(f"[Upstream TestURL]   {url_cases} TEST_CASE blocks tracked in upstream/ladybird/Tests/LibURL/TestURL.cpp")
+        pg_ok, pg_tot, pg_fail = test_html_pages()
+        print(f"[LibWeb pages]       {pg_ok}/{pg_tot} passed")
+        print_failures(pg_fail)
+        summary.append(("Baseline Pages", pg_ok, pg_tot))
+        total_fail += len(pg_fail)
 
-    total_fail = len(js_fail) + len(pg_fail) + len(up_fail)
+        up_ok, up_tot, up_fail = test_upstream_html_smoke(limit=25)
+        print(f"[Upstream HTML DOM]  {up_ok}/{up_tot} upstream Tests/LibWeb/Text/input/HTML fixtures parsed cleanly")
+        print_failures(up_fail)
+        summary.append(("Baseline HTML25", up_ok, up_tot))
+        total_fail += len(up_fail)
+
+        url_cases = test_upstream_url_inventory()
+        print(f"[Upstream TestURL]   {url_cases} TEST_CASE blocks tracked in upstream/ladybird/Tests/LibURL/TestURL.cpp")
+
+    if "2" in selected:
+        p2_ok, p2_tot, p2_fail, (u2_ok, u2_tot, u2_fail) = test_phase2(expanded_html_count=args.upstream_html_count)
+        print(f"[Phase 2 HTML5/SVG]  {p2_ok}/{p2_tot} passed")
+        print_failures(p2_fail)
+        summary.append(("Phase 2 HTML5/SVG", p2_ok, p2_tot))
+        total_fail += len(p2_fail)
+
+        print(f"[Phase 2 HTML {u2_tot}]   {u2_ok}/{u2_tot} upstream Tests/LibWeb/Text/input/HTML fixtures parsed cleanly")
+        print_failures(u2_fail)
+        summary.append((f"Phase 2 HTML{u2_tot}", u2_ok, u2_tot))
+        total_fail += len(u2_fail)
+
+    if "3" in selected:
+        p3_ok, p3_tot, p3_fail = test_phase3()
+        print(f"[Phase 3 CSS/Layout] {p3_ok}/{p3_tot} passed")
+        print_failures(p3_fail)
+        summary.append(("Phase 3 CSS/Layout", p3_ok, p3_tot))
+        total_fail += len(p3_fail)
+
+    if "4" in selected:
+        js_vectors_for_cmp.extend(PHASE4_JS_VECTORS)
+        p4_ok, p4_tot, p4_fail = test_phase4()
+        print(f"[Phase 4 JS/Async]   {p4_ok}/{p4_tot} passed")
+        print_failures(p4_fail)
+        summary.append(("Phase 4 JS/Async", p4_ok, p4_tot))
+        total_fail += len(p4_fail)
+
+    if args.compare_ladybird:
+        if not js_vectors_for_cmp:
+            js_vectors_for_cmp = list(PHASE4_JS_VECTORS)
+        compare_with_ladybird(js_vectors_for_cmp, verbose=args.verbose)
+
+    if len(summary) > 1 or not args.baseline_only:
+        print("\n--- Summary ---")
+        grand_ok = sum(ok for _, ok, _ in summary)
+        grand_tot = sum(tot for _, _, tot in summary)
+        for label, ok, tot in summary:
+            status = "PASS" if ok == tot else "FAIL"
+            pct = (100.0 * ok / tot) if tot else 0.0
+            print(f"  {status:4s}  {label:22s} {ok:3d}/{tot:<3d} ({pct:5.1f}%)")
+        grand_pct = (100.0 * grand_ok / grand_tot) if grand_tot else 0.0
+        print(f"  TOTAL {'':22s} {grand_ok:3d}/{grand_tot:<3d} ({grand_pct:5.1f}%)")
+
     return 0 if total_fail == 0 else 1
 
 

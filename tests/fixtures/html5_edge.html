@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Phase 2 HTML5 Edge Cases</title>
+</head>
+<body>
+  <section id="adoption-agency">
+    <p id="misnested"><b><i>1</b>2</i></p>
+    <p id="nested-anchors"><a href="#1">one<a href="#2">two</a>three</a></p>
+  </section>
+
+  <section id="foster-parenting">
+    <table id="foster-table">foster-before<tr><td>cell-ok</td></tr></table>
+  </section>
+
+  <section id="foreign-svg">
+    <svg viewBox="0 0 100 100" width="100" height="100"><rect x="0" y="0" width="40" height="40"/><circle cx="70" cy="50" r="20"/></svg>
+  </section>
+</body>
+</html>
