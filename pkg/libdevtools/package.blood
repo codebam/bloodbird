@@ -1,0 +1,12 @@
+/// Chrome DevTools Protocol JSON-RPC dispatcher (port of Ladybird LibDevTools).
+Package {
+    name: "libdevtools"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "libweb", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "libhtml" },
+        Dep { name: "libcss" },
+        Dep { name: "libjs" },
+    ]
+}

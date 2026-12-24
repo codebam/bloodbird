@@ -1,0 +1,182 @@
+/// Unit tests for libdevtools (CDP JSON-RPC 2.0 dispatcher).
+namespace libdevtools;
+
+fn contains_str(haystack: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > haystack.len() { return false }
+    let limit = haystack.len() - needle.len()
+    let i = 0u64
+    while i <= limit {
+        let j = 0u64
+        let ok = true
+        while j < needle.len() {
+            if haystack.byte(i + j) != needle.byte(j) {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn sample_page() -> libweb.Page {
+    libweb.Page.load_html(
+        "about:test",
+        "<!DOCTYPE html><html><head><title>DevTools Test</title><style>#hero { color: #ff0000; display: block; }</style></head><body><h1 id=\"hero\" class=\"title\">Hello CDP</h1><p>Body text</p></body></html>",
+        320.0f64,
+        240.0f64,
+    )
+}
+
+test "DOM.getDocument returns serialized tree" {
+    provide { std.sys.Host } {
+        let s = DevToolsSession.new(sample_page())
+        let resp = s.dispatch("{\"id\":1,\"method\":\"DOM.getDocument\"}")
+        assert contains_str(resp, "\"id\":1")
+        assert contains_str(resp, "\"root\":")
+        assert contains_str(resp, "\"nodeName\":\"#document\"")
+        assert contains_str(resp, "\"nodeName\":\"h1\"")
+        assert contains_str(resp, "\"hero\"")
+        assert contains_str(resp, "Hello CDP")
+    }
+}
+
+test "DOM.querySelector finds node and returns 0 when missing" {
+    provide { std.sys.Host } {
+        let s = DevToolsSession.new(sample_page())
+        let hit = s.dispatch("{\"id\":2,\"method\":\"DOM.querySelector\",\"params\":{\"selector\":\"#hero\"}}")
+        assert contains_str(hit, "\"id\":2")
+        assert contains_str(hit, "\"nodeId\":")
+        assert !contains_str(hit, "\"nodeId\":0")
+
+        let miss = s.dispatch("{\"id\":3,\"method\":\"DOM.querySelector\",\"params\":{\"selector\":\"#does-not-exist\"}}")
+        assert contains_str(miss, "\"nodeId\":0")
+    }
+}
+
+test "DOM.getOuterHTML serializes element markup" {
+    provide { std.sys.Host } {
+        let s = DevToolsSession.new(sample_page())
+        let qid = match s.page.doc.query_selector("#hero") {
+            .Some(id) => id,
+            .None => 0u64,
+        }
+        assert qid > 0u64
+        let resp = s.dispatch("{\"id\":4,\"method\":\"DOM.getOuterHTML\",\"params\":{\"nodeId\":$qid}}")
+        assert contains_str(resp, "\"id\":4")
+        assert contains_str(resp, "\"outerHTML\":")
+        assert contains_str(resp, "Hello CDP")
+        assert contains_str(resp, "</h1>")
+    }
+}
+
+test "CSS.getComputedStyleForNode returns computed properties" {
+    provide { std.sys.Host } {
+        let s = DevToolsSession.new(sample_page())
+        let qid = match s.page.doc.query_selector("#hero") {
+            .Some(id) => id,
+            .None => 0u64,
+        }
+        assert qid > 0u64
+        let resp = s.dispatch("{\"id\":5,\"method\":\"CSS.getComputedStyleForNode\",\"params\":{\"nodeId\":$qid}}")
+        assert contains_str(resp, "\"computedStyle\":[")
+        assert contains_str(resp, "\"name\":\"display\"")
+        assert contains_str(resp, "\"value\":\"block\"")
+        assert contains_str(resp, "\"name\":\"color\"")
+        assert contains_str(resp, "rgb(255, 0, 0)")
+    }
+}
+
+test "Runtime.evaluate executes javascript and captures console" {
+    provide { std.sys.Host } {
+        let s = DevToolsSession.new(sample_page())
+        let resp = s.dispatch("{\"id\":6,\"method\":\"Runtime.evaluate\",\"params\":{\"expression\":\"console.log('hi'); 20 + 22\"}}")
+        assert contains_str(resp, "\"id\":6")
+        assert contains_str(resp, "\"type\":\"number\"")
+        assert contains_str(resp, "\"value\":42")
+        assert contains_str(resp, "\"hi\"")
+    }
+}
+
+test "Page.getFrameTree returns main frame metadata" {
+    provide { std.sys.Host } {
+        let s = DevToolsSession.new(sample_page())
+        let resp = s.dispatch("{\"id\":7,\"method\":\"Page.getFrameTree\"}")
+        assert contains_str(resp, "\"frameTree\":")
+        assert contains_str(resp, "\"id\":\"main\"")
+        assert contains_str(resp, "about:test")
+        assert contains_str(resp, "DevTools Test")
+    }
+}
+
+test "Page.navigate updates page to data URL" {
+    provide { std.sys.Host } {
+        let s = DevToolsSession.new(sample_page())
+        let resp = s.dispatch("{\"id\":8,\"method\":\"Page.navigate\",\"params\":{\"url\":\"data:text/html,<html><title>Nav</title><body><p>New</p></body></html>\"}}")
+        assert contains_str(resp, "\"frameId\":\"main\"")
+        assert contains_str(resp, "\"data:text/html")
+        assert s.page.title == "Nav"
+    }
+}
+
+test "Page.captureScreenshot returns base64 PNG and dimensions" {
+    provide { std.sys.Host } {
+        let s = DevToolsSession.new(sample_page())
+        let resp = s.dispatch("{\"id\":9,\"method\":\"Page.captureScreenshot\"}")
+        assert contains_str(resp, "\"format\":\"png\"")
+        assert contains_str(resp, "\"width\":320")
+        assert contains_str(resp, "\"height\":240")
+        assert contains_str(resp, "iVBORw0KGgo")
+    }
+}
+
+test "Network.enable and Network.getResponseBody" {
+    provide { std.sys.Host } {
+        let s = DevToolsSession.new(sample_page())
+        let en = s.dispatch("{\"id\":10,\"method\":\"Network.enable\"}")
+        assert contains_str(en, "\"result\":{}")
+        assert s.network_enabled
+
+        let body = s.dispatch("{\"id\":11,\"method\":\"Network.getResponseBody\"}")
+        assert contains_str(body, "\"base64Encoded\":false")
+        assert contains_str(body, "Hello CDP")
+    }
+}
+
+test "Console.enable marks console enabled" {
+    provide { std.sys.Host } {
+        let s = DevToolsSession.new(sample_page())
+        let resp = s.dispatch("{\"id\":12,\"method\":\"Console.enable\"}")
+        assert contains_str(resp, "\"result\":{}")
+        assert s.console_enabled
+    }
+}
+
+test "Malformed JSON, missing method, and unknown method return JSON-RPC errors" {
+    provide { std.sys.Host } {
+        let s = DevToolsSession.new(sample_page())
+        let bad = s.dispatch("{not json")
+        assert contains_str(bad, "\"error\":")
+        assert contains_str(bad, "-32700")
+
+        let no_method = s.dispatch("{\"id\":13}")
+        assert contains_str(no_method, "\"id\":13")
+        assert contains_str(no_method, "-32600")
+
+        let unknown = s.dispatch("{\"id\":\"abc\",\"method\":\"Bogus.nope\"}")
+        assert contains_str(unknown, "\"id\":\"abc\"")
+        assert contains_str(unknown, "-32601")
+    }
+}
+
+test "dispatch_cdp convenience function works directly on Page" {
+    provide { std.sys.Host } {
+        let p = sample_page()
+        let resp = dispatch_cdp(mut p, "{\"id\":99,\"method\":\"Page.getFrameTree\"}")
+        assert contains_str(resp, "\"id\":99")
+        assert contains_str(resp, "about:test")
+    }
+}

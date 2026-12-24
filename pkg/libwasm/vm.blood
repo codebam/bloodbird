@@ -1,0 +1,1419 @@
+/// WebAssembly 1.0 MVP validator, runtime store, stack interpreter, and minimal WASI support.
+namespace libwasm;
+
+pub const WASM_PAGE_SIZE: u64 = 65536u64
+
+@derive(Copy)
+pub enum WasmVal {
+    I32(i32),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+}
+
+pub struct WasmRunResult {
+    pub values: Vec<WasmVal>,
+    pub stdout: str,
+}
+
+pub fn format_val(v: WasmVal) -> str {
+    let out = ""
+    match v {
+        .I32(x) => {
+            std.text.push_i64(mut out, x.to_i64())
+        },
+        .I64(x) => {
+            std.text.push_i64(mut out, x)
+        },
+        .F32(x) => {
+            std.text.push_f32_shortest(mut out, x)
+        },
+        .F64(x) => {
+            std.text.push_f64_shortest(mut out, x)
+        },
+    }
+    out
+}
+
+pub fn default_val(vt: ValType) -> WasmVal {
+    match vt {
+        .I32 => .I32(0i32),
+        .I64 => .I64(0i64),
+        .F32 => .F32(0.0f32),
+        .F64 => .F64(0.0f64),
+    }
+}
+
+pub fn val_matches_type(v: WasmVal, vt: ValType) -> bool {
+    match v {
+        .I32(_) => vt == .I32,
+        .I64(_) => vt == .I64,
+        .F32(_) => vt == .F32,
+        .F64(_) => vt == .F64,
+    }
+}
+
+/// Validates index bounds and basic stack/control invariants of a decoded module.
+pub fn validate_module(m: Module) fails { WasmError } {
+    if m.func_types.len() != m.codes.len() {
+        fail wasm_err("function and code section counts differ")
+    }
+
+    let num_imported_funcs = 0u64
+    let num_imported_tables = 0u64
+    let num_imported_mems = 0u64
+    let num_imported_globals = 0u64
+    for imp in m.imports {
+        match imp.desc {
+            .Func(ti) => {
+                if ti.to_u64() >= m.types.len() {
+                    fail wasm_err("import function type index out of bounds")
+                }
+                num_imported_funcs = num_imported_funcs + 1u64
+            },
+            .Table(_) => { num_imported_tables = num_imported_tables + 1u64 },
+            .Memory(_) => { num_imported_mems = num_imported_mems + 1u64 },
+            .Global(_) => { num_imported_globals = num_imported_globals + 1u64 },
+        }
+    }
+
+    let total_funcs = num_imported_funcs + m.func_types.len()
+    let total_tables = num_imported_tables + m.tables.len()
+    let total_mems = num_imported_mems + m.memories.len()
+    let total_globals = num_imported_globals + m.globals.len()
+
+    if total_mems > 1u64 {
+        fail wasm_err("wasm 1.0 allows at most one memory")
+    }
+    if total_tables > 1u64 {
+        fail wasm_err("wasm 1.0 allows at most one table")
+    }
+
+    for ti in m.func_types {
+        if ti.to_u64() >= m.types.len() {
+            fail wasm_err("function type index out of bounds")
+        }
+    }
+
+    for exp in m.exports {
+        match exp.kind {
+            .Func => if exp.index.to_u64() >= total_funcs {
+                fail wasm_err("export function index out of bounds")
+            },
+            .Table => if exp.index.to_u64() >= total_tables {
+                fail wasm_err("export table index out of bounds")
+            },
+            .Memory => if exp.index.to_u64() >= total_mems {
+                fail wasm_err("export memory index out of bounds")
+            },
+            .Global => if exp.index.to_u64() >= total_globals {
+                fail wasm_err("export global index out of bounds")
+            },
+        }
+    }
+
+    if m.start is .Some(sidx) {
+        if sidx.to_u64() >= total_funcs {
+            fail wasm_err("start function index out of bounds")
+        }
+    }
+
+    for seg in m.elements {
+        if seg.table_idx.to_u64() >= total_tables {
+            fail wasm_err("element segment table index out of bounds")
+        }
+        for fi in seg.func_indices {
+            if fi.to_u64() >= total_funcs {
+                fail wasm_err("element segment function index out of bounds")
+            }
+        }
+    }
+
+    for seg in m.data {
+        if seg.mem_idx.to_u64() >= total_mems {
+            fail wasm_err("data segment memory index out of bounds")
+        }
+    }
+
+    // Validate instruction references & block depth sanity inside each body.
+    let fi = 0u64
+    while fi < m.codes.len() {
+        let type_idx = m.func_types[fi].to_u64()
+        let ft = m.types[type_idx]
+        let body = m.codes[fi]
+        let num_locals = ft.params.len()
+        for ld in body.locals {
+            num_locals = num_locals + ld.count.to_u64()
+        }
+        let depth = 0u64
+        for ins in body.body {
+            match ins {
+                .Block { block_type, end_pc: _ } => {
+                    if block_type is .TypeIdx(ti) {
+                        if ti.to_u64() >= m.types.len() {
+                            fail wasm_err("block type index out of bounds")
+                        }
+                    }
+                    depth = depth + 1u64
+                },
+                .Loop { block_type, end_pc: _ } => {
+                    if block_type is .TypeIdx(ti) {
+                        if ti.to_u64() >= m.types.len() {
+                            fail wasm_err("loop type index out of bounds")
+                        }
+                    }
+                    depth = depth + 1u64
+                },
+                .If { block_type, else_pc: _, end_pc: _ } => {
+                    if block_type is .TypeIdx(ti) {
+                        if ti.to_u64() >= m.types.len() {
+                            fail wasm_err("if type index out of bounds")
+                        }
+                    }
+                    depth = depth + 1u64
+                },
+                .End => {
+                    if depth > 0u64 {
+                        depth = depth - 1u64
+                    }
+                },
+                .Br(l) => if l.to_u64() > depth {
+                    fail wasm_err("br label depth out of bounds")
+                },
+                .BrIf(l) => if l.to_u64() > depth {
+                    fail wasm_err("br_if label depth out of bounds")
+                },
+                .BrTable { targets, default_target } => {
+                    if default_target.to_u64() > depth {
+                        fail wasm_err("br_table default target out of bounds")
+                    }
+                    for t in targets {
+                        if t.to_u64() > depth {
+                            fail wasm_err("br_table target out of bounds")
+                        }
+                    }
+                },
+                .Call(idx) => if idx.to_u64() >= total_funcs {
+                    fail wasm_err("call function index out of bounds")
+                },
+                .CallIndirect { type_idx, table_idx } => {
+                    if type_idx.to_u64() >= m.types.len() {
+                        fail wasm_err("call_indirect type index out of bounds")
+                    }
+                    if table_idx.to_u64() >= total_tables {
+                        fail wasm_err("call_indirect table index out of bounds")
+                    }
+                },
+                .LocalGet(idx) => if idx.to_u64() >= num_locals {
+                    fail wasm_err("local.get index out of bounds")
+                },
+                .LocalSet(idx) => if idx.to_u64() >= num_locals {
+                    fail wasm_err("local.set index out of bounds")
+                },
+                .LocalTee(idx) => if idx.to_u64() >= num_locals {
+                    fail wasm_err("local.tee index out of bounds")
+                },
+                .GlobalGet(idx) => if idx.to_u64() >= total_globals {
+                    fail wasm_err("global.get index out of bounds")
+                },
+                .GlobalSet(idx) => {
+                    if idx.to_u64() >= total_globals {
+                        fail wasm_err("global.set index out of bounds")
+                    }
+                    if idx.to_u64() >= num_imported_globals {
+                        let g_local = idx.to_u64() - num_imported_globals
+                        if !m.globals[g_local].global_type.mutable {
+                            fail wasm_err("global.set targets immutable global")
+                        }
+                    }
+                },
+                .I32Load(_) | .I64Load(_) | .F32Load(_) | .F64Load(_)
+                | .I32Load8S(_) | .I32Load8U(_) | .I32Load16S(_) | .I32Load16U(_)
+                | .I64Load8S(_) | .I64Load8U(_) | .I64Load16S(_) | .I64Load16U(_)
+                | .I64Load32S(_) | .I64Load32U(_)
+                | .I32Store(_) | .I64Store(_) | .F32Store(_) | .F64Store(_)
+                | .I32Store8(_) | .I32Store16(_)
+                | .I64Store8(_) | .I64Store16(_) | .I64Store32(_)
+                | .MemorySize | .MemoryGrow => {
+                    if total_mems == 0u64 {
+                        fail wasm_err("memory instruction used with no memory")
+                    }
+                },
+                _ => {},
+            }
+        }
+        fi = fi + 1u64
+    }
+}
+
+@derive(Copy)
+pub struct GlobalInst {
+    pub val: WasmVal,
+    pub mutable: bool,
+}
+
+pub struct MemInst {
+    pub bytes: Vec<u8>,
+    pub max_pages: Option<u32>,
+}
+
+pub struct TableInst {
+    pub elems: Vec<Option<u32>>,
+    pub max_size: Option<u32>,
+}
+
+@derive(Copy, Eq)
+pub enum HostFuncKind {
+    WasiFdWrite,
+}
+
+@derive(Copy)
+pub struct FuncInst {
+    pub type_idx: u32,
+    pub is_host: bool,
+    pub host_kind: HostFuncKind,
+    pub code_idx: u64,
+}
+
+pub struct Store {
+    pub module: Module,
+    pub funcs: Vec<FuncInst>,
+    pub tables: Vec<TableInst>,
+    pub memories: Vec<MemInst>,
+    pub globals: Vec<GlobalInst>,
+    pub stdout: std.bytes.Bytes,
+    pub step_count: u64,
+    pub step_limit: u64,
+}
+
+@derive(Copy)
+struct Label {
+    stack_height: u64,
+    arity: u64,
+    target_pc: u64,
+    is_loop: bool,
+}
+
+struct Frame {
+    code_idx: u64,
+    locals: Vec<WasmVal>,
+    pc: u64,
+    base_stack: u64,
+    arity: u64,
+    labels: Vec<Label>,
+}
+
+fn block_arity(m: Module, bt: BlockType) -> u64 {
+    match bt {
+        .Empty => 0u64,
+        .Val(_) => 1u64,
+        .TypeIdx(ti) => m.types[ti.to_u64()].results.len(),
+    }
+}
+
+fn block_param_arity(m: Module, bt: BlockType) -> u64 {
+    match bt {
+        .Empty => 0u64,
+        .Val(_) => 0u64,
+        .TypeIdx(ti) => m.types[ti.to_u64()].params.len(),
+    }
+}
+
+fn pop_val(mut stack: Vec<WasmVal>) -> WasmVal fails { WasmError } {
+    try {
+        stack.pop()?
+    } catch {
+        std.NotFound { .. } => fail wasm_err("wasm stack underflow"),
+    }
+}
+
+fn discard_val(mut stack: Vec<WasmVal>) fails { WasmError } {
+    let _v = try {
+        stack.pop()?
+    } catch {
+        std.NotFound { .. } => fail wasm_err("wasm stack underflow"),
+    }
+}
+
+fn discard_label(mut labels: Vec<Label>) fails { WasmError } {
+    let _l = try {
+        labels.pop()?
+    } catch {
+        std.NotFound { .. } => fail wasm_err("wasm label stack underflow"),
+    }
+}
+
+fn discard_frame(mut frames: Vec<Frame>) fails { WasmError } {
+    let _f = try {
+        frames.pop()?
+    } catch {
+        std.NotFound { .. } => fail wasm_err("wasm call stack underflow"),
+    }
+}
+
+fn pop_i32(mut stack: Vec<WasmVal>) -> i32 fails { WasmError } {
+    match pop_val(mut stack)? {
+        .I32(x) => x,
+        _ => fail wasm_err("wasm type mismatch: expected i32"),
+    }
+}
+
+fn pop_i64(mut stack: Vec<WasmVal>) -> i64 fails { WasmError } {
+    match pop_val(mut stack)? {
+        .I64(x) => x,
+        _ => fail wasm_err("wasm type mismatch: expected i64"),
+    }
+}
+
+fn pop_f32(mut stack: Vec<WasmVal>) -> f32 fails { WasmError } {
+    match pop_val(mut stack)? {
+        .F32(x) => x,
+        _ => fail wasm_err("wasm type mismatch: expected f32"),
+    }
+}
+
+fn pop_f64(mut stack: Vec<WasmVal>) -> f64 fails { WasmError } {
+    match pop_val(mut stack)? {
+        .F64(x) => x,
+        _ => fail wasm_err("wasm type mismatch: expected f64"),
+    }
+}
+
+fn mem_addr(base: i32, offset: u32, width: u64, mem_len: u64) -> u64 fails { WasmError } {
+    let addr = i32_to_u32_bits(base).to_u64() + offset.to_u64()
+    if addr + width > mem_len {
+        fail wasm_err("out of bounds memory access")
+    }
+    addr
+}
+
+fn mem_read_u8(mem: MemInst, addr: u64) -> u8 {
+    mem.bytes[addr]
+}
+
+fn mem_read_u16_le(mem: MemInst, addr: u64) -> u16 {
+    let b0 = mem.bytes[addr].to_u16()
+    let b1 = mem.bytes[addr + 1u64].to_u16()
+    b0 | (b1 << 8u16)
+}
+
+fn mem_read_u32_le(mem: MemInst, addr: u64) -> u32 {
+    let b0 = mem.bytes[addr].to_u32()
+    let b1 = mem.bytes[addr + 1u64].to_u32()
+    let b2 = mem.bytes[addr + 2u64].to_u32()
+    let b3 = mem.bytes[addr + 3u64].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+fn mem_read_u64_le(mem: MemInst, addr: u64) -> u64 {
+    let lo = mem_read_u32_le(mem, addr).to_u64()
+    let hi = mem_read_u32_le(mem, addr + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+fn mem_write_u8(mut mem: MemInst, addr: u64, val: u8) {
+    mem.bytes[addr] = val
+}
+
+fn mem_write_u16_le(mut mem: MemInst, addr: u64, val: u16) {
+    mem.bytes[addr] = (val & 0xFFu16).to_u8()
+    mem.bytes[addr + 1u64] = ((val >> 8u16) & 0xFFu16).to_u8()
+}
+
+fn mem_write_u32_le(mut mem: MemInst, addr: u64, val: u32) {
+    mem.bytes[addr] = (val & 0xFFu32).to_u8()
+    mem.bytes[addr + 1u64] = ((val >> 8u32) & 0xFFu32).to_u8()
+    mem.bytes[addr + 2u64] = ((val >> 16u32) & 0xFFu32).to_u8()
+    mem.bytes[addr + 3u64] = ((val >> 24u32) & 0xFFu32).to_u8()
+}
+
+fn mem_write_u64_le(mut mem: MemInst, addr: u64, val: u64) {
+    mem_write_u32_le(mut mem, addr, (val & 0xFFFF_FFFFu64).to_u32())
+    mem_write_u32_le(mut mem, addr + 4u64, ((val >> 32u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+fn eval_const_expr(expr: [Instr], globals: [GlobalInst]) -> WasmVal fails { WasmError } {
+    if expr.len == 0u64 {
+        fail wasm_err("empty constant expression")
+    }
+    match expr[0u64] {
+        .I32Const(v) => .I32(v),
+        .I64Const(v) => .I64(v),
+        .F32Const(v) => .F32(v),
+        .F64Const(v) => .F64(v),
+        .GlobalGet(idx) => {
+            if idx.to_u64() >= globals.len {
+                fail wasm_err("global.get index out of bounds in const expr")
+            }
+            globals[idx.to_u64()].val
+        },
+        _ => fail wasm_err("unsupported instruction in constant expression"),
+    }
+}
+
+fn instantiate(move module: Module) -> Store fails { WasmError } {
+    let funcs: Vec<FuncInst> = []
+    let tables: Vec<TableInst> = []
+    let memories: Vec<MemInst> = []
+    let globals: Vec<GlobalInst> = []
+
+    for imp in module.imports {
+        match imp.desc {
+            .Func(ti) => {
+                if imp.module == "wasi_snapshot_preview1" && imp.name == "fd_write" {
+                    funcs.push(FuncInst { type_idx: ti, is_host: true, host_kind: .WasiFdWrite, code_idx: 0u64 })
+                } else {
+                    fail wasm_err("unknown wasm import: ${imp.module}.${imp.name}")
+                }
+            },
+            .Table(tt) => {
+                let elems: Vec<Option<u32>> = []
+                let k = 0u32
+                while k < tt.limits.min {
+                    elems.push(.None)
+                    k = k + 1u32
+                }
+                tables.push(TableInst { elems: move elems, max_size: tt.limits.max })
+            },
+            .Memory(mt) => {
+                let byte_len = mt.limits.min.to_u64() * WASM_PAGE_SIZE
+                memories.push(MemInst { bytes: Vec.filled<u8>(byte_len, 0u8), max_pages: mt.limits.max })
+            },
+            .Global(gt) => {
+                globals.push(GlobalInst { val: default_val(gt.val_type), mutable: gt.mutable })
+            },
+        }
+    }
+
+    let i = 0u64
+    while i < module.func_types.len() {
+        funcs.push(FuncInst { type_idx: module.func_types[i], is_host: false, host_kind: .WasiFdWrite, code_idx: i })
+        i = i + 1u64
+    }
+
+    for tt in module.tables {
+        let elems: Vec<Option<u32>> = []
+        let k = 0u32
+        while k < tt.limits.min {
+            elems.push(.None)
+            k = k + 1u32
+        }
+        tables.push(TableInst { elems: move elems, max_size: tt.limits.max })
+    }
+
+    for mt in module.memories {
+        let byte_len = mt.limits.min.to_u64() * WASM_PAGE_SIZE
+        memories.push(MemInst { bytes: Vec.filled<u8>(byte_len, 0u8), max_pages: mt.limits.max })
+    }
+
+    for gdef in module.globals {
+        let v = eval_const_expr(gdef.init.view_of(), globals.view_of())?
+        globals.push(GlobalInst { val: v, mutable: gdef.global_type.mutable })
+    }
+
+    // Initialize element segments
+    for seg in module.elements {
+        let off_val = eval_const_expr(seg.offset.view_of(), globals.view_of())?
+        let off = match off_val {
+            .I32(x) => i32_to_u32_bits(x).to_u64(),
+            _ => fail wasm_err("element segment offset must be i32"),
+        }
+        let ti = seg.table_idx.to_u64()
+        if off + seg.func_indices.len() > tables[ti].elems.len() {
+            fail wasm_err("element segment out of bounds")
+        }
+        let j = 0u64
+        while j < seg.func_indices.len() {
+            tables[ti].elems[off + j] = .Some(seg.func_indices[j])
+            j = j + 1u64
+        }
+    }
+
+    // Initialize data segments
+    for seg in module.data {
+        let off_val = eval_const_expr(seg.offset.view_of(), globals.view_of())?
+        let off = match off_val {
+            .I32(x) => i32_to_u32_bits(x).to_u64(),
+            _ => fail wasm_err("data segment offset must be i32"),
+        }
+        let mi = seg.mem_idx.to_u64()
+        if off + seg.data.len() > memories[mi].bytes.len() {
+            fail wasm_err("data segment out of bounds")
+        }
+        let j = 0u64
+        while j < seg.data.len() {
+            memories[mi].bytes[off + j] = seg.data[j]
+            j = j + 1u64
+        }
+    }
+
+    let store = Store {
+        module: move module,
+        funcs: move funcs,
+        tables: move tables,
+        memories: move memories,
+        globals: move globals,
+        stdout: std.bytes.Bytes.new(),
+        step_count: 0u64,
+        step_limit: 5000000u64,
+    }
+
+    if store.module.start is .Some(sidx) {
+        let _r = invoke_func(mut store, sidx, [])?
+    }
+    store
+}
+
+fn call_host_wasi_fd_write(mut store: Store, args: [WasmVal]) -> Vec<WasmVal> fails { WasmError } {
+    if args.len != 4u64 {
+        fail wasm_err("wasi_snapshot_preview1.fd_write expects 4 arguments")
+    }
+    let fd = match args[0u64] { .I32(x) => x, _ => fail wasm_err("fd_write fd must be i32") }
+    let iovs_ptr = match args[1u64] { .I32(x) => i32_to_u32_bits(x).to_u64(), _ => fail wasm_err("fd_write iovs must be i32") }
+    let iovs_len = match args[2u64] { .I32(x) => i32_to_u32_bits(x).to_u64(), _ => fail wasm_err("fd_write iovs_len must be i32") }
+    let nwritten_ptr = match args[3u64] { .I32(x) => i32_to_u32_bits(x).to_u64(), _ => fail wasm_err("fd_write nwritten must be i32") }
+
+    if store.memories.len() == 0u64 {
+        fail wasm_err("fd_write requires linear memory")
+    }
+    let mem_len = store.memories[0u64].bytes.len()
+    if fd != 1i32 && fd != 2i32 {
+        return [.I32(8i32)] // EBADF
+    }
+
+    let total = 0u32
+    let i = 0u64
+    while i < iovs_len {
+        let ent = iovs_ptr + i * 8u64
+        if ent + 8u64 > mem_len {
+            fail wasm_err("fd_write iovec out of bounds")
+        }
+        let buf_ptr = mem_read_u32_le(store.memories[0u64], ent).to_u64()
+        let buf_len = mem_read_u32_le(store.memories[0u64], ent + 4u64).to_u64()
+        if buf_ptr + buf_len > mem_len {
+            fail wasm_err("fd_write buffer out of bounds")
+        }
+        let j = 0u64
+        while j < buf_len {
+            store.stdout.push_byte(store.memories[0u64].bytes[buf_ptr + j])
+            j = j + 1u64
+        }
+        total = std.u32.wrapping_add(total, buf_len.to_u32())
+        i = i + 1u64
+    }
+
+    if nwritten_ptr + 4u64 > mem_len {
+        fail wasm_err("fd_write nwritten out of bounds")
+    }
+    mem_write_u32_le(mut store.memories[0u64], nwritten_ptr, total)
+    [.I32(0i32)]
+}
+
+fn push_frame(store: Store, func_idx: u32, mut stack: Vec<WasmVal>, mut frames: Vec<Frame>) fails { WasmError } {
+    if func_idx.to_u64() >= store.funcs.len() {
+        fail wasm_err("function index out of bounds")
+    }
+    let finst = store.funcs[func_idx.to_u64()]
+    let ft = store.module.types[finst.type_idx.to_u64()]
+    let param_count = ft.params.len()
+    if stack.len() < param_count {
+        fail wasm_err("wasm stack underflow calling function")
+    }
+    let base = stack.len() - param_count
+    let locals: Vec<WasmVal> = []
+    let i = 0u64
+    while i < param_count {
+        let v = stack[base + i]
+        if !val_matches_type(v, ft.params[i]) {
+            fail wasm_err("wasm call argument type mismatch")
+        }
+        locals.push(v)
+        i = i + 1u64
+    }
+    let p = 0u64
+    while p < param_count {
+        discard_val(mut stack)?
+        p = p + 1u64
+    }
+    let body = store.module.codes[finst.code_idx]
+    for ld in body.locals {
+        let k = 0u32
+        while k < ld.count {
+            locals.push(default_val(ld.val_type))
+            k = k + 1u32
+        }
+    }
+    let arity = ft.results.len()
+    frames.push(Frame {
+        code_idx: finst.code_idx,
+        locals: move locals,
+        pc: 0u64,
+        base_stack: base,
+        arity,
+        labels: [],
+    })
+}
+
+fn unwind_to_height(mut stack: Vec<WasmVal>, target_h: u64, arity: u64) fails { WasmError } {
+    if stack.len() < target_h + arity {
+        fail wasm_err("wasm stack underflow during branch unwind")
+    }
+    let results: Vec<WasmVal> = []
+    let i = 0u64
+    while i < arity {
+        results.push(pop_val(mut stack)?)
+        i = i + 1u64
+    }
+    while stack.len() > target_h {
+        discard_val(mut stack)?
+    }
+    let j = results.len()
+    while j > 0u64 {
+        j = j - 1u64
+        stack.push(results[j])
+    }
+}
+
+fn perform_branch(mut stack: Vec<WasmVal>, mut frame: Frame, label_idx: u32) -> bool fails { WasmError } {
+    let depth = label_idx.to_u64()
+    if depth == frame.labels.len() {
+        // Branch out of the function body itself (equivalent to return).
+        unwind_to_height(mut stack, frame.base_stack, frame.arity)?
+        return true
+    }
+    if depth > frame.labels.len() {
+        fail wasm_err("branch label out of bounds")
+    }
+    let target_label_pos = frame.labels.len() - 1u64 - depth
+    let lbl = frame.labels[target_label_pos]
+    while frame.labels.len() > target_label_pos + 1u64 {
+        discard_label(mut frame.labels)?
+    }
+    if lbl.is_loop {
+        unwind_to_height(mut stack, lbl.stack_height, 0u64)?
+        frame.pc = lbl.target_pc
+    } else {
+        unwind_to_height(mut stack, lbl.stack_height, lbl.arity)?
+        discard_label(mut frame.labels)?
+        frame.pc = lbl.target_pc
+    }
+    false
+}
+
+fn f32_wasm_nearest(x: f32) -> f32 {
+    if std.f32.is_nan(x) || std.f32.is_infinite(x) || x == 0.0f32 {
+        return x
+    }
+    std.f32.round_ties_even(x)
+}
+
+fn f64_wasm_nearest(x: f64) -> f64 {
+    if std.f64.is_nan(x) || std.f64.is_infinite(x) || x == 0.0f64 {
+        return x
+    }
+    std.f64.round_ties_even(x)
+}
+
+fn f32_wasm_min(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) {
+        return std.f32.NAN
+    }
+    if a == 0.0f32 && b == 0.0f32 {
+        let sa = std.f32.to_bits(a) & 0x8000_0000u32
+        let sb = std.f32.to_bits(b) & 0x8000_0000u32
+        if sa != 0u32 || sb != 0u32 { return std.f32.from_bits(0x8000_0000u32) }
+        return 0.0f32
+    }
+    if a < b { a } else { b }
+}
+
+fn f32_wasm_max(a: f32, b: f32) -> f32 {
+    if std.f32.is_nan(a) || std.f32.is_nan(b) {
+        return std.f32.NAN
+    }
+    if a == 0.0f32 && b == 0.0f32 {
+        let sa = std.f32.to_bits(a) & 0x8000_0000u32
+        let sb = std.f32.to_bits(b) & 0x8000_0000u32
+        if sa == 0u32 || sb == 0u32 { return 0.0f32 }
+        return std.f32.from_bits(0x8000_0000u32)
+    }
+    if a > b { a } else { b }
+}
+
+fn f64_wasm_min(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) {
+        return std.f64.NAN
+    }
+    if a == 0.0f64 && b == 0.0f64 {
+        let sa = std.f64.to_bits(a) & 0x8000_0000_0000_0000u64
+        let sb = std.f64.to_bits(b) & 0x8000_0000_0000_0000u64
+        if sa != 0u64 || sb != 0u64 { return std.f64.from_bits(0x8000_0000_0000_0000u64) }
+        return 0.0f64
+    }
+    if a < b { a } else { b }
+}
+
+fn f64_wasm_max(a: f64, b: f64) -> f64 {
+    if std.f64.is_nan(a) || std.f64.is_nan(b) {
+        return std.f64.NAN
+    }
+    if a == 0.0f64 && b == 0.0f64 {
+        let sa = std.f64.to_bits(a) & 0x8000_0000_0000_0000u64
+        let sb = std.f64.to_bits(b) & 0x8000_0000_0000_0000u64
+        if sa == 0u64 || sb == 0u64 { return 0.0f64 }
+        return std.f64.from_bits(0x8000_0000_0000_0000u64)
+    }
+    if a > b { a } else { b }
+}
+
+fn invoke_func(mut store: Store, func_idx: u32, args: [WasmVal]) -> Vec<WasmVal> fails { WasmError } {
+    if func_idx.to_u64() >= store.funcs.len() {
+        fail wasm_err("function index out of bounds")
+    }
+    let root_func = store.funcs[func_idx.to_u64()]
+    if root_func.is_host {
+        return call_host_wasi_fd_write(mut store, args)?
+    }
+
+    let stack: Vec<WasmVal> = []
+    let i = 0u64
+    while i < args.len {
+        stack.push(args[i])
+        i = i + 1u64
+    }
+
+    let frames: Vec<Frame> = []
+    push_frame(store, func_idx, mut stack, mut frames)?
+
+    while frames.len() > 0u64 {
+        store.step_count = store.step_count + 1u64
+        if store.step_count > store.step_limit {
+            fail wasm_err("wasm execution step limit exceeded")
+        }
+
+        let fi = frames.len() - 1u64
+        let code_idx = frames[fi].code_idx
+        let pc = frames[fi].pc
+        let body_len = store.module.codes[code_idx].body.len()
+        if pc >= body_len {
+            unwind_to_height(mut stack, frames[fi].base_stack, frames[fi].arity)?
+            discard_frame(mut frames)?
+            continue
+        }
+        let ins = store.module.codes[code_idx].body[pc]
+        frames[fi].pc = pc + 1u64
+
+        match ins {
+            .Unreachable => fail wasm_err("wasm trap: unreachable"),
+            .Nop => {},
+            .Block { block_type, end_pc } => {
+                let pa = block_param_arity(store.module, block_type)
+                let ar = block_arity(store.module, block_type)
+                if stack.len() < pa {
+                    fail wasm_err("wasm stack underflow entering block")
+                }
+                frames[fi].labels.push(Label {
+                    stack_height: stack.len() - pa,
+                    arity: ar,
+                    target_pc: end_pc + 1u64,
+                    is_loop: false,
+                })
+            },
+            .Loop { block_type, end_pc: _ } => {
+                let pa = block_param_arity(store.module, block_type)
+                if stack.len() < pa {
+                    fail wasm_err("wasm stack underflow entering loop")
+                }
+                frames[fi].labels.push(Label {
+                    stack_height: stack.len() - pa,
+                    arity: pa,
+                    target_pc: pc + 1u64,
+                    is_loop: true,
+                })
+            },
+            .If { block_type, else_pc, end_pc } => {
+                let cond = pop_i32(mut stack)?
+                let pa = block_param_arity(store.module, block_type)
+                let ar = block_arity(store.module, block_type)
+                if stack.len() < pa {
+                    fail wasm_err("wasm stack underflow entering if")
+                }
+                if cond != 0i32 {
+                    frames[fi].labels.push(Label {
+                        stack_height: stack.len() - pa,
+                        arity: ar,
+                        target_pc: end_pc + 1u64,
+                        is_loop: false,
+                    })
+                } else {
+                    match else_pc {
+                        .Some(ep) => {
+                            frames[fi].labels.push(Label {
+                                stack_height: stack.len() - pa,
+                                arity: ar,
+                                target_pc: end_pc + 1u64,
+                                is_loop: false,
+                            })
+                            frames[fi].pc = ep + 1u64
+                        },
+                        .None => {
+                            frames[fi].pc = end_pc + 1u64
+                        },
+                    }
+                }
+            },
+            .Else { end_pc } => {
+                if frames[fi].labels.len() == 0u64 {
+                    fail wasm_err("wasm trap: unexpected else")
+                }
+                let lbl = frames[fi].labels[frames[fi].labels.len() - 1u64]
+                discard_label(mut frames[fi].labels)?
+                unwind_to_height(mut stack, lbl.stack_height, lbl.arity)?
+                frames[fi].pc = end_pc + 1u64
+            },
+            .End => {
+                if frames[fi].labels.len() > 0u64 {
+                    let lbl = frames[fi].labels[frames[fi].labels.len() - 1u64]
+                    discard_label(mut frames[fi].labels)?
+                    if !lbl.is_loop {
+                        unwind_to_height(mut stack, lbl.stack_height, lbl.arity)?
+                    }
+                } else {
+                    unwind_to_height(mut stack, frames[fi].base_stack, frames[fi].arity)?
+                    discard_frame(mut frames)?
+                }
+            },
+            .Br(l) => {
+                if perform_branch(mut stack, mut frames[fi], l)? {
+                    discard_frame(mut frames)?
+                }
+            },
+            .BrIf(l) => {
+                let cond = pop_i32(mut stack)?
+                if cond != 0i32 {
+                    if perform_branch(mut stack, mut frames[fi], l)? {
+                        discard_frame(mut frames)?
+                    }
+                }
+            },
+            .BrTable { targets, default_target } => {
+                let idx = i32_to_u32_bits(pop_i32(mut stack)?).to_u64()
+                let chosen = if idx < targets.len() { targets[idx] } else { default_target }
+                if perform_branch(mut stack, mut frames[fi], chosen)? {
+                    discard_frame(mut frames)?
+                }
+            },
+            .Return => {
+                unwind_to_height(mut stack, frames[fi].base_stack, frames[fi].arity)?
+                discard_frame(mut frames)?
+            },
+            .Call(target_idx) => {
+                let tf = store.funcs[target_idx.to_u64()]
+                if tf.is_host {
+                    let ft = store.module.types[tf.type_idx.to_u64()]
+                    let n = ft.params.len()
+                    if stack.len() < n {
+                        fail wasm_err("wasm stack underflow calling host function")
+                    }
+                    let hargs: Vec<WasmVal> = []
+                    let base = stack.len() - n
+                    let k = 0u64
+                    while k < n {
+                        hargs.push(stack[base + k])
+                        k = k + 1u64
+                    }
+                    let k2 = 0u64
+                    while k2 < n {
+                        discard_val(mut stack)?
+                        k2 = k2 + 1u64
+                    }
+                    let hres = call_host_wasi_fd_write(mut store, hargs.view_of())?
+                    for v in hres {
+                        stack.push(v)
+                    }
+                } else {
+                    push_frame(store, target_idx, mut stack, mut frames)?
+                }
+            },
+            .CallIndirect { type_idx, table_idx } => {
+                let elem_idx = i32_to_u32_bits(pop_i32(mut stack)?).to_u64()
+                let t = store.tables[table_idx.to_u64()]
+                if elem_idx >= t.elems.len() {
+                    fail wasm_err("call_indirect table index out of bounds")
+                }
+                let .Some(target_idx) = t.elems[elem_idx] else {
+                    fail wasm_err("call_indirect uninitialized table element")
+                }
+                let tf = store.funcs[target_idx.to_u64()]
+                let want = store.module.types[type_idx.to_u64()]
+                let got = store.module.types[tf.type_idx.to_u64()]
+                if want.params.len() != got.params.len() || want.results.len() != got.results.len() {
+                    fail wasm_err("call_indirect signature mismatch")
+                }
+                let pi = 0u64
+                while pi < want.params.len() {
+                    if want.params[pi] != got.params[pi] {
+                        fail wasm_err("call_indirect parameter type mismatch")
+                    }
+                    pi = pi + 1u64
+                }
+                let ri = 0u64
+                while ri < want.results.len() {
+                    if want.results[ri] != got.results[ri] {
+                        fail wasm_err("call_indirect result type mismatch")
+                    }
+                    ri = ri + 1u64
+                }
+                if tf.is_host {
+                    let n = got.params.len()
+                    if stack.len() < n {
+                        fail wasm_err("wasm stack underflow calling host function")
+                    }
+                    let hargs: Vec<WasmVal> = []
+                    let base = stack.len() - n
+                    let k = 0u64
+                    while k < n {
+                        hargs.push(stack[base + k])
+                        k = k + 1u64
+                    }
+                    let k2 = 0u64
+                    while k2 < n {
+                        discard_val(mut stack)?
+                        k2 = k2 + 1u64
+                    }
+                    let hres = call_host_wasi_fd_write(mut store, hargs.view_of())?
+                    for v in hres {
+                        stack.push(v)
+                    }
+                } else {
+                    push_frame(store, target_idx, mut stack, mut frames)?
+                }
+            },
+            .Drop => { let _v = pop_val(mut stack)? },
+            .Select => {
+                let cond = pop_i32(mut stack)?
+                let v2 = pop_val(mut stack)?
+                let v1 = pop_val(mut stack)?
+                stack.push(if cond != 0i32 { v1 } else { v2 })
+            },
+            .LocalGet(idx) => {
+                stack.push(frames[fi].locals[idx.to_u64()])
+            },
+            .LocalSet(idx) => {
+                frames[fi].locals[idx.to_u64()] = pop_val(mut stack)?
+            },
+            .LocalTee(idx) => {
+                let v = pop_val(mut stack)?
+                frames[fi].locals[idx.to_u64()] = v
+                stack.push(v)
+            },
+            .GlobalGet(idx) => {
+                stack.push(store.globals[idx.to_u64()].val)
+            },
+            .GlobalSet(idx) => {
+                store.globals[idx.to_u64()].val = pop_val(mut stack)?
+            },
+            // Memory loads
+            .I32Load(ma) => {
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 4u64, store.memories[0u64].bytes.len())?
+                stack.push(.I32(u32_to_i32_bits(mem_read_u32_le(store.memories[0u64], addr))))
+            },
+            .I64Load(ma) => {
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 8u64, store.memories[0u64].bytes.len())?
+                stack.push(.I64(u64_to_i64_bits(mem_read_u64_le(store.memories[0u64], addr))))
+            },
+            .F32Load(ma) => {
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 4u64, store.memories[0u64].bytes.len())?
+                stack.push(.F32(std.f32.from_bits(mem_read_u32_le(store.memories[0u64], addr))))
+            },
+            .F64Load(ma) => {
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 8u64, store.memories[0u64].bytes.len())?
+                stack.push(.F64(std.f64.from_bits(mem_read_u64_le(store.memories[0u64], addr))))
+            },
+            .I32Load8S(ma) => {
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 1u64, store.memories[0u64].bytes.len())?
+                let b = mem_read_u8(store.memories[0u64], addr).to_u32()
+                let v = if (b & 0x80u32) != 0u32 { b | 0xFFFF_FF00u32 } else { b }
+                stack.push(.I32(u32_to_i32_bits(v)))
+            },
+            .I32Load8U(ma) => {
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 1u64, store.memories[0u64].bytes.len())?
+                stack.push(.I32(mem_read_u8(store.memories[0u64], addr).to_i32()))
+            },
+            .I32Load16S(ma) => {
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 2u64, store.memories[0u64].bytes.len())?
+                let w = mem_read_u16_le(store.memories[0u64], addr).to_u32()
+                let v = if (w & 0x8000u32) != 0u32 { w | 0xFFFF_0000u32 } else { w }
+                stack.push(.I32(u32_to_i32_bits(v)))
+            },
+            .I32Load16U(ma) => {
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 2u64, store.memories[0u64].bytes.len())?
+                stack.push(.I32(mem_read_u16_le(store.memories[0u64], addr).to_i32()))
+            },
+            .I64Load8S(ma) => {
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 1u64, store.memories[0u64].bytes.len())?
+                let b = mem_read_u8(store.memories[0u64], addr).to_u64()
+                let v = if (b & 0x80u64) != 0u64 { b | 0xFFFF_FFFF_FFFF_FF00u64 } else { b }
+                stack.push(.I64(u64_to_i64_bits(v)))
+            },
+            .I64Load8U(ma) => {
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 1u64, store.memories[0u64].bytes.len())?
+                stack.push(.I64(mem_read_u8(store.memories[0u64], addr).to_i64()))
+            },
+            .I64Load16S(ma) => {
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 2u64, store.memories[0u64].bytes.len())?
+                let w = mem_read_u16_le(store.memories[0u64], addr).to_u64()
+                let v = if (w & 0x8000u64) != 0u64 { w | 0xFFFF_FFFF_FFFF_0000u64 } else { w }
+                stack.push(.I64(u64_to_i64_bits(v)))
+            },
+            .I64Load16U(ma) => {
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 2u64, store.memories[0u64].bytes.len())?
+                stack.push(.I64(mem_read_u16_le(store.memories[0u64], addr).to_i64()))
+            },
+            .I64Load32S(ma) => {
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 4u64, store.memories[0u64].bytes.len())?
+                let d = mem_read_u32_le(store.memories[0u64], addr).to_u64()
+                let v = if (d & 0x8000_0000u64) != 0u64 { d | 0xFFFF_FFFF_0000_0000u64 } else { d }
+                stack.push(.I64(u64_to_i64_bits(v)))
+            },
+            .I64Load32U(ma) => {
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 4u64, store.memories[0u64].bytes.len())?
+                stack.push(.I64(mem_read_u32_le(store.memories[0u64], addr).to_u64().to_i64()))
+            },
+            // Memory stores
+            .I32Store(ma) => {
+                let val = i32_to_u32_bits(pop_i32(mut stack)?)
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 4u64, store.memories[0u64].bytes.len())?
+                mem_write_u32_le(mut store.memories[0u64], addr, val)
+            },
+            .I64Store(ma) => {
+                let val = i64_to_u64_bits(pop_i64(mut stack)?)
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 8u64, store.memories[0u64].bytes.len())?
+                mem_write_u64_le(mut store.memories[0u64], addr, val)
+            },
+            .F32Store(ma) => {
+                let val = std.f32.to_bits(pop_f32(mut stack)?)
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 4u64, store.memories[0u64].bytes.len())?
+                mem_write_u32_le(mut store.memories[0u64], addr, val)
+            },
+            .F64Store(ma) => {
+                let val = std.f64.to_bits(pop_f64(mut stack)?)
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 8u64, store.memories[0u64].bytes.len())?
+                mem_write_u64_le(mut store.memories[0u64], addr, val)
+            },
+            .I32Store8(ma) => {
+                let val = (i32_to_u32_bits(pop_i32(mut stack)?) & 0xFFu32).to_u8()
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 1u64, store.memories[0u64].bytes.len())?
+                mem_write_u8(mut store.memories[0u64], addr, val)
+            },
+            .I32Store16(ma) => {
+                let val = (i32_to_u32_bits(pop_i32(mut stack)?) & 0xFFFFu32).to_u16()
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 2u64, store.memories[0u64].bytes.len())?
+                mem_write_u16_le(mut store.memories[0u64], addr, val)
+            },
+            .I64Store8(ma) => {
+                let val = (i64_to_u64_bits(pop_i64(mut stack)?) & 0xFFu64).to_u8()
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 1u64, store.memories[0u64].bytes.len())?
+                mem_write_u8(mut store.memories[0u64], addr, val)
+            },
+            .I64Store16(ma) => {
+                let val = (i64_to_u64_bits(pop_i64(mut stack)?) & 0xFFFFu64).to_u16()
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 2u64, store.memories[0u64].bytes.len())?
+                mem_write_u16_le(mut store.memories[0u64], addr, val)
+            },
+            .I64Store32(ma) => {
+                let val = (i64_to_u64_bits(pop_i64(mut stack)?) & 0xFFFF_FFFFu64).to_u32()
+                let addr = mem_addr(pop_i32(mut stack)?, ma.offset, 4u64, store.memories[0u64].bytes.len())?
+                mem_write_u32_le(mut store.memories[0u64], addr, val)
+            },
+            .MemorySize => {
+                let pages = (store.memories[0u64].bytes.len() / WASM_PAGE_SIZE).to_u32()
+                stack.push(.I32(u32_to_i32_bits(pages)))
+            },
+            .MemoryGrow => {
+                let delta = i32_to_u32_bits(pop_i32(mut stack)?).to_u64()
+                let cur_pages = store.memories[0u64].bytes.len() / WASM_PAGE_SIZE
+                let new_pages = cur_pages + delta
+                let over_max = match store.memories[0u64].max_pages {
+                    .Some(mp) => new_pages > mp.to_u64(),
+                    .None => false,
+                }
+                if new_pages > 65536u64 || over_max {
+                    stack.push(.I32(-1i32))
+                } else {
+                    let add_bytes = delta * WASM_PAGE_SIZE
+                    let g = 0u64
+                    while g < add_bytes {
+                        store.memories[0u64].bytes.push(0u8)
+                        g = g + 1u64
+                    }
+                    stack.push(.I32(u32_to_i32_bits(cur_pages.to_u32())))
+                }
+            },
+            // Constants
+            .I32Const(v) => stack.push(.I32(v)),
+            .I64Const(v) => stack.push(.I64(v)),
+            .F32Const(v) => stack.push(.F32(v)),
+            .F64Const(v) => stack.push(.F64(v)),
+            // i32 comparisons
+            .I32Eqz => { let a = pop_i32(mut stack)?; stack.push(.I32(if a == 0i32 { 1i32 } else { 0i32 })) },
+            .I32Eq => { let b = pop_i32(mut stack)?; let a = pop_i32(mut stack)?; stack.push(.I32(if a == b { 1i32 } else { 0i32 })) },
+            .I32Ne => { let b = pop_i32(mut stack)?; let a = pop_i32(mut stack)?; stack.push(.I32(if a != b { 1i32 } else { 0i32 })) },
+            .I32LtS => { let b = pop_i32(mut stack)?; let a = pop_i32(mut stack)?; stack.push(.I32(if a < b { 1i32 } else { 0i32 })) },
+            .I32LtU => { let b = i32_to_u32_bits(pop_i32(mut stack)?); let a = i32_to_u32_bits(pop_i32(mut stack)?); stack.push(.I32(if a < b { 1i32 } else { 0i32 })) },
+            .I32GtS => { let b = pop_i32(mut stack)?; let a = pop_i32(mut stack)?; stack.push(.I32(if a > b { 1i32 } else { 0i32 })) },
+            .I32GtU => { let b = i32_to_u32_bits(pop_i32(mut stack)?); let a = i32_to_u32_bits(pop_i32(mut stack)?); stack.push(.I32(if a > b { 1i32 } else { 0i32 })) },
+            .I32LeS => { let b = pop_i32(mut stack)?; let a = pop_i32(mut stack)?; stack.push(.I32(if a <= b { 1i32 } else { 0i32 })) },
+            .I32LeU => { let b = i32_to_u32_bits(pop_i32(mut stack)?); let a = i32_to_u32_bits(pop_i32(mut stack)?); stack.push(.I32(if a <= b { 1i32 } else { 0i32 })) },
+            .I32GeS => { let b = pop_i32(mut stack)?; let a = pop_i32(mut stack)?; stack.push(.I32(if a >= b { 1i32 } else { 0i32 })) },
+            .I32GeU => { let b = i32_to_u32_bits(pop_i32(mut stack)?); let a = i32_to_u32_bits(pop_i32(mut stack)?); stack.push(.I32(if a >= b { 1i32 } else { 0i32 })) },
+            // i64 comparisons
+            .I64Eqz => { let a = pop_i64(mut stack)?; stack.push(.I32(if a == 0i64 { 1i32 } else { 0i32 })) },
+            .I64Eq => { let b = pop_i64(mut stack)?; let a = pop_i64(mut stack)?; stack.push(.I32(if a == b { 1i32 } else { 0i32 })) },
+            .I64Ne => { let b = pop_i64(mut stack)?; let a = pop_i64(mut stack)?; stack.push(.I32(if a != b { 1i32 } else { 0i32 })) },
+            .I64LtS => { let b = pop_i64(mut stack)?; let a = pop_i64(mut stack)?; stack.push(.I32(if a < b { 1i32 } else { 0i32 })) },
+            .I64LtU => { let b = i64_to_u64_bits(pop_i64(mut stack)?); let a = i64_to_u64_bits(pop_i64(mut stack)?); stack.push(.I32(if a < b { 1i32 } else { 0i32 })) },
+            .I64GtS => { let b = pop_i64(mut stack)?; let a = pop_i64(mut stack)?; stack.push(.I32(if a > b { 1i32 } else { 0i32 })) },
+            .I64GtU => { let b = i64_to_u64_bits(pop_i64(mut stack)?); let a = i64_to_u64_bits(pop_i64(mut stack)?); stack.push(.I32(if a > b { 1i32 } else { 0i32 })) },
+            .I64LeS => { let b = pop_i64(mut stack)?; let a = pop_i64(mut stack)?; stack.push(.I32(if a <= b { 1i32 } else { 0i32 })) },
+            .I64LeU => { let b = i64_to_u64_bits(pop_i64(mut stack)?); let a = i64_to_u64_bits(pop_i64(mut stack)?); stack.push(.I32(if a <= b { 1i32 } else { 0i32 })) },
+            .I64GeS => { let b = pop_i64(mut stack)?; let a = pop_i64(mut stack)?; stack.push(.I32(if a >= b { 1i32 } else { 0i32 })) },
+            .I64GeU => { let b = i64_to_u64_bits(pop_i64(mut stack)?); let a = i64_to_u64_bits(pop_i64(mut stack)?); stack.push(.I32(if a >= b { 1i32 } else { 0i32 })) },
+            // f32 comparisons
+            .F32Eq => { let b = pop_f32(mut stack)?; let a = pop_f32(mut stack)?; stack.push(.I32(if a == b { 1i32 } else { 0i32 })) },
+            .F32Ne => { let b = pop_f32(mut stack)?; let a = pop_f32(mut stack)?; stack.push(.I32(if a != b { 1i32 } else { 0i32 })) },
+            .F32Lt => { let b = pop_f32(mut stack)?; let a = pop_f32(mut stack)?; stack.push(.I32(if a < b { 1i32 } else { 0i32 })) },
+            .F32Gt => { let b = pop_f32(mut stack)?; let a = pop_f32(mut stack)?; stack.push(.I32(if a > b { 1i32 } else { 0i32 })) },
+            .F32Le => { let b = pop_f32(mut stack)?; let a = pop_f32(mut stack)?; stack.push(.I32(if a <= b { 1i32 } else { 0i32 })) },
+            .F32Ge => { let b = pop_f32(mut stack)?; let a = pop_f32(mut stack)?; stack.push(.I32(if a >= b { 1i32 } else { 0i32 })) },
+            // f64 comparisons
+            .F64Eq => { let b = pop_f64(mut stack)?; let a = pop_f64(mut stack)?; stack.push(.I32(if a == b { 1i32 } else { 0i32 })) },
+            .F64Ne => { let b = pop_f64(mut stack)?; let a = pop_f64(mut stack)?; stack.push(.I32(if a != b { 1i32 } else { 0i32 })) },
+            .F64Lt => { let b = pop_f64(mut stack)?; let a = pop_f64(mut stack)?; stack.push(.I32(if a < b { 1i32 } else { 0i32 })) },
+            .F64Gt => { let b = pop_f64(mut stack)?; let a = pop_f64(mut stack)?; stack.push(.I32(if a > b { 1i32 } else { 0i32 })) },
+            .F64Le => { let b = pop_f64(mut stack)?; let a = pop_f64(mut stack)?; stack.push(.I32(if a <= b { 1i32 } else { 0i32 })) },
+            .F64Ge => { let b = pop_f64(mut stack)?; let a = pop_f64(mut stack)?; stack.push(.I32(if a >= b { 1i32 } else { 0i32 })) },
+            // i32 arithmetic & bitops
+            .I32Clz => { let a = i32_to_u32_bits(pop_i32(mut stack)?); stack.push(.I32(std.u32.leading_zeros(a).to_i32())) },
+            .I32Ctz => { let a = i32_to_u32_bits(pop_i32(mut stack)?); stack.push(.I32(std.u32.trailing_zeros(a).to_i32())) },
+            .I32Popcnt => { let a = i32_to_u32_bits(pop_i32(mut stack)?); stack.push(.I32(std.u32.popcount(a).to_i32())) },
+            .I32Add => { let b = pop_i32(mut stack)?; let a = pop_i32(mut stack)?; stack.push(.I32(std.i32.wrapping_add(a, b))) },
+            .I32Sub => { let b = pop_i32(mut stack)?; let a = pop_i32(mut stack)?; stack.push(.I32(std.i32.wrapping_sub(a, b))) },
+            .I32Mul => { let b = pop_i32(mut stack)?; let a = pop_i32(mut stack)?; stack.push(.I32(std.i32.wrapping_mul(a, b))) },
+            .I32DivS => {
+                let b = pop_i32(mut stack)?
+                let a = pop_i32(mut stack)?
+                if b == 0i32 { fail wasm_err("integer divide by zero") }
+                if a == -2147483648i32 && b == -1i32 { fail wasm_err("integer overflow") }
+                stack.push(.I32(a / b))
+            },
+            .I32DivU => {
+                let b = i32_to_u32_bits(pop_i32(mut stack)?)
+                let a = i32_to_u32_bits(pop_i32(mut stack)?)
+                if b == 0u32 { fail wasm_err("integer divide by zero") }
+                stack.push(.I32(u32_to_i32_bits(a / b)))
+            },
+            .I32RemS => {
+                let b = pop_i32(mut stack)?
+                let a = pop_i32(mut stack)?
+                if b == 0i32 { fail wasm_err("integer divide by zero") }
+                if a == -2147483648i32 && b == -1i32 {
+                    stack.push(.I32(0i32))
+                } else {
+                    stack.push(.I32(a % b))
+                }
+            },
+            .I32RemU => {
+                let b = i32_to_u32_bits(pop_i32(mut stack)?)
+                let a = i32_to_u32_bits(pop_i32(mut stack)?)
+                if b == 0u32 { fail wasm_err("integer divide by zero") }
+                stack.push(.I32(u32_to_i32_bits(a % b)))
+            },
+            .I32And => { let b = i32_to_u32_bits(pop_i32(mut stack)?); let a = i32_to_u32_bits(pop_i32(mut stack)?); stack.push(.I32(u32_to_i32_bits(a & b))) },
+            .I32Or => { let b = i32_to_u32_bits(pop_i32(mut stack)?); let a = i32_to_u32_bits(pop_i32(mut stack)?); stack.push(.I32(u32_to_i32_bits(a | b))) },
+            .I32Xor => { let b = i32_to_u32_bits(pop_i32(mut stack)?); let a = i32_to_u32_bits(pop_i32(mut stack)?); stack.push(.I32(u32_to_i32_bits(a ^ b))) },
+            .I32Shl => { let b = i32_to_u32_bits(pop_i32(mut stack)?) & 31u32; let a = i32_to_u32_bits(pop_i32(mut stack)?); stack.push(.I32(u32_to_i32_bits(a << b))) },
+            .I32ShrS => { let b = (i32_to_u32_bits(pop_i32(mut stack)?) & 31u32).to_i32(); let a = pop_i32(mut stack)?; stack.push(.I32(a >> b)) },
+            .I32ShrU => { let b = i32_to_u32_bits(pop_i32(mut stack)?) & 31u32; let a = i32_to_u32_bits(pop_i32(mut stack)?); stack.push(.I32(u32_to_i32_bits(a >> b))) },
+            .I32Rotl => { let b = i32_to_u32_bits(pop_i32(mut stack)?) & 31u32; let a = i32_to_u32_bits(pop_i32(mut stack)?); stack.push(.I32(u32_to_i32_bits(std.u32.rotate_left(a, b)))) },
+            .I32Rotr => { let b = i32_to_u32_bits(pop_i32(mut stack)?) & 31u32; let a = i32_to_u32_bits(pop_i32(mut stack)?); stack.push(.I32(u32_to_i32_bits(std.u32.rotate_right(a, b)))) },
+            // i64 arithmetic & bitops
+            .I64Clz => { let a = i64_to_u64_bits(pop_i64(mut stack)?); stack.push(.I64(std.u64.leading_zeros(a).to_i64())) },
+            .I64Ctz => { let a = i64_to_u64_bits(pop_i64(mut stack)?); stack.push(.I64(std.u64.trailing_zeros(a).to_i64())) },
+            .I64Popcnt => { let a = i64_to_u64_bits(pop_i64(mut stack)?); stack.push(.I64(std.u64.popcount(a).to_i64())) },
+            .I64Add => { let b = pop_i64(mut stack)?; let a = pop_i64(mut stack)?; stack.push(.I64(std.i64.wrapping_add(a, b))) },
+            .I64Sub => { let b = pop_i64(mut stack)?; let a = pop_i64(mut stack)?; stack.push(.I64(std.i64.wrapping_sub(a, b))) },
+            .I64Mul => { let b = pop_i64(mut stack)?; let a = pop_i64(mut stack)?; stack.push(.I64(std.i64.wrapping_mul(a, b))) },
+            .I64DivS => {
+                let b = pop_i64(mut stack)?
+                let a = pop_i64(mut stack)?
+                if b == 0i64 { fail wasm_err("integer divide by zero") }
+                if a == -9223372036854775808i64 && b == -1i64 { fail wasm_err("integer overflow") }
+                stack.push(.I64(a / b))
+            },
+            .I64DivU => {
+                let b = i64_to_u64_bits(pop_i64(mut stack)?)
+                let a = i64_to_u64_bits(pop_i64(mut stack)?)
+                if b == 0u64 { fail wasm_err("integer divide by zero") }
+                stack.push(.I64(u64_to_i64_bits(a / b)))
+            },
+            .I64RemS => {
+                let b = pop_i64(mut stack)?
+                let a = pop_i64(mut stack)?
+                if b == 0i64 { fail wasm_err("integer divide by zero") }
+                if a == -9223372036854775808i64 && b == -1i64 {
+                    stack.push(.I64(0i64))
+                } else {
+                    stack.push(.I64(a % b))
+                }
+            },
+            .I64RemU => {
+                let b = i64_to_u64_bits(pop_i64(mut stack)?)
+                let a = i64_to_u64_bits(pop_i64(mut stack)?)
+                if b == 0u64 { fail wasm_err("integer divide by zero") }
+                stack.push(.I64(u64_to_i64_bits(a % b)))
+            },
+            .I64And => { let b = i64_to_u64_bits(pop_i64(mut stack)?); let a = i64_to_u64_bits(pop_i64(mut stack)?); stack.push(.I64(u64_to_i64_bits(a & b))) },
+            .I64Or => { let b = i64_to_u64_bits(pop_i64(mut stack)?); let a = i64_to_u64_bits(pop_i64(mut stack)?); stack.push(.I64(u64_to_i64_bits(a | b))) },
+            .I64Xor => { let b = i64_to_u64_bits(pop_i64(mut stack)?); let a = i64_to_u64_bits(pop_i64(mut stack)?); stack.push(.I64(u64_to_i64_bits(a ^ b))) },
+            .I64Shl => { let b = i64_to_u64_bits(pop_i64(mut stack)?) & 63u64; let a = i64_to_u64_bits(pop_i64(mut stack)?); stack.push(.I64(u64_to_i64_bits(a << b))) },
+            .I64ShrS => { let b = (i64_to_u64_bits(pop_i64(mut stack)?) & 63u64).to_i64(); let a = pop_i64(mut stack)?; stack.push(.I64(a >> b)) },
+            .I64ShrU => { let b = i64_to_u64_bits(pop_i64(mut stack)?) & 63u64; let a = i64_to_u64_bits(pop_i64(mut stack)?); stack.push(.I64(u64_to_i64_bits(a >> b))) },
+            .I64Rotl => { let b = i64_to_u64_bits(pop_i64(mut stack)?) & 63u64; let a = i64_to_u64_bits(pop_i64(mut stack)?); stack.push(.I64(u64_to_i64_bits(std.u64.rotate_left(a, b)))) },
+            .I64Rotr => { let b = i64_to_u64_bits(pop_i64(mut stack)?) & 63u64; let a = i64_to_u64_bits(pop_i64(mut stack)?); stack.push(.I64(u64_to_i64_bits(std.u64.rotate_right(a, b)))) },
+            // f32 ops
+            .F32Abs => { let a = pop_f32(mut stack)?; stack.push(.F32(std.f32.abs(a))) },
+            .F32Neg => { let a = pop_f32(mut stack)?; stack.push(.F32(std.f32.from_bits(std.f32.to_bits(a) ^ 0x8000_0000u32))) },
+            .F32Ceil => { let a = pop_f32(mut stack)?; stack.push(.F32(std.f32.ceil(a))) },
+            .F32Floor => { let a = pop_f32(mut stack)?; stack.push(.F32(std.f32.floor(a))) },
+            .F32Trunc => { let a = pop_f32(mut stack)?; stack.push(.F32(std.f32.trunc(a))) },
+            .F32Nearest => { let a = pop_f32(mut stack)?; stack.push(.F32(f32_wasm_nearest(a))) },
+            .F32Sqrt => { let a = pop_f32(mut stack)?; stack.push(.F32(std.f32.sqrt(a))) },
+            .F32Add => { let b = pop_f32(mut stack)?; let a = pop_f32(mut stack)?; stack.push(.F32(a + b)) },
+            .F32Sub => { let b = pop_f32(mut stack)?; let a = pop_f32(mut stack)?; stack.push(.F32(a - b)) },
+            .F32Mul => { let b = pop_f32(mut stack)?; let a = pop_f32(mut stack)?; stack.push(.F32(a * b)) },
+            .F32Div => { let b = pop_f32(mut stack)?; let a = pop_f32(mut stack)?; stack.push(.F32(a / b)) },
+            .F32Min => { let b = pop_f32(mut stack)?; let a = pop_f32(mut stack)?; stack.push(.F32(f32_wasm_min(a, b))) },
+            .F32Max => { let b = pop_f32(mut stack)?; let a = pop_f32(mut stack)?; stack.push(.F32(f32_wasm_max(a, b))) },
+            .F32Copysign => { let b = pop_f32(mut stack)?; let a = pop_f32(mut stack)?; stack.push(.F32(std.f32.copysign(a, b))) },
+            // f64 ops
+            .F64Abs => { let a = pop_f64(mut stack)?; stack.push(.F64(std.f64.abs(a))) },
+            .F64Neg => { let a = pop_f64(mut stack)?; stack.push(.F64(std.f64.from_bits(std.f64.to_bits(a) ^ 0x8000_0000_0000_0000u64))) },
+            .F64Ceil => { let a = pop_f64(mut stack)?; stack.push(.F64(std.f64.ceil(a))) },
+            .F64Floor => { let a = pop_f64(mut stack)?; stack.push(.F64(std.f64.floor(a))) },
+            .F64Trunc => { let a = pop_f64(mut stack)?; stack.push(.F64(std.f64.trunc(a))) },
+            .F64Nearest => { let a = pop_f64(mut stack)?; stack.push(.F64(f64_wasm_nearest(a))) },
+            .F64Sqrt => { let a = pop_f64(mut stack)?; stack.push(.F64(std.f64.sqrt(a))) },
+            .F64Add => { let b = pop_f64(mut stack)?; let a = pop_f64(mut stack)?; stack.push(.F64(a + b)) },
+            .F64Sub => { let b = pop_f64(mut stack)?; let a = pop_f64(mut stack)?; stack.push(.F64(a - b)) },
+            .F64Mul => { let b = pop_f64(mut stack)?; let a = pop_f64(mut stack)?; stack.push(.F64(a * b)) },
+            .F64Div => { let b = pop_f64(mut stack)?; let a = pop_f64(mut stack)?; stack.push(.F64(a / b)) },
+            .F64Min => { let b = pop_f64(mut stack)?; let a = pop_f64(mut stack)?; stack.push(.F64(f64_wasm_min(a, b))) },
+            .F64Max => { let b = pop_f64(mut stack)?; let a = pop_f64(mut stack)?; stack.push(.F64(f64_wasm_max(a, b))) },
+            .F64Copysign => { let b = pop_f64(mut stack)?; let a = pop_f64(mut stack)?; stack.push(.F64(std.f64.copysign(a, b))) },
+            // Conversions
+            .I32WrapI64 => {
+                let a = i64_to_u64_bits(pop_i64(mut stack)?)
+                stack.push(.I32(u32_to_i32_bits((a & 0xFFFF_FFFFu64).to_u32())))
+            },
+            .I32TruncF32S => {
+                let t = std.f32.trunc(pop_f32(mut stack)?)
+                if std.f32.is_nan(t) || std.f32.is_infinite(t) { fail wasm_err("invalid conversion to integer") }
+                if t < -2147483648.0f32 || t >= 2147483648.0f32 { fail wasm_err("integer overflow") }
+                stack.push(.I32(t.to_i32()))
+            },
+            .I32TruncF32U => {
+                let t = std.f32.trunc(pop_f32(mut stack)?)
+                if std.f32.is_nan(t) || std.f32.is_infinite(t) { fail wasm_err("invalid conversion to integer") }
+                if t < 0.0f32 || t >= 4294967296.0f32 { fail wasm_err("integer overflow") }
+                stack.push(.I32(u32_to_i32_bits(t.to_u32())))
+            },
+            .I32TruncF64S => {
+                let t = std.f64.trunc(pop_f64(mut stack)?)
+                if std.f64.is_nan(t) || std.f64.is_infinite(t) { fail wasm_err("invalid conversion to integer") }
+                if t < -2147483648.0f64 || t >= 2147483648.0f64 { fail wasm_err("integer overflow") }
+                stack.push(.I32(t.to_i32()))
+            },
+            .I32TruncF64U => {
+                let t = std.f64.trunc(pop_f64(mut stack)?)
+                if std.f64.is_nan(t) || std.f64.is_infinite(t) { fail wasm_err("invalid conversion to integer") }
+                if t < 0.0f64 || t >= 4294967296.0f64 { fail wasm_err("integer overflow") }
+                stack.push(.I32(u32_to_i32_bits(t.to_u32())))
+            },
+            .I64ExtendI32S => {
+                let a = pop_i32(mut stack)?
+                stack.push(.I64(a.to_i64()))
+            },
+            .I64ExtendI32U => {
+                let a = i32_to_u32_bits(pop_i32(mut stack)?)
+                stack.push(.I64(a.to_u64().to_i64()))
+            },
+            .I64TruncF32S => {
+                let t = std.f32.trunc(pop_f32(mut stack)?).to_f64()
+                if std.f64.is_nan(t) || std.f64.is_infinite(t) { fail wasm_err("invalid conversion to integer") }
+                if t < -9223372036854775808.0f64 || t >= 9223372036854775808.0f64 { fail wasm_err("integer overflow") }
+                stack.push(.I64(t.to_i64()))
+            },
+            .I64TruncF32U => {
+                let t = std.f32.trunc(pop_f32(mut stack)?).to_f64()
+                if std.f64.is_nan(t) || std.f64.is_infinite(t) { fail wasm_err("invalid conversion to integer") }
+                if t < 0.0f64 || t >= 18446744073709551616.0f64 { fail wasm_err("integer overflow") }
+                stack.push(.I64(u64_to_i64_bits(t.to_u64())))
+            },
+            .I64TruncF64S => {
+                let t = std.f64.trunc(pop_f64(mut stack)?)
+                if std.f64.is_nan(t) || std.f64.is_infinite(t) { fail wasm_err("invalid conversion to integer") }
+                if t < -9223372036854775808.0f64 || t >= 9223372036854775808.0f64 { fail wasm_err("integer overflow") }
+                stack.push(.I64(t.to_i64()))
+            },
+            .I64TruncF64U => {
+                let t = std.f64.trunc(pop_f64(mut stack)?)
+                if std.f64.is_nan(t) || std.f64.is_infinite(t) { fail wasm_err("invalid conversion to integer") }
+                if t < 0.0f64 || t >= 18446744073709551616.0f64 { fail wasm_err("integer overflow") }
+                stack.push(.I64(u64_to_i64_bits(t.to_u64())))
+            },
+            .F32ConvertI32S => { let a = pop_i32(mut stack)?; stack.push(.F32(a.to_f32())) },
+            .F32ConvertI32U => { let a = i32_to_u32_bits(pop_i32(mut stack)?); stack.push(.F32(a.to_f32())) },
+            .F32ConvertI64S => { let a = pop_i64(mut stack)?; stack.push(.F32(a.to_f32())) },
+            .F32ConvertI64U => { let a = i64_to_u64_bits(pop_i64(mut stack)?); stack.push(.F32(a.to_f32())) },
+            .F32DemoteF64 => { let a = pop_f64(mut stack)?; stack.push(.F32(a.to_f32())) },
+            .F64ConvertI32S => { let a = pop_i32(mut stack)?; stack.push(.F64(a.to_f64())) },
+            .F64ConvertI32U => { let a = i32_to_u32_bits(pop_i32(mut stack)?); stack.push(.F64(a.to_f64())) },
+            .F64ConvertI64S => { let a = pop_i64(mut stack)?; stack.push(.F64(a.to_f64())) },
+            .F64ConvertI64U => { let a = i64_to_u64_bits(pop_i64(mut stack)?); stack.push(.F64(a.to_f64())) },
+            .F64PromoteF32 => { let a = pop_f32(mut stack)?; stack.push(.F64(a.to_f64())) },
+            .I32ReinterpretF32 => { let a = pop_f32(mut stack)?; stack.push(.I32(u32_to_i32_bits(std.f32.to_bits(a)))) },
+            .I64ReinterpretF64 => { let a = pop_f64(mut stack)?; stack.push(.I64(u64_to_i64_bits(std.f64.to_bits(a)))) },
+            .F32ReinterpretI32 => { let a = pop_i32(mut stack)?; stack.push(.F32(std.f32.from_bits(i32_to_u32_bits(a)))) },
+            .F64ReinterpretI64 => { let a = pop_i64(mut stack)?; stack.push(.F64(std.f64.from_bits(i64_to_u64_bits(a)))) },
+        }
+    }
+    stack
+}
+
+fn find_export_func(m: Module, name: str) -> Option<u32> {
+    for exp in m.exports {
+        if exp.kind == .Func && exp.name == name {
+            return .Some(exp.index)
+        }
+    }
+    .None
+}
+
+/// Parses, instantiates, and invokes an exported function, capturing WASI stdout bytes.
+pub fn run_module_export_with_wasi(bytes: [u8], func_name: str, args: [WasmVal]) -> WasmRunResult fails { WasmError } {
+    let module = parse_module(bytes)?
+    let .Some(func_idx) = find_export_func(module, func_name) else {
+        fail wasm_err("exported function not found: $func_name")
+    }
+    let store = instantiate(move module)?
+    let values = invoke_func(mut store, func_idx, args)?
+    let out_str = store.stdout.into_str_lossy()
+    WasmRunResult { values: move values, stdout: move out_str }
+}
+
+/// Parses, instantiates, and invokes an exported function, returning its result values.
+pub fn run_module_export(bytes: [u8], func_name: str, args: [WasmVal]) -> Vec<WasmVal> fails { WasmError } {
+    let res = run_module_export_with_wasi(bytes, func_name, args)?
+    res.values
+}

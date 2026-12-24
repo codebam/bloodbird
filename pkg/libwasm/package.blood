@@ -1,0 +1,6 @@
+/// WebAssembly 1.0 binary decoder, validator, interpreter, and WASI basics (port of Ladybird LibWasm).
+Package {
+    name: "libwasm"
+    src: "."
+    caps: []
+}

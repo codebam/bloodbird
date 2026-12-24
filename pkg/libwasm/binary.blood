@@ -1,0 +1,1161 @@
+/// WebAssembly 1.0 MVP binary decoder (LEB128, sections, instructions).
+namespace libwasm;
+
+pub struct WasmError {
+    pub msg: str,
+}
+
+pub fn wasm_err(msg: str) -> WasmError {
+    WasmError { msg: msg.clone() }
+}
+
+@derive(Copy, Eq)
+pub enum ValType {
+    I32,
+    I64,
+    F32,
+    F64,
+}
+
+@derive(Copy, Eq)
+pub enum BlockType {
+    Empty,
+    Val(ValType),
+    TypeIdx(u32),
+}
+
+pub struct FuncType {
+    pub params: Vec<ValType>,
+    pub results: Vec<ValType>,
+}
+
+@derive(Copy, Eq)
+pub struct Limits {
+    pub min: u32,
+    pub max: Option<u32>,
+}
+
+@derive(Copy, Eq)
+pub struct TableType {
+    pub limits: Limits,
+}
+
+@derive(Copy, Eq)
+pub struct MemType {
+    pub limits: Limits,
+}
+
+@derive(Copy, Eq)
+pub struct GlobalType {
+    pub val_type: ValType,
+    pub mutable: bool,
+}
+
+@derive(Copy)
+pub enum ImportDesc {
+    Func(u32),
+    Table(TableType),
+    Memory(MemType),
+    Global(GlobalType),
+}
+
+pub struct Import {
+    pub module: str,
+    pub name: str,
+    pub desc: ImportDesc,
+}
+
+@derive(Copy, Eq)
+pub enum ExportKind {
+    Func,
+    Table,
+    Memory,
+    Global,
+}
+
+pub struct Export {
+    pub name: str,
+    pub kind: ExportKind,
+    pub index: u32,
+}
+
+@derive(Copy)
+pub struct MemArg {
+    pub align: u32,
+    pub offset: u32,
+}
+
+pub enum Instr {
+    // Control
+    Unreachable,
+    Nop,
+    Block { block_type: BlockType, end_pc: u64 },
+    Loop { block_type: BlockType, end_pc: u64 },
+    If { block_type: BlockType, else_pc: Option<u64>, end_pc: u64 },
+    Else { end_pc: u64 },
+    End,
+    Br(u32),
+    BrIf(u32),
+    BrTable { targets: Vec<u32>, default_target: u32 },
+    Return,
+    Call(u32),
+    CallIndirect { type_idx: u32, table_idx: u32 },
+    // Parametric
+    Drop,
+    Select,
+    // Variable
+    LocalGet(u32),
+    LocalSet(u32),
+    LocalTee(u32),
+    GlobalGet(u32),
+    GlobalSet(u32),
+    // Memory
+    I32Load(MemArg),
+    I64Load(MemArg),
+    F32Load(MemArg),
+    F64Load(MemArg),
+    I32Load8S(MemArg),
+    I32Load8U(MemArg),
+    I32Load16S(MemArg),
+    I32Load16U(MemArg),
+    I64Load8S(MemArg),
+    I64Load8U(MemArg),
+    I64Load16S(MemArg),
+    I64Load16U(MemArg),
+    I64Load32S(MemArg),
+    I64Load32U(MemArg),
+    I32Store(MemArg),
+    I64Store(MemArg),
+    F32Store(MemArg),
+    F64Store(MemArg),
+    I32Store8(MemArg),
+    I32Store16(MemArg),
+    I64Store8(MemArg),
+    I64Store16(MemArg),
+    I64Store32(MemArg),
+    MemorySize,
+    MemoryGrow,
+    // Constants
+    I32Const(i32),
+    I64Const(i64),
+    F32Const(f32),
+    F64Const(f64),
+    // Comparisons
+    I32Eqz,
+    I32Eq,
+    I32Ne,
+    I32LtS,
+    I32LtU,
+    I32GtS,
+    I32GtU,
+    I32LeS,
+    I32LeU,
+    I32GeS,
+    I32GeU,
+    I64Eqz,
+    I64Eq,
+    I64Ne,
+    I64LtS,
+    I64LtU,
+    I64GtS,
+    I64GtU,
+    I64LeS,
+    I64LeU,
+    I64GeS,
+    I64GeU,
+    F32Eq,
+    F32Ne,
+    F32Lt,
+    F32Gt,
+    F32Le,
+    F32Ge,
+    F64Eq,
+    F64Ne,
+    F64Lt,
+    F64Gt,
+    F64Le,
+    F64Ge,
+    // Numeric i32
+    I32Clz,
+    I32Ctz,
+    I32Popcnt,
+    I32Add,
+    I32Sub,
+    I32Mul,
+    I32DivS,
+    I32DivU,
+    I32RemS,
+    I32RemU,
+    I32And,
+    I32Or,
+    I32Xor,
+    I32Shl,
+    I32ShrS,
+    I32ShrU,
+    I32Rotl,
+    I32Rotr,
+    // Numeric i64
+    I64Clz,
+    I64Ctz,
+    I64Popcnt,
+    I64Add,
+    I64Sub,
+    I64Mul,
+    I64DivS,
+    I64DivU,
+    I64RemS,
+    I64RemU,
+    I64And,
+    I64Or,
+    I64Xor,
+    I64Shl,
+    I64ShrS,
+    I64ShrU,
+    I64Rotl,
+    I64Rotr,
+    // Numeric f32
+    F32Abs,
+    F32Neg,
+    F32Ceil,
+    F32Floor,
+    F32Trunc,
+    F32Nearest,
+    F32Sqrt,
+    F32Add,
+    F32Sub,
+    F32Mul,
+    F32Div,
+    F32Min,
+    F32Max,
+    F32Copysign,
+    // Numeric f64
+    F64Abs,
+    F64Neg,
+    F64Ceil,
+    F64Floor,
+    F64Trunc,
+    F64Nearest,
+    F64Sqrt,
+    F64Add,
+    F64Sub,
+    F64Mul,
+    F64Div,
+    F64Min,
+    F64Max,
+    F64Copysign,
+    // Conversions
+    I32WrapI64,
+    I32TruncF32S,
+    I32TruncF32U,
+    I32TruncF64S,
+    I32TruncF64U,
+    I64ExtendI32S,
+    I64ExtendI32U,
+    I64TruncF32S,
+    I64TruncF32U,
+    I64TruncF64S,
+    I64TruncF64U,
+    F32ConvertI32S,
+    F32ConvertI32U,
+    F32ConvertI64S,
+    F32ConvertI64U,
+    F32DemoteF64,
+    F64ConvertI32S,
+    F64ConvertI32U,
+    F64ConvertI64S,
+    F64ConvertI64U,
+    F64PromoteF32,
+    I32ReinterpretF32,
+    I64ReinterpretF64,
+    F32ReinterpretI32,
+    F64ReinterpretI64,
+}
+
+pub struct GlobalDef {
+    pub global_type: GlobalType,
+    pub init: Vec<Instr>,
+}
+
+pub struct ElemSegment {
+    pub table_idx: u32,
+    pub offset: Vec<Instr>,
+    pub func_indices: Vec<u32>,
+}
+
+pub struct DataSegment {
+    pub mem_idx: u32,
+    pub offset: Vec<Instr>,
+    pub data: Vec<u8>,
+}
+
+@derive(Copy)
+pub struct LocalDecl {
+    pub count: u32,
+    pub val_type: ValType,
+}
+
+pub struct FuncBody {
+    pub locals: Vec<LocalDecl>,
+    pub body: Vec<Instr>,
+}
+
+pub struct Module {
+    pub types: Vec<FuncType>,
+    pub imports: Vec<Import>,
+    pub func_types: Vec<u32>,
+    pub tables: Vec<TableType>,
+    pub memories: Vec<MemType>,
+    pub globals: Vec<GlobalDef>,
+    pub exports: Vec<Export>,
+    pub start: Option<u32>,
+    pub elements: Vec<ElemSegment>,
+    pub codes: Vec<FuncBody>,
+    pub data: Vec<DataSegment>,
+}
+
+pub fn empty_module() -> Module {
+    Module {
+        types: [],
+        imports: [],
+        func_types: [],
+        tables: [],
+        memories: [],
+        globals: [],
+        exports: [],
+        start: .None,
+        elements: [],
+        codes: [],
+        data: [],
+    }
+}
+
+struct Reader {
+    bytes: Vec<u8>,
+    pos: u64,
+    end: u64,
+}
+
+fn reader_new(data: [u8]) -> Reader {
+    let v: Vec<u8> = []
+    let i = 0u64
+    while i < data.len {
+        v.push(data[i])
+        i = i + 1u64
+    }
+    let len = v.len()
+    Reader { bytes: move v, pos: 0u64, end: len }
+}
+
+fn read_u8(mut r: Reader) -> u8 fails { WasmError } {
+    if r.pos >= r.end {
+        fail wasm_err("unexpected end of wasm binary")
+    }
+    let b = r.bytes[r.pos]
+    r.pos = r.pos + 1u64
+    b
+}
+
+fn read_bytes(mut r: Reader, count: u64) -> Vec<u8> fails { WasmError } {
+    if r.end - r.pos < count {
+        fail wasm_err("unexpected end of wasm binary reading bytes")
+    }
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < count {
+        out.push(r.bytes[r.pos + i])
+        i = i + 1u64
+    }
+    r.pos = r.pos + count
+    out
+}
+
+fn read_u32_leb(mut r: Reader) -> u32 fails { WasmError } {
+    let result = 0u32
+    let shift = 0u32
+    let count = 0u32
+    loop {
+        let byte = read_u8(mut r)?
+        count = count + 1u32
+        if count > 5u32 {
+            fail wasm_err("u32 LEB128 representation too long")
+        }
+        let low = (byte & 0x7Fu8).to_u32()
+        if count == 5u32 && (byte & 0xF0u8) != 0u8 {
+            fail wasm_err("u32 LEB128 integer overflow")
+        }
+        result = result | (low << shift)
+        if (byte & 0x80u8) == 0u8 {
+            return result
+        }
+        shift = shift + 7u32
+    }
+}
+
+fn read_i32_leb(mut r: Reader) -> i32 fails { WasmError } {
+    let result = 0u32
+    let shift = 0u32
+    let count = 0u32
+    let byte = 0u8
+    loop {
+        byte = read_u8(mut r)?
+        count = count + 1u32
+        if count > 5u32 {
+            fail wasm_err("i32 LEB128 representation too long")
+        }
+        let low = (byte & 0x7Fu8).to_u32()
+        result = result | (low << shift)
+        shift = shift + 7u32
+        if (byte & 0x80u8) == 0u8 {
+            break
+        }
+    }
+    if count == 5u32 {
+        let hi = byte & 0x78u8
+        if hi != 0u8 && hi != 0x78u8 {
+            fail wasm_err("i32 LEB128 signed overflow")
+        }
+    }
+    if shift < 32u32 && (byte & 0x40u8) != 0u8 {
+        let mask = 0xFFFF_FFFFu32 << shift
+        result = result | mask
+    }
+    u32_to_i32_bits(result)
+}
+
+fn read_i64_leb(mut r: Reader) -> i64 fails { WasmError } {
+    let result = 0u64
+    let shift = 0u64
+    let count = 0u32
+    let byte = 0u8
+    loop {
+        byte = read_u8(mut r)?
+        count = count + 1u32
+        if count > 10u32 {
+            fail wasm_err("i64 LEB128 representation too long")
+        }
+        let low = (byte & 0x7Fu8).to_u64()
+        result = result | (low << shift)
+        shift = shift + 7u64
+        if (byte & 0x80u8) == 0u8 {
+            break
+        }
+    }
+    if count == 10u32 {
+        let hi = byte & 0x7Eu8
+        if hi != 0u8 && hi != 0x7Eu8 {
+            fail wasm_err("i64 LEB128 signed overflow")
+        }
+    }
+    if shift < 64u64 && (byte & 0x40u8) != 0u8 {
+        let mask = 0xFFFF_FFFF_FFFF_FFFFu64 << shift
+        result = result | mask
+    }
+    u64_to_i64_bits(result)
+}
+
+fn read_s33_leb(mut r: Reader) -> i64 fails { WasmError } {
+    let result = 0u64
+    let shift = 0u64
+    let count = 0u32
+    let byte = 0u8
+    loop {
+        byte = read_u8(mut r)?
+        count = count + 1u32
+        if count > 5u32 {
+            fail wasm_err("s33 LEB128 representation too long")
+        }
+        let low = (byte & 0x7Fu8).to_u64()
+        result = result | (low << shift)
+        shift = shift + 7u64
+        if (byte & 0x80u8) == 0u8 {
+            break
+        }
+    }
+    if shift < 64u64 && (byte & 0x40u8) != 0u8 {
+        let mask = 0xFFFF_FFFF_FFFF_FFFFu64 << shift
+        result = result | mask
+    }
+    u64_to_i64_bits(result)
+}
+
+fn read_f32_le(mut r: Reader) -> f32 fails { WasmError } {
+    let b0 = read_u8(mut r)?.to_u32()
+    let b1 = read_u8(mut r)?.to_u32()
+    let b2 = read_u8(mut r)?.to_u32()
+    let b3 = read_u8(mut r)?.to_u32()
+    let bits = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+    std.f32.from_bits(bits)
+}
+
+fn read_f64_le(mut r: Reader) -> f64 fails { WasmError } {
+    let b0 = read_u8(mut r)?.to_u64()
+    let b1 = read_u8(mut r)?.to_u64()
+    let b2 = read_u8(mut r)?.to_u64()
+    let b3 = read_u8(mut r)?.to_u64()
+    let b4 = read_u8(mut r)?.to_u64()
+    let b5 = read_u8(mut r)?.to_u64()
+    let b6 = read_u8(mut r)?.to_u64()
+    let b7 = read_u8(mut r)?.to_u64()
+    let bits = b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64) | (b4 << 32u64) | (b5 << 40u64) | (b6 << 48u64) | (b7 << 56u64)
+    std.f64.from_bits(bits)
+}
+
+fn read_name(mut r: Reader) -> str fails { WasmError } {
+    let len = read_u32_leb(mut r)?.to_u64()
+    let raw = read_bytes(mut r, len)?
+    let b = std.bytes.Bytes.from_vec(move raw)
+    try {
+        b.into_str()?
+    } catch {
+        std.Malformed { .. } => fail wasm_err("invalid UTF-8 name in wasm module"),
+    }
+}
+
+fn read_val_type(mut r: Reader) -> ValType fails { WasmError } {
+    let b = read_u8(mut r)?
+    if b == 0x7Fu8 { return .I32 }
+    if b == 0x7Eu8 { return .I64 }
+    if b == 0x7Du8 { return .F32 }
+    if b == 0x7Cu8 { return .F64 }
+    fail wasm_err("invalid wasm value type: $b")
+}
+
+fn read_block_type(mut r: Reader) -> BlockType fails { WasmError } {
+    if r.pos >= r.end {
+        fail wasm_err("unexpected end of wasm binary reading block type")
+    }
+    let b = r.bytes[r.pos]
+    if b == 0x40u8 {
+        r.pos = r.pos + 1u64
+        return .Empty
+    }
+    if b == 0x7Fu8 {
+        r.pos = r.pos + 1u64
+        return .Val(.I32)
+    }
+    if b == 0x7Eu8 {
+        r.pos = r.pos + 1u64
+        return .Val(.I64)
+    }
+    if b == 0x7Du8 {
+        r.pos = r.pos + 1u64
+        return .Val(.F32)
+    }
+    if b == 0x7Cu8 {
+        r.pos = r.pos + 1u64
+        return .Val(.F64)
+    }
+    let idx = read_s33_leb(mut r)?
+    if idx < 0i64 {
+        fail wasm_err("invalid negative block type index")
+    }
+    .TypeIdx(idx.to_u32())
+}
+
+fn read_limits(mut r: Reader) -> Limits fails { WasmError } {
+    let flag = read_u8(mut r)?
+    if flag == 0x00u8 {
+        let min = read_u32_leb(mut r)?
+        return Limits { min, max: .None }
+    }
+    if flag == 0x01u8 {
+        let min = read_u32_leb(mut r)?
+        let max = read_u32_leb(mut r)?
+        if max < min {
+            fail wasm_err("limits max < min")
+        }
+        return Limits { min, max: .Some(max) }
+    }
+    fail wasm_err("invalid limits flag: $flag")
+}
+
+fn read_table_type(mut r: Reader) -> TableType fails { WasmError } {
+    let elem = read_u8(mut r)?
+    if elem != 0x70u8 {
+        fail wasm_err("unsupported table element type: $elem")
+    }
+    let limits = read_limits(mut r)?
+    TableType { limits }
+}
+
+fn read_mem_type(mut r: Reader) -> MemType fails { WasmError } {
+    let limits = read_limits(mut r)?
+    MemType { limits }
+}
+
+fn read_global_type(mut r: Reader) -> GlobalType fails { WasmError } {
+    let vt = read_val_type(mut r)?
+    let mut_flag = read_u8(mut r)?
+    if mut_flag == 0x00u8 {
+        return GlobalType { val_type: vt, mutable: false }
+    }
+    if mut_flag == 0x01u8 {
+        return GlobalType { val_type: vt, mutable: true }
+    }
+    fail wasm_err("invalid global mutability flag: $mut_flag")
+}
+
+fn read_mem_arg(mut r: Reader) -> MemArg fails { WasmError } {
+    let align = read_u32_leb(mut r)?
+    let offset = read_u32_leb(mut r)?
+    MemArg { align, offset }
+}
+
+@derive(Copy, Eq)
+enum CtrlKind {
+    Block,
+    Loop,
+    If,
+}
+
+@derive(Copy)
+struct CtrlPatch {
+    kind: CtrlKind,
+    open_pc: u64,
+    else_pc: Option<u64>,
+}
+
+fn decode_expr(mut r: Reader) -> Vec<Instr> fails { WasmError } {
+    let out: Vec<Instr> = []
+    let stack: Vec<CtrlPatch> = []
+    loop {
+        let op = read_u8(mut r)?
+        let pc = out.len()
+        if op == 0x00u8 {
+            out.push(.Unreachable)
+        } else if op == 0x01u8 {
+            out.push(.Nop)
+        } else if op == 0x02u8 {
+            let bt = read_block_type(mut r)?
+            stack.push(CtrlPatch { kind: .Block, open_pc: pc, else_pc: .None })
+            out.push(.Block { block_type: bt, end_pc: 0u64 })
+        } else if op == 0x03u8 {
+            let bt = read_block_type(mut r)?
+            stack.push(CtrlPatch { kind: .Loop, open_pc: pc, else_pc: .None })
+            out.push(.Loop { block_type: bt, end_pc: 0u64 })
+        } else if op == 0x04u8 {
+            let bt = read_block_type(mut r)?
+            stack.push(CtrlPatch { kind: .If, open_pc: pc, else_pc: .None })
+            out.push(.If { block_type: bt, else_pc: .None, end_pc: 0u64 })
+        } else if op == 0x05u8 {
+            if stack.len() == 0u64 {
+                fail wasm_err("unexpected else outside if block")
+            }
+            let top_idx = stack.len() - 1u64
+            let top = stack[top_idx]
+            if top.kind != .If || top.else_pc is .Some(_) {
+                fail wasm_err("unexpected else without matching if")
+            }
+            stack[top_idx].else_pc = .Some(pc)
+            out.push(.Else { end_pc: 0u64 })
+        } else if op == 0x0Bu8 {
+            out.push(.End)
+            if stack.len() == 0u64 {
+                return out
+            }
+            let top_idx = stack.len() - 1u64
+            let top = stack[top_idx]
+            let _pop = try { stack.pop()? } catch { std.NotFound { .. } => fail wasm_err("control stack underflow") }
+            if top.kind == .Block {
+                if out[top.open_pc] is .Block { block_type, end_pc: _ } {
+                    out[top.open_pc] = .Block { block_type, end_pc: pc }
+                }
+            } else if top.kind == .Loop {
+                if out[top.open_pc] is .Loop { block_type, end_pc: _ } {
+                    out[top.open_pc] = .Loop { block_type, end_pc: pc }
+                }
+            } else {
+                if out[top.open_pc] is .If { block_type, else_pc: _, end_pc: _ } {
+                    out[top.open_pc] = .If { block_type, else_pc: top.else_pc, end_pc: pc }
+                }
+                if top.else_pc is .Some(ep) {
+                    out[ep] = .Else { end_pc: pc }
+                }
+            }
+        } else if op == 0x0Cu8 {
+            let depth = read_u32_leb(mut r)?
+            out.push(.Br(depth))
+        } else if op == 0x0Du8 {
+            let depth = read_u32_leb(mut r)?
+            out.push(.BrIf(depth))
+        } else if op == 0x0Eu8 {
+            let n = read_u32_leb(mut r)?.to_u64()
+            let targets: Vec<u32> = []
+            let i = 0u64
+            while i < n {
+                targets.push(read_u32_leb(mut r)?)
+                i = i + 1u64
+            }
+            let def = read_u32_leb(mut r)?
+            out.push(.BrTable { targets: move targets, default_target: def })
+        } else if op == 0x0Fu8 {
+            out.push(.Return)
+        } else if op == 0x10u8 {
+            let idx = read_u32_leb(mut r)?
+            out.push(.Call(idx))
+        } else if op == 0x11u8 {
+            let type_idx = read_u32_leb(mut r)?
+            let table_idx = read_u32_leb(mut r)?
+            out.push(.CallIndirect { type_idx, table_idx })
+        } else if op == 0x1Au8 {
+            out.push(.Drop)
+        } else if op == 0x1Bu8 {
+            out.push(.Select)
+        } else if op == 0x20u8 {
+            out.push(.LocalGet(read_u32_leb(mut r)?))
+        } else if op == 0x21u8 {
+            out.push(.LocalSet(read_u32_leb(mut r)?))
+        } else if op == 0x22u8 {
+            out.push(.LocalTee(read_u32_leb(mut r)?))
+        } else if op == 0x23u8 {
+            out.push(.GlobalGet(read_u32_leb(mut r)?))
+        } else if op == 0x24u8 {
+            out.push(.GlobalSet(read_u32_leb(mut r)?))
+        } else if op == 0x28u8 {
+            out.push(.I32Load(read_mem_arg(mut r)?))
+        } else if op == 0x29u8 {
+            out.push(.I64Load(read_mem_arg(mut r)?))
+        } else if op == 0x2Au8 {
+            out.push(.F32Load(read_mem_arg(mut r)?))
+        } else if op == 0x2Bu8 {
+            out.push(.F64Load(read_mem_arg(mut r)?))
+        } else if op == 0x2Cu8 {
+            out.push(.I32Load8S(read_mem_arg(mut r)?))
+        } else if op == 0x2Du8 {
+            out.push(.I32Load8U(read_mem_arg(mut r)?))
+        } else if op == 0x2Eu8 {
+            out.push(.I32Load16S(read_mem_arg(mut r)?))
+        } else if op == 0x2Fu8 {
+            out.push(.I32Load16U(read_mem_arg(mut r)?))
+        } else if op == 0x30u8 {
+            out.push(.I64Load8S(read_mem_arg(mut r)?))
+        } else if op == 0x31u8 {
+            out.push(.I64Load8U(read_mem_arg(mut r)?))
+        } else if op == 0x32u8 {
+            out.push(.I64Load16S(read_mem_arg(mut r)?))
+        } else if op == 0x33u8 {
+            out.push(.I64Load16U(read_mem_arg(mut r)?))
+        } else if op == 0x34u8 {
+            out.push(.I64Load32S(read_mem_arg(mut r)?))
+        } else if op == 0x35u8 {
+            out.push(.I64Load32U(read_mem_arg(mut r)?))
+        } else if op == 0x36u8 {
+            out.push(.I32Store(read_mem_arg(mut r)?))
+        } else if op == 0x37u8 {
+            out.push(.I64Store(read_mem_arg(mut r)?))
+        } else if op == 0x38u8 {
+            out.push(.F32Store(read_mem_arg(mut r)?))
+        } else if op == 0x39u8 {
+            out.push(.F64Store(read_mem_arg(mut r)?))
+        } else if op == 0x3Au8 {
+            out.push(.I32Store8(read_mem_arg(mut r)?))
+        } else if op == 0x3Bu8 {
+            out.push(.I32Store16(read_mem_arg(mut r)?))
+        } else if op == 0x3Cu8 {
+            out.push(.I64Store8(read_mem_arg(mut r)?))
+        } else if op == 0x3Du8 {
+            out.push(.I64Store16(read_mem_arg(mut r)?))
+        } else if op == 0x3Eu8 {
+            out.push(.I64Store32(read_mem_arg(mut r)?))
+        } else if op == 0x3Fu8 {
+            let z = read_u8(mut r)?
+            if z != 0x00u8 {
+                fail wasm_err("memory.size reserved byte must be 0x00")
+            }
+            out.push(.MemorySize)
+        } else if op == 0x40u8 {
+            let z = read_u8(mut r)?
+            if z != 0x00u8 {
+                fail wasm_err("memory.grow reserved byte must be 0x00")
+            }
+            out.push(.MemoryGrow)
+        } else if op == 0x41u8 {
+            out.push(.I32Const(read_i32_leb(mut r)?))
+        } else if op == 0x42u8 {
+            out.push(.I64Const(read_i64_leb(mut r)?))
+        } else if op == 0x43u8 {
+            out.push(.F32Const(read_f32_le(mut r)?))
+        } else if op == 0x44u8 {
+            out.push(.F64Const(read_f64_le(mut r)?))
+        } else if op == 0x45u8 { out.push(.I32Eqz)
+        } else if op == 0x46u8 { out.push(.I32Eq)
+        } else if op == 0x47u8 { out.push(.I32Ne)
+        } else if op == 0x48u8 { out.push(.I32LtS)
+        } else if op == 0x49u8 { out.push(.I32LtU)
+        } else if op == 0x4Au8 { out.push(.I32GtS)
+        } else if op == 0x4Bu8 { out.push(.I32GtU)
+        } else if op == 0x4Cu8 { out.push(.I32LeS)
+        } else if op == 0x4Du8 { out.push(.I32LeU)
+        } else if op == 0x4Eu8 { out.push(.I32GeS)
+        } else if op == 0x4Fu8 { out.push(.I32GeU)
+        } else if op == 0x50u8 { out.push(.I64Eqz)
+        } else if op == 0x51u8 { out.push(.I64Eq)
+        } else if op == 0x52u8 { out.push(.I64Ne)
+        } else if op == 0x53u8 { out.push(.I64LtS)
+        } else if op == 0x54u8 { out.push(.I64LtU)
+        } else if op == 0x55u8 { out.push(.I64GtS)
+        } else if op == 0x56u8 { out.push(.I64GtU)
+        } else if op == 0x57u8 { out.push(.I64LeS)
+        } else if op == 0x58u8 { out.push(.I64LeU)
+        } else if op == 0x59u8 { out.push(.I64GeS)
+        } else if op == 0x5Au8 { out.push(.I64GeU)
+        } else if op == 0x5Bu8 { out.push(.F32Eq)
+        } else if op == 0x5Cu8 { out.push(.F32Ne)
+        } else if op == 0x5Du8 { out.push(.F32Lt)
+        } else if op == 0x5Eu8 { out.push(.F32Gt)
+        } else if op == 0x5Fu8 { out.push(.F32Le)
+        } else if op == 0x60u8 { out.push(.F32Ge)
+        } else if op == 0x61u8 { out.push(.F64Eq)
+        } else if op == 0x62u8 { out.push(.F64Ne)
+        } else if op == 0x63u8 { out.push(.F64Lt)
+        } else if op == 0x64u8 { out.push(.F64Gt)
+        } else if op == 0x65u8 { out.push(.F64Le)
+        } else if op == 0x66u8 { out.push(.F64Ge)
+        } else if op == 0x67u8 { out.push(.I32Clz)
+        } else if op == 0x68u8 { out.push(.I32Ctz)
+        } else if op == 0x69u8 { out.push(.I32Popcnt)
+        } else if op == 0x6Au8 { out.push(.I32Add)
+        } else if op == 0x6Bu8 { out.push(.I32Sub)
+        } else if op == 0x6Cu8 { out.push(.I32Mul)
+        } else if op == 0x6Du8 { out.push(.I32DivS)
+        } else if op == 0x6Eu8 { out.push(.I32DivU)
+        } else if op == 0x6Fu8 { out.push(.I32RemS)
+        } else if op == 0x70u8 { out.push(.I32RemU)
+        } else if op == 0x71u8 { out.push(.I32And)
+        } else if op == 0x72u8 { out.push(.I32Or)
+        } else if op == 0x73u8 { out.push(.I32Xor)
+        } else if op == 0x74u8 { out.push(.I32Shl)
+        } else if op == 0x75u8 { out.push(.I32ShrS)
+        } else if op == 0x76u8 { out.push(.I32ShrU)
+        } else if op == 0x77u8 { out.push(.I32Rotl)
+        } else if op == 0x78u8 { out.push(.I32Rotr)
+        } else if op == 0x79u8 { out.push(.I64Clz)
+        } else if op == 0x7Au8 { out.push(.I64Ctz)
+        } else if op == 0x7Bu8 { out.push(.I64Popcnt)
+        } else if op == 0x7Cu8 { out.push(.I64Add)
+        } else if op == 0x7Du8 { out.push(.I64Sub)
+        } else if op == 0x7Eu8 { out.push(.I64Mul)
+        } else if op == 0x7Fu8 { out.push(.I64DivS)
+        } else if op == 0x80u8 { out.push(.I64DivU)
+        } else if op == 0x81u8 { out.push(.I64RemS)
+        } else if op == 0x82u8 { out.push(.I64RemU)
+        } else if op == 0x83u8 { out.push(.I64And)
+        } else if op == 0x84u8 { out.push(.I64Or)
+        } else if op == 0x85u8 { out.push(.I64Xor)
+        } else if op == 0x86u8 { out.push(.I64Shl)
+        } else if op == 0x87u8 { out.push(.I64ShrS)
+        } else if op == 0x88u8 { out.push(.I64ShrU)
+        } else if op == 0x89u8 { out.push(.I64Rotl)
+        } else if op == 0x8Au8 { out.push(.I64Rotr)
+        } else if op == 0x8Bu8 { out.push(.F32Abs)
+        } else if op == 0x8Cu8 { out.push(.F32Neg)
+        } else if op == 0x8Du8 { out.push(.F32Ceil)
+        } else if op == 0x8Eu8 { out.push(.F32Floor)
+        } else if op == 0x8Fu8 { out.push(.F32Trunc)
+        } else if op == 0x90u8 { out.push(.F32Nearest)
+        } else if op == 0x91u8 { out.push(.F32Sqrt)
+        } else if op == 0x92u8 { out.push(.F32Add)
+        } else if op == 0x93u8 { out.push(.F32Sub)
+        } else if op == 0x94u8 { out.push(.F32Mul)
+        } else if op == 0x95u8 { out.push(.F32Div)
+        } else if op == 0x96u8 { out.push(.F32Min)
+        } else if op == 0x97u8 { out.push(.F32Max)
+        } else if op == 0x98u8 { out.push(.F32Copysign)
+        } else if op == 0x99u8 { out.push(.F64Abs)
+        } else if op == 0x9Au8 { out.push(.F64Neg)
+        } else if op == 0x9Bu8 { out.push(.F64Ceil)
+        } else if op == 0x9Cu8 { out.push(.F64Floor)
+        } else if op == 0x9Du8 { out.push(.F64Trunc)
+        } else if op == 0x9Eu8 { out.push(.F64Nearest)
+        } else if op == 0x9Fu8 { out.push(.F64Sqrt)
+        } else if op == 0xA0u8 { out.push(.F64Add)
+        } else if op == 0xA1u8 { out.push(.F64Sub)
+        } else if op == 0xA2u8 { out.push(.F64Mul)
+        } else if op == 0xA3u8 { out.push(.F64Div)
+        } else if op == 0xA4u8 { out.push(.F64Min)
+        } else if op == 0xA5u8 { out.push(.F64Max)
+        } else if op == 0xA6u8 { out.push(.F64Copysign)
+        } else if op == 0xA7u8 { out.push(.I32WrapI64)
+        } else if op == 0xA8u8 { out.push(.I32TruncF32S)
+        } else if op == 0xA9u8 { out.push(.I32TruncF32U)
+        } else if op == 0xAAu8 { out.push(.I32TruncF64S)
+        } else if op == 0xABu8 { out.push(.I32TruncF64U)
+        } else if op == 0xACu8 { out.push(.I64ExtendI32S)
+        } else if op == 0xADu8 { out.push(.I64ExtendI32U)
+        } else if op == 0xAEu8 { out.push(.I64TruncF32S)
+        } else if op == 0xAFu8 { out.push(.I64TruncF32U)
+        } else if op == 0xB0u8 { out.push(.I64TruncF64S)
+        } else if op == 0xB1u8 { out.push(.I64TruncF64U)
+        } else if op == 0xB2u8 { out.push(.F32ConvertI32S)
+        } else if op == 0xB3u8 { out.push(.F32ConvertI32U)
+        } else if op == 0xB4u8 { out.push(.F32ConvertI64S)
+        } else if op == 0xB5u8 { out.push(.F32ConvertI64U)
+        } else if op == 0xB6u8 { out.push(.F32DemoteF64)
+        } else if op == 0xB7u8 { out.push(.F64ConvertI32S)
+        } else if op == 0xB8u8 { out.push(.F64ConvertI32U)
+        } else if op == 0xB9u8 { out.push(.F64ConvertI64S)
+        } else if op == 0xBAu8 { out.push(.F64ConvertI64U)
+        } else if op == 0xBBu8 { out.push(.F64PromoteF32)
+        } else if op == 0xBCu8 { out.push(.I32ReinterpretF32)
+        } else if op == 0xBDu8 { out.push(.I64ReinterpretF64)
+        } else if op == 0xBEu8 { out.push(.F32ReinterpretI32)
+        } else if op == 0xBFu8 { out.push(.F64ReinterpretI64)
+        } else {
+            fail wasm_err("unsupported wasm opcode: $op")
+        }
+    }
+}
+
+/// Parses a WebAssembly 1.0 binary module and validates basic structural invariants.
+pub fn parse_module(bytes: [u8]) -> Module fails { WasmError } {
+    if bytes.len < 8u64 {
+        fail wasm_err("wasm binary too short (need 8-byte header)")
+    }
+    if bytes[0u64] != 0x00u8 || bytes[1u64] != 0x61u8 || bytes[2u64] != 0x73u8 || bytes[3u64] != 0x6Du8 {
+        fail wasm_err("invalid wasm magic header")
+    }
+    if bytes[4u64] != 0x01u8 || bytes[5u64] != 0x00u8 || bytes[6u64] != 0x00u8 || bytes[7u64] != 0x00u8 {
+        fail wasm_err("unsupported wasm binary version")
+    }
+
+    let r = reader_new(bytes)
+    r.pos = 8u64
+    let m = empty_module()
+    let prev_sec = 0u8
+
+    while r.pos < r.end {
+        let sec_id = read_u8(mut r)?
+        let sec_size = read_u32_leb(mut r)?.to_u64()
+        if r.end - r.pos < sec_size {
+            fail wasm_err("wasm section truncated")
+        }
+        let sec_end = r.pos + sec_size
+        let saved_end = r.end
+        r.end = sec_end
+
+        if sec_id != 0u8 {
+            if sec_id <= prev_sec {
+                fail wasm_err("wasm sections out of order or duplicated: $sec_id")
+            }
+            prev_sec = sec_id
+        }
+
+        if sec_id == 0u8 {
+            // Custom section: skip payload
+            r.pos = sec_end
+        } else if sec_id == 1u8 {
+            let count = read_u32_leb(mut r)?.to_u64()
+            let i = 0u64
+            while i < count {
+                let tag = read_u8(mut r)?
+                if tag != 0x60u8 {
+                    fail wasm_err("expected function type tag 0x60")
+                }
+                let p_count = read_u32_leb(mut r)?.to_u64()
+                let params: Vec<ValType> = []
+                let j = 0u64
+                while j < p_count {
+                    params.push(read_val_type(mut r)?)
+                    j = j + 1u64
+                }
+                let r_count = read_u32_leb(mut r)?.to_u64()
+                let results: Vec<ValType> = []
+                let k = 0u64
+                while k < r_count {
+                    results.push(read_val_type(mut r)?)
+                    k = k + 1u64
+                }
+                m.types.push(FuncType { params: move params, results: move results })
+                i = i + 1u64
+            }
+        } else if sec_id == 2u8 {
+            let count = read_u32_leb(mut r)?.to_u64()
+            let i = 0u64
+            while i < count {
+                let mod_name = read_name(mut r)?
+                let field_name = read_name(mut r)?
+                let kind = read_u8(mut r)?
+                let desc = if kind == 0x00u8 {
+                    ImportDesc.Func(read_u32_leb(mut r)?)
+                } else if kind == 0x01u8 {
+                    ImportDesc.Table(read_table_type(mut r)?)
+                } else if kind == 0x02u8 {
+                    ImportDesc.Memory(read_mem_type(mut r)?)
+                } else if kind == 0x03u8 {
+                    ImportDesc.Global(read_global_type(mut r)?)
+                } else {
+                    fail wasm_err("invalid import kind: $kind")
+                }
+                m.imports.push(Import { module: move mod_name, name: move field_name, desc: move desc })
+                i = i + 1u64
+            }
+        } else if sec_id == 3u8 {
+            let count = read_u32_leb(mut r)?.to_u64()
+            let i = 0u64
+            while i < count {
+                m.func_types.push(read_u32_leb(mut r)?)
+                i = i + 1u64
+            }
+        } else if sec_id == 4u8 {
+            let count = read_u32_leb(mut r)?.to_u64()
+            let i = 0u64
+            while i < count {
+                m.tables.push(read_table_type(mut r)?)
+                i = i + 1u64
+            }
+        } else if sec_id == 5u8 {
+            let count = read_u32_leb(mut r)?.to_u64()
+            let i = 0u64
+            while i < count {
+                m.memories.push(read_mem_type(mut r)?)
+                i = i + 1u64
+            }
+        } else if sec_id == 6u8 {
+            let count = read_u32_leb(mut r)?.to_u64()
+            let i = 0u64
+            while i < count {
+                let gt = read_global_type(mut r)?
+                let init = decode_expr(mut r)?
+                m.globals.push(GlobalDef { global_type: gt, init: move init })
+                i = i + 1u64
+            }
+        } else if sec_id == 7u8 {
+            let count = read_u32_leb(mut r)?.to_u64()
+            let i = 0u64
+            while i < count {
+                let name = read_name(mut r)?
+                let kind_b = read_u8(mut r)?
+                let kind = if kind_b == 0x00u8 {
+                    ExportKind.Func
+                } else if kind_b == 0x01u8 {
+                    ExportKind.Table
+                } else if kind_b == 0x02u8 {
+                    ExportKind.Memory
+                } else if kind_b == 0x03u8 {
+                    ExportKind.Global
+                } else {
+                    fail wasm_err("invalid export kind: $kind_b")
+                }
+                let idx = read_u32_leb(mut r)?
+                m.exports.push(Export { name: move name, kind, index: idx })
+                i = i + 1u64
+            }
+        } else if sec_id == 8u8 {
+            m.start = .Some(read_u32_leb(mut r)?)
+        } else if sec_id == 9u8 {
+            let count = read_u32_leb(mut r)?.to_u64()
+            let i = 0u64
+            while i < count {
+                let table_idx = read_u32_leb(mut r)?
+                let offset = decode_expr(mut r)?
+                let n = read_u32_leb(mut r)?.to_u64()
+                let fn_idxs: Vec<u32> = []
+                let j = 0u64
+                while j < n {
+                    fn_idxs.push(read_u32_leb(mut r)?)
+                    j = j + 1u64
+                }
+                m.elements.push(ElemSegment { table_idx, offset: move offset, func_indices: move fn_idxs })
+                i = i + 1u64
+            }
+        } else if sec_id == 10u8 {
+            let count = read_u32_leb(mut r)?.to_u64()
+            let i = 0u64
+            while i < count {
+                let body_size = read_u32_leb(mut r)?.to_u64()
+                if r.end - r.pos < body_size {
+                    fail wasm_err("wasm function body truncated")
+                }
+                let body_end = r.pos + body_size
+                let sec_saved_end = r.end
+                r.end = body_end
+                let decl_count = read_u32_leb(mut r)?.to_u64()
+                let locals: Vec<LocalDecl> = []
+                let j = 0u64
+                while j < decl_count {
+                    let c = read_u32_leb(mut r)?
+                    let vt = read_val_type(mut r)?
+                    locals.push(LocalDecl { count: c, val_type: vt })
+                    j = j + 1u64
+                }
+                let body = decode_expr(mut r)?
+                if r.pos != body_end {
+                    fail wasm_err("wasm function body has trailing bytes")
+                }
+                r.end = sec_saved_end
+                m.codes.push(FuncBody { locals: move locals, body: move body })
+                i = i + 1u64
+            }
+        } else if sec_id == 11u8 {
+            let count = read_u32_leb(mut r)?.to_u64()
+            let i = 0u64
+            while i < count {
+                let mem_idx = read_u32_leb(mut r)?
+                let offset = decode_expr(mut r)?
+                let len = read_u32_leb(mut r)?.to_u64()
+                let data = read_bytes(mut r, len)?
+                m.data.push(DataSegment { mem_idx, offset: move offset, data: move data })
+                i = i + 1u64
+            }
+        } else {
+            fail wasm_err("invalid wasm section id: $sec_id")
+        }
+
+        if r.pos != sec_end {
+            fail wasm_err("wasm section size mismatch for section $sec_id")
+        }
+        r.end = saved_end
+    }
+
+    validate_module(m)?
+    m
+}
+
+pub fn i32_to_u32_bits(x: i32) -> u32 {
+    if x >= 0i32 {
+        x.to_u32()
+    } else {
+        // Two's complement: (-x) as u32 negated via wrapping_sub from 0.
+        let mag = if x == -2147483648i32 {
+            2147483648u32
+        } else {
+            (0i32 - x).to_u32()
+        }
+        std.u32.wrapping_sub(0u32, mag)
+    }
+}
+
+pub fn u32_to_i32_bits(x: u32) -> i32 {
+    if x <= 2147483647u32 {
+        x.to_i32()
+    } else if x == 2147483648u32 {
+        -2147483648i32
+    } else {
+        let mag = std.u32.wrapping_sub(0u32, x)
+        0i32 - mag.to_i32()
+    }
+}
+
+pub fn i64_to_u64_bits(x: i64) -> u64 {
+    if x >= 0i64 {
+        x.to_u64()
+    } else {
+        let mag = if x == -9223372036854775808i64 {
+            9223372036854775808u64
+        } else {
+            (0i64 - x).to_u64()
+        }
+        std.u64.wrapping_sub(0u64, mag)
+    }
+}
+
+pub fn u64_to_i64_bits(x: u64) -> i64 {
+    if x <= 9223372036854775807u64 {
+        x.to_i64()
+    } else if x == 9223372036854775808u64 {
+        -9223372036854775808i64
+    } else {
+        let mag = std.u64.wrapping_sub(0u64, x)
+        0i64 - mag.to_i64()
+    }
+}

@@ -1,0 +1,703 @@
+/// Unit tests for libwasm (WebAssembly 1.0 decoder, validator, interpreter, and WASI).
+namespace libwasm;
+
+fn push_u32_leb(mut out: Vec<u8>, val: u32) {
+    let v = val
+    loop {
+        let byte = (v & 0x7Fu32).to_u8()
+        v = v >> 7u32
+        if v == 0u32 {
+            out.push(byte)
+            return
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+fn push_i32_leb(mut out: Vec<u8>, val: i32) {
+    let v = val
+    loop {
+        let byte = (i32_to_u32_bits(v) & 0x7Fu32).to_u8()
+        v = v >> 7i32
+        let sign_bit = (byte & 0x40u8) != 0u8
+        if (v == 0i32 && !sign_bit) || (v == -1i32 && sign_bit) {
+            out.push(byte)
+            return
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+fn push_i64_leb(mut out: Vec<u8>, val: i64) {
+    let v = val
+    loop {
+        let byte = (i64_to_u64_bits(v) & 0x7Fu64).to_u8()
+        v = v >> 7i64
+        let sign_bit = (byte & 0x40u8) != 0u8
+        if (v == 0i64 && !sign_bit) || (v == -1i64 && sign_bit) {
+            out.push(byte)
+            return
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+fn push_f32_le(mut out: Vec<u8>, val: f32) {
+    let bits = std.f32.to_bits(val)
+    out.push((bits & 0xFFu32).to_u8())
+    out.push(((bits >> 8u32) & 0xFFu32).to_u8())
+    out.push(((bits >> 16u32) & 0xFFu32).to_u8())
+    out.push(((bits >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn push_f64_le(mut out: Vec<u8>, val: f64) {
+    let bits = std.f64.to_bits(val)
+    let i = 0u64
+    while i < 8u64 {
+        out.push(((bits >> (i * 8u64)) & 0xFFu64).to_u8())
+        i = i + 1u64
+    }
+}
+
+fn push_name(mut out: Vec<u8>, s: str) {
+    push_u32_leb(mut out, s.len().to_u32())
+    let i = 0u64
+    while i < s.len() {
+        out.push(s.byte(i))
+        i = i + 1u64
+    }
+}
+
+fn push_section(mut mod_bytes: Vec<u8>, sec_id: u8, payload: [u8]) {
+    mod_bytes.push(sec_id)
+    push_u32_leb(mut mod_bytes, payload.len.to_u32())
+    let i = 0u64
+    while i < payload.len {
+        mod_bytes.push(payload[i])
+        i = i + 1u64
+    }
+}
+
+fn wasm_header() -> Vec<u8> {
+    [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+}
+
+fn make_single_func_module(params: [u8], results: [u8], locals: [u8], body: [u8], export_name: str) -> Vec<u8> {
+    let m = wasm_header()
+    let t: Vec<u8> = []
+    push_u32_leb(mut t, 1u32)
+    t.push(0x60u8)
+    push_u32_leb(mut t, params.len.to_u32())
+    for p in params { t.push(p) }
+    push_u32_leb(mut t, results.len.to_u32())
+    for r in results { t.push(r) }
+    push_section(mut m, 1u8, t.view_of())
+
+    let f: Vec<u8> = [1u8, 0u8]
+    push_section(mut m, 3u8, f.view_of())
+
+    let ex: Vec<u8> = []
+    push_u32_leb(mut ex, 1u32)
+    push_name(mut ex, export_name)
+    ex.push(0x00u8)
+    ex.push(0x00u8)
+    push_section(mut m, 7u8, ex.view_of())
+
+    let fn_body: Vec<u8> = []
+    for l in locals { fn_body.push(l) }
+    for b in body { fn_body.push(b) }
+    fn_body.push(0x0Bu8)
+    let c: Vec<u8> = []
+    push_u32_leb(mut c, 1u32)
+    push_u32_leb(mut c, fn_body.len().to_u32())
+    for b in fn_body { c.push(b) }
+    push_section(mut m, 10u8, c.view_of())
+    m
+}
+
+fn expect_i32(res: [WasmVal], want: i32) {
+    assert res.len == 1u64
+    match res[0u64] {
+        .I32(v) => assert v == want,
+        _ => assert false,
+    }
+}
+
+fn expect_i64(res: [WasmVal], want: i64) {
+    assert res.len == 1u64
+    match res[0u64] {
+        .I64(v) => assert v == want,
+        _ => assert false,
+    }
+}
+
+fn expect_f32_close(res: [WasmVal], want: f32) {
+    assert res.len == 1u64
+    match res[0u64] {
+        .F32(v) => assert std.f32.abs(v - want) < 0.001f32,
+        _ => assert false,
+    }
+}
+
+fn expect_f64_close(res: [WasmVal], want: f64) {
+    assert res.len == 1u64
+    match res[0u64] {
+        .F64(v) => assert std.f64.abs(v - want) < 0.000001f64,
+        _ => assert false,
+    }
+}
+
+fn run_ok(bytes: [u8], name: str, args: [WasmVal]) -> Vec<WasmVal> {
+    let r: Result<Vec<WasmVal>, str> = try {
+        Result.Ok(run_module_export(bytes, name, args)?)
+    } catch {
+        WasmError { msg } => Result.Err(msg),
+    }
+    match move r {
+        .Ok(v) => v,
+        .Err(_m) => {
+            assert false
+            []
+        },
+    }
+}
+
+fn run_fails(bytes: [u8], name: str, args: [WasmVal]) -> bool {
+    let r: Result<Vec<WasmVal>, str> = try {
+        Result.Ok(run_module_export(bytes, name, args)?)
+    } catch {
+        WasmError { msg } => Result.Err(msg),
+    }
+    match r {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+fn parse_fails(bytes: [u8]) -> bool {
+    let r: Result<u64, str> = try {
+        let m = parse_module(bytes)?
+        Result.Ok(m.types.len())
+    } catch {
+        WasmError { msg } => Result.Err(msg),
+    }
+    match r {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+test "parse minimal empty wasm module" {
+    let m = wasm_header()
+    let r: Result<u64, str> = try {
+        let parsed = parse_module(m.view_of())?
+        Result.Ok(parsed.types.len())
+    } catch {
+        WasmError { msg } => Result.Err(msg),
+    }
+    assert r == .Ok(0u64)
+}
+
+test "reject invalid magic header and version" {
+    assert parse_fails([0x00u8, 0x61u8, 0x73u8])
+    assert parse_fails([0x01u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8])
+    assert parse_fails([0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x02u8, 0x00u8, 0x00u8, 0x00u8])
+}
+
+test "reject truncated section and out of order sections" {
+    assert parse_fails([0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x10u8, 0x00u8])
+    let m = wasm_header()
+    push_section(mut m, 3u8, [0u8])
+    push_section(mut m, 1u8, [0u8])
+    assert parse_fails(m.view_of())
+}
+
+test "reject custom section skipped cleanly" {
+    let m = wasm_header()
+    let cust: Vec<u8> = []
+    push_name(mut cust, "name")
+    cust.push(0x42u8)
+    push_section(mut m, 0u8, cust.view_of())
+    assert !parse_fails(m.view_of())
+}
+
+test "i32 add sub mul" {
+    let add = make_single_func_module([0x7Fu8, 0x7Fu8], [0x7Fu8], [0u8], [0x20u8, 0u8, 0x20u8, 1u8, 0x6Au8], "add")
+    expect_i32(run_ok(add.view_of(), "add", [.I32(19i32), .I32(23i32)]).view_of(), 42i32)
+
+    let sub = make_single_func_module([0x7Fu8, 0x7Fu8], [0x7Fu8], [0u8], [0x20u8, 0u8, 0x20u8, 1u8, 0x6Bu8], "sub")
+    expect_i32(run_ok(sub.view_of(), "sub", [.I32(10i32), .I32(25i32)]).view_of(), -15i32)
+
+    let mul = make_single_func_module([0x7Fu8, 0x7Fu8], [0x7Fu8], [0u8], [0x20u8, 0u8, 0x20u8, 1u8, 0x6Cu8], "mul")
+    expect_i32(run_ok(mul.view_of(), "mul", [.I32(-7i32), .I32(6i32)]).view_of(), -42i32)
+}
+
+test "i32 div_s div_u rem_s rem_u and zero trap" {
+    let ds = make_single_func_module([0x7Fu8, 0x7Fu8], [0x7Fu8], [0u8], [0x20u8, 0u8, 0x20u8, 1u8, 0x6Du8], "f")
+    expect_i32(run_ok(ds.view_of(), "f", [.I32(-20i32), .I32(3i32)]).view_of(), -6i32)
+    assert run_fails(ds.view_of(), "f", [.I32(5i32), .I32(0i32)])
+
+    let du = make_single_func_module([0x7Fu8, 0x7Fu8], [0x7Fu8], [0u8], [0x20u8, 0u8, 0x20u8, 1u8, 0x6Eu8], "f")
+    expect_i32(run_ok(du.view_of(), "f", [.I32(-2i32), .I32(2i32)]).view_of(), 2147483647i32)
+
+    let rs = make_single_func_module([0x7Fu8, 0x7Fu8], [0x7Fu8], [0u8], [0x20u8, 0u8, 0x20u8, 1u8, 0x6Fu8], "f")
+    expect_i32(run_ok(rs.view_of(), "f", [.I32(-20i32), .I32(3i32)]).view_of(), -2i32)
+
+    let ru = make_single_func_module([0x7Fu8, 0x7Fu8], [0x7Fu8], [0u8], [0x20u8, 0u8, 0x20u8, 1u8, 0x70u8], "f")
+    expect_i32(run_ok(ru.view_of(), "f", [.I32(20i32), .I32(6i32)]).view_of(), 2i32)
+}
+
+test "i32 bitops clz ctz popcnt rotl rotr" {
+    let clz = make_single_func_module([0x7Fu8], [0x7Fu8], [0u8], [0x20u8, 0u8, 0x67u8], "f")
+    expect_i32(run_ok(clz.view_of(), "f", [.I32(1i32)]).view_of(), 31i32)
+
+    let ctz = make_single_func_module([0x7Fu8], [0x7Fu8], [0u8], [0x20u8, 0u8, 0x68u8], "f")
+    expect_i32(run_ok(ctz.view_of(), "f", [.I32(8i32)]).view_of(), 3i32)
+
+    let pop = make_single_func_module([0x7Fu8], [0x7Fu8], [0u8], [0x20u8, 0u8, 0x69u8], "f")
+    expect_i32(run_ok(pop.view_of(), "f", [.I32(0b1011011i32)]).view_of(), 5i32)
+
+    let rotl = make_single_func_module([0x7Fu8, 0x7Fu8], [0x7Fu8], [0u8], [0x20u8, 0u8, 0x20u8, 1u8, 0x77u8], "f")
+    expect_i32(run_ok(rotl.view_of(), "f", [.I32(1i32), .I32(4i32)]).view_of(), 16i32)
+
+    let rotr = make_single_func_module([0x7Fu8, 0x7Fu8], [0x7Fu8], [0u8], [0x20u8, 0u8, 0x20u8, 1u8, 0x78u8], "f")
+    expect_i32(run_ok(rotr.view_of(), "f", [.I32(16i32), .I32(4i32)]).view_of(), 1i32)
+}
+
+test "i32 comparisons signed vs unsigned" {
+    let lts = make_single_func_module([0x7Fu8, 0x7Fu8], [0x7Fu8], [0u8], [0x20u8, 0u8, 0x20u8, 1u8, 0x48u8], "f")
+    expect_i32(run_ok(lts.view_of(), "f", [.I32(-1i32), .I32(1i32)]).view_of(), 1i32)
+
+    let ltu = make_single_func_module([0x7Fu8, 0x7Fu8], [0x7Fu8], [0u8], [0x20u8, 0u8, 0x20u8, 1u8, 0x49u8], "f")
+    expect_i32(run_ok(ltu.view_of(), "f", [.I32(-1i32), .I32(1i32)]).view_of(), 0i32)
+
+    let eqz = make_single_func_module([0x7Fu8], [0x7Fu8], [0u8], [0x20u8, 0u8, 0x45u8], "f")
+    expect_i32(run_ok(eqz.view_of(), "f", [.I32(0i32)]).view_of(), 1i32)
+    expect_i32(run_ok(eqz.view_of(), "f", [.I32(5i32)]).view_of(), 0i32)
+}
+
+test "i64 arithmetic comparisons and wrap extend" {
+    let add = make_single_func_module([0x7Eu8, 0x7Eu8], [0x7Eu8], [0u8], [0x20u8, 0u8, 0x20u8, 1u8, 0x7Cu8], "f")
+    expect_i64(run_ok(add.view_of(), "f", [.I64(1000000000000i64), .I64(234567890123i64)]).view_of(), 1234567890123i64)
+
+    let body: Vec<u8> = [0x42u8]
+    push_i64_leb(mut body, 0x1_0000_002Au64.to_i64())
+    body.push(0xA7u8) // i32.wrap_i64
+    let wrap = make_single_func_module([], [0x7Fu8], [0u8], body.view_of(), "f")
+    expect_i32(run_ok(wrap.view_of(), "f", []).view_of(), 42i32)
+
+    let ext_u = make_single_func_module([0x7Fu8], [0x7Eu8], [0u8], [0x20u8, 0u8, 0xADu8], "f")
+    expect_i64(run_ok(ext_u.view_of(), "f", [.I32(-1i32)]).view_of(), 4294967295i64)
+}
+
+test "f32 and f64 arithmetic sqrt floor ceil min max" {
+    let b32: Vec<u8> = [0x43u8]
+    push_f32_le(mut b32, 9.0f32)
+    b32.push(0x91u8) // f32.sqrt
+    let sqrt32 = make_single_func_module([], [0x7Du8], [0u8], b32.view_of(), "f")
+    expect_f32_close(run_ok(sqrt32.view_of(), "f", []).view_of(), 3.0f32)
+
+    let b64: Vec<u8> = [0x44u8]
+    push_f64_le(mut b64, 2.5f64)
+    b64.push(0x44u8)
+    push_f64_le(mut b64, 1.5f64)
+    b64.push(0xA2u8) // f64.mul
+    let mul64 = make_single_func_module([], [0x7Cu8], [0u8], b64.view_of(), "f")
+    expect_f64_close(run_ok(mul64.view_of(), "f", []).view_of(), 3.75f64)
+
+    let fl = make_single_func_module([0x7Cu8], [0x7Cu8], [0u8], [0x20u8, 0u8, 0x9Cu8], "f")
+    expect_f64_close(run_ok(fl.view_of(), "f", [.F64(3.9f64)]).view_of(), 3.0f64)
+
+    let cl = make_single_func_module([0x7Cu8], [0x7Cu8], [0u8], [0x20u8, 0u8, 0x9Bu8], "f")
+    expect_f64_close(run_ok(cl.view_of(), "f", [.F64(3.1f64)]).view_of(), 4.0f64)
+
+    let mn = make_single_func_module([0x7Cu8, 0x7Cu8], [0x7Cu8], [0u8], [0x20u8, 0u8, 0x20u8, 1u8, 0xA4u8], "f")
+    expect_f64_close(run_ok(mn.view_of(), "f", [.F64(5.0f64), .F64(-2.0f64)]).view_of(), -2.0f64)
+
+    let mx = make_single_func_module([0x7Cu8, 0x7Cu8], [0x7Cu8], [0u8], [0x20u8, 0u8, 0x20u8, 1u8, 0xA5u8], "f")
+    expect_f64_close(run_ok(mx.view_of(), "f", [.F64(5.0f64), .F64(-2.0f64)]).view_of(), 5.0f64)
+}
+
+test "f32 f64 reinterpret and convert" {
+    let re = make_single_func_module([0x7Du8], [0x7Du8], [0u8], [0x20u8, 0u8, 0xBCu8, 0xBEu8], "f")
+    expect_f32_close(run_ok(re.view_of(), "f", [.F32(12.345f32)]).view_of(), 12.345f32)
+
+    let cv = make_single_func_module([0x7Fu8], [0x7Cu8], [0u8], [0x20u8, 0u8, 0xB7u8], "f")
+    expect_f64_close(run_ok(cv.view_of(), "f", [.I32(42i32)]).view_of(), 42.0f64)
+
+    let tr = make_single_func_module([0x7Cu8], [0x7Fu8], [0u8], [0x20u8, 0u8, 0xAAu8], "f")
+    expect_i32(run_ok(tr.view_of(), "f", [.F64(-42.9f64)]).view_of(), -42i32)
+}
+
+test "if else and select parametric ops" {
+    // abs(x): if (x < 0) 0 - x else x
+    let body: Vec<u8> = [
+        0x20u8, 0u8, 0x41u8, 0u8, 0x48u8,
+        0x04u8, 0x7Fu8,
+        0x41u8, 0u8, 0x20u8, 0u8, 0x6Bu8,
+        0x05u8,
+        0x20u8, 0u8,
+        0x0Bu8,
+    ]
+    let m = make_single_func_module([0x7Fu8], [0x7Fu8], [0u8], body.view_of(), "abs")
+    expect_i32(run_ok(m.view_of(), "abs", [.I32(-99i32)]).view_of(), 99i32)
+    expect_i32(run_ok(m.view_of(), "abs", [.I32(17i32)]).view_of(), 17i32)
+
+    let sel = make_single_func_module([0x7Fu8, 0x7Fu8, 0x7Fu8], [0x7Fu8], [0u8], [0x20u8, 0u8, 0x20u8, 1u8, 0x20u8, 2u8, 0x1Bu8], "sel")
+    expect_i32(run_ok(sel.view_of(), "sel", [.I32(10i32), .I32(20i32), .I32(1i32)]).view_of(), 10i32)
+    expect_i32(run_ok(sel.view_of(), "sel", [.I32(10i32), .I32(20i32), .I32(0i32)]).view_of(), 20i32)
+}
+
+test "iterative loop factorial" {
+    // (func (param $n i32) (result i32) (local $acc i32) ...)
+    let body: Vec<u8> = [
+        0x41u8, 1u8, 0x21u8, 1u8, // acc = 1
+        0x02u8, 0x40u8,           // block
+        0x03u8, 0x40u8,           // loop
+        0x20u8, 0u8, 0x41u8, 1u8, 0x4Cu8, // n <= 1
+        0x0Du8, 1u8,              // br_if 1 (break block)
+        0x20u8, 1u8, 0x20u8, 0u8, 0x6Cu8, 0x21u8, 1u8, // acc = acc * n
+        0x20u8, 0u8, 0x41u8, 1u8, 0x6Bu8, 0x21u8, 0u8, // n = n - 1
+        0x0Cu8, 0u8,              // br 0 (continue loop)
+        0x0Bu8,                   // end loop
+        0x0Bu8,                   // end block
+        0x20u8, 1u8,              // local.get acc
+    ]
+    let m = make_single_func_module([0x7Fu8], [0x7Fu8], [1u8, 1u8, 0x7Fu8], body.view_of(), "fact")
+    expect_i32(run_ok(m.view_of(), "fact", [.I32(0i32)]).view_of(), 1i32)
+    expect_i32(run_ok(m.view_of(), "fact", [.I32(5i32)]).view_of(), 120i32)
+    expect_i32(run_ok(m.view_of(), "fact", [.I32(10i32)]).view_of(), 3628800i32)
+}
+
+test "recursive fibonacci" {
+    // fib(n): if n < 2 { return n } else { fib(n-1) + fib(n-2) }
+    let body: Vec<u8> = [
+        0x20u8, 0u8, 0x41u8, 2u8, 0x48u8,
+        0x04u8, 0x7Fu8,
+        0x20u8, 0u8,
+        0x05u8,
+        0x20u8, 0u8, 0x41u8, 1u8, 0x6Bu8, 0x10u8, 0u8,
+        0x20u8, 0u8, 0x41u8, 2u8, 0x6Bu8, 0x10u8, 0u8,
+        0x6Au8,
+        0x0Bu8,
+    ]
+    let m = make_single_func_module([0x7Fu8], [0x7Fu8], [0u8], body.view_of(), "fib")
+    expect_i32(run_ok(m.view_of(), "fib", [.I32(0i32)]).view_of(), 0i32)
+    expect_i32(run_ok(m.view_of(), "fib", [.I32(1i32)]).view_of(), 1i32)
+    expect_i32(run_ok(m.view_of(), "fib", [.I32(10i32)]).view_of(), 55i32)
+    expect_i32(run_ok(m.view_of(), "fib", [.I32(12i32)]).view_of(), 144i32)
+}
+
+test "br and br_if with block result values" {
+    // block (result i32) { i32.const 77; local.get 0; br_if 0; drop; i32.const 88 }
+    let b2: Vec<u8> = [0x02u8, 0x7Fu8, 0x41u8]
+    push_i32_leb(mut b2, 77i32)
+    b2.push(0x20u8)
+    b2.push(0u8)
+    b2.push(0x0Du8)
+    b2.push(0u8)
+    b2.push(0x1Au8)
+    b2.push(0x41u8)
+    push_i32_leb(mut b2, 88i32)
+    b2.push(0x0Bu8)
+    let m = make_single_func_module([0x7Fu8], [0x7Fu8], [0u8], b2.view_of(), "f")
+    expect_i32(run_ok(m.view_of(), "f", [.I32(1i32)]).view_of(), 77i32)
+    expect_i32(run_ok(m.view_of(), "f", [.I32(0i32)]).view_of(), 88i32)
+}
+
+test "br_table dispatch" {
+    // 0 -> 10, 1 -> 20, 2 -> 30, default -> 99
+    let b: Vec<u8> = [
+        0x02u8, 0x40u8, // outer 3
+        0x02u8, 0x40u8, // 2
+        0x02u8, 0x40u8, // 1
+        0x02u8, 0x40u8, // 0
+        0x20u8, 0u8,
+        0x0Eu8, 3u8, 0u8, 1u8, 2u8, 3u8,
+        0x0Bu8,
+        0x41u8, 10u8, 0x0Fu8,
+        0x0Bu8,
+        0x41u8, 20u8, 0x0Fu8,
+        0x0Bu8,
+        0x41u8, 30u8, 0x0Fu8,
+        0x0Bu8,
+        0x41u8,
+    ]
+    push_i32_leb(mut b, 99i32)
+    let m = make_single_func_module([0x7Fu8], [0x7Fu8], [0u8], b.view_of(), "sw")
+    expect_i32(run_ok(m.view_of(), "sw", [.I32(0i32)]).view_of(), 10i32)
+    expect_i32(run_ok(m.view_of(), "sw", [.I32(1i32)]).view_of(), 20i32)
+    expect_i32(run_ok(m.view_of(), "sw", [.I32(2i32)]).view_of(), 30i32)
+    expect_i32(run_ok(m.view_of(), "sw", [.I32(7i32)]).view_of(), 99i32)
+}
+
+test "linear memory load store and out of bounds trap" {
+    let m = wasm_header()
+    let t: Vec<u8> = [1u8, 0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8]
+    push_section(mut m, 1u8, t.view_of())
+    push_section(mut m, 3u8, [1u8, 0u8])
+    // memory min=1 max=2
+    push_section(mut m, 5u8, [1u8, 1u8, 1u8, 2u8])
+    let ex: Vec<u8> = [1u8]
+    push_name(mut ex, "rw")
+    ex.push(0x00u8)
+    ex.push(0x00u8)
+    push_section(mut m, 7u8, ex.view_of())
+    // store value at addr, then load it back
+    let fn_b: Vec<u8> = [
+        0u8,
+        0x20u8, 0u8,
+        0x20u8, 1u8,
+        0x36u8, 2u8, 0u8, // i32.store
+        0x20u8, 0u8,
+        0x28u8, 2u8, 0u8, // i32.load
+        0x0Bu8,
+    ]
+    let c: Vec<u8> = [1u8]
+    push_u32_leb(mut c, fn_b.len().to_u32())
+    for x in fn_b { c.push(x) }
+    push_section(mut m, 10u8, c.view_of())
+
+    expect_i32(run_ok(m.view_of(), "rw", [.I32(16i32), .I32(123456i32)]).view_of(), 123456i32)
+    assert run_fails(m.view_of(), "rw", [.I32(65534i32), .I32(1i32)])
+}
+
+test "memory.size and memory.grow with max limit" {
+    let m = wasm_header()
+    push_section(mut m, 1u8, [1u8, 0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8])
+    push_section(mut m, 3u8, [1u8, 0u8])
+    push_section(mut m, 5u8, [1u8, 1u8, 1u8, 3u8])
+    let ex: Vec<u8> = [1u8]
+    push_name(mut ex, "grow")
+    ex.push(0x00u8)
+    ex.push(0x00u8)
+    push_section(mut m, 7u8, ex.view_of())
+    let fn_b: Vec<u8> = [
+        0u8,
+        0x20u8, 0u8,
+        0x40u8, 0u8,       // memory.grow
+        0x41u8, 0u8, 0x4Eu8, // >= 0 (grow succeeded)
+        0x04u8, 0x7Fu8,
+        0x3Fu8, 0u8,       // memory.size
+        0x05u8,
+        0x41u8, 0x7Fu8, // -1
+        0x0Bu8,
+        0x0Bu8,
+    ]
+    let c: Vec<u8> = [1u8]
+    push_u32_leb(mut c, fn_b.len().to_u32())
+    for x in fn_b { c.push(x) }
+    push_section(mut m, 10u8, c.view_of())
+
+    expect_i32(run_ok(m.view_of(), "grow", [.I32(2i32)]).view_of(), 3i32)
+    expect_i32(run_ok(m.view_of(), "grow", [.I32(5i32)]).view_of(), -1i32)
+}
+
+test "globals mutable and immutable" {
+    let m = wasm_header()
+    push_section(mut m, 1u8, [1u8, 0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8])
+    push_section(mut m, 3u8, [1u8, 0u8])
+    // global 0: mut i32 = 10
+    push_section(mut m, 6u8, [1u8, 0x7Fu8, 1u8, 0x41u8, 10u8, 0x0Bu8])
+    let ex: Vec<u8> = [1u8]
+    push_name(mut ex, "inc")
+    ex.push(0x00u8)
+    ex.push(0x00u8)
+    push_section(mut m, 7u8, ex.view_of())
+    let fn_b: Vec<u8> = [
+        0u8,
+        0x23u8, 0u8,
+        0x20u8, 0u8,
+        0x6Au8,
+        0x24u8, 0u8,
+        0x23u8, 0u8,
+        0x0Bu8,
+    ]
+    let c: Vec<u8> = [1u8]
+    push_u32_leb(mut c, fn_b.len().to_u32())
+    for x in fn_b { c.push(x) }
+    push_section(mut m, 10u8, c.view_of())
+
+    expect_i32(run_ok(m.view_of(), "inc", [.I32(5i32)]).view_of(), 15i32)
+}
+
+test "immutable global set rejected by validator" {
+    let m = wasm_header()
+    push_section(mut m, 1u8, [1u8, 0x60u8, 0u8, 0u8])
+    push_section(mut m, 3u8, [1u8, 0u8])
+    push_section(mut m, 6u8, [1u8, 0x7Fu8, 0u8, 0x41u8, 1u8, 0x0Bu8])
+    let fn_b: Vec<u8> = [0u8, 0x41u8, 2u8, 0x24u8, 0u8, 0x0Bu8]
+    let c: Vec<u8> = [1u8]
+    push_u32_leb(mut c, fn_b.len().to_u32())
+    for x in fn_b { c.push(x) }
+    push_section(mut m, 10u8, c.view_of())
+    assert parse_fails(m.view_of())
+}
+
+test "call_indirect with table and element segment" {
+    let m = wasm_header()
+    // type 0: (i32) -> i32; type 1: (i32, i32) -> i32
+    push_section(mut m, 1u8, [
+        2u8,
+        0x60u8, 1u8, 0x7Fu8, 1u8, 0x7Fu8,
+        0x60u8, 2u8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8,
+    ])
+    // func 0: double (type 0), func 1: triple (type 0), func 2: dispatch (type 1)
+    push_section(mut m, 3u8, [3u8, 0u8, 0u8, 1u8])
+    // table: funcref min=2
+    push_section(mut m, 4u8, [1u8, 0x70u8, 0u8, 2u8])
+    let ex: Vec<u8> = [1u8]
+    push_name(mut ex, "call_idx")
+    ex.push(0x00u8)
+    ex.push(2u8)
+    push_section(mut m, 7u8, ex.view_of())
+    // elem: table 0, offset 0, [func 0, func 1]
+    push_section(mut m, 9u8, [1u8, 0u8, 0x41u8, 0u8, 0x0Bu8, 2u8, 0u8, 1u8])
+    let f0: Vec<u8> = [0u8, 0x20u8, 0u8, 0x41u8, 2u8, 0x6Cu8, 0x0Bu8]
+    let f1: Vec<u8> = [0u8, 0x20u8, 0u8, 0x41u8, 3u8, 0x6Cu8, 0x0Bu8]
+    let f2: Vec<u8> = [0u8, 0x20u8, 1u8, 0x20u8, 0u8, 0x11u8, 0u8, 0u8, 0x0Bu8]
+    let c: Vec<u8> = [3u8]
+    push_u32_leb(mut c, f0.len().to_u32())
+    for x in f0 { c.push(x) }
+    push_u32_leb(mut c, f1.len().to_u32())
+    for x in f1 { c.push(x) }
+    push_u32_leb(mut c, f2.len().to_u32())
+    for x in f2 { c.push(x) }
+    push_section(mut m, 10u8, c.view_of())
+
+    expect_i32(run_ok(m.view_of(), "call_idx", [.I32(0i32), .I32(7i32)]).view_of(), 14i32)
+    expect_i32(run_ok(m.view_of(), "call_idx", [.I32(1i32), .I32(7i32)]).view_of(), 21i32)
+    assert run_fails(m.view_of(), "call_idx", [.I32(2i32), .I32(7i32)])
+}
+
+test "data segment and WASI fd_write stdout capture" {
+    let m = wasm_header()
+    // type 0: (i32, i32, i32, i32) -> i32 (fd_write)
+    // type 1: () -> i32 (_start)
+    push_section(mut m, 1u8, [
+        2u8,
+        0x60u8, 4u8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 0x7Fu8, 1u8, 0x7Fu8,
+        0x60u8, 0u8, 1u8, 0x7Fu8,
+    ])
+    // import wasi_snapshot_preview1.fd_write -> func 0
+    let imp: Vec<u8> = [1u8]
+    push_name(mut imp, "wasi_snapshot_preview1")
+    push_name(mut imp, "fd_write")
+    imp.push(0x00u8)
+    imp.push(0u8)
+    push_section(mut m, 2u8, imp.view_of())
+    // func 1: type 1
+    push_section(mut m, 3u8, [1u8, 1u8])
+    // memory min=1
+    push_section(mut m, 5u8, [1u8, 0u8, 1u8])
+    // export "_start" -> func 1
+    let ex: Vec<u8> = [1u8]
+    push_name(mut ex, "_start")
+    ex.push(0x00u8)
+    ex.push(1u8)
+    push_section(mut m, 7u8, ex.view_of())
+    // _start: iov at 0 = {ptr: 16, len: 12}; call fd_write(1, 0, 1, 8); load nwritten at 8
+    let fn_b: Vec<u8> = [
+        0u8,
+        0x41u8, 0u8, 0x41u8, 16u8, 0x36u8, 2u8, 0u8,
+        0x41u8, 4u8, 0x41u8, 12u8, 0x36u8, 2u8, 0u8,
+        0x41u8, 1u8,
+        0x41u8, 0u8,
+        0x41u8, 1u8,
+        0x41u8, 8u8,
+        0x10u8, 0u8,
+        0x1Au8, // drop errno
+        0x41u8, 8u8, 0x28u8, 2u8, 0u8,
+        0x0Bu8,
+    ]
+    let c: Vec<u8> = [1u8]
+    push_u32_leb(mut c, fn_b.len().to_u32())
+    for x in fn_b { c.push(x) }
+    push_section(mut m, 10u8, c.view_of())
+    // data at offset 16: "Hello, Wasm!"
+    let d: Vec<u8> = [1u8, 0u8, 0x41u8, 16u8, 0x0Bu8]
+    let msg = "Hello, Wasm!"
+    push_u32_leb(mut d, msg.len().to_u32())
+    let i = 0u64
+    while i < msg.len() {
+        d.push(msg.byte(i))
+        i = i + 1u64
+    }
+    push_section(mut m, 11u8, d.view_of())
+
+    let res: Result<WasmRunResult, str> = try {
+        Result.Ok(run_module_export_with_wasi(m.view_of(), "_start", [])?)
+    } catch {
+        WasmError { msg } => Result.Err(msg),
+    }
+    match move res {
+        .Ok(wr) => {
+            expect_i32(wr.values.view_of(), 12i32)
+            assert wr.stdout == "Hello, Wasm!"
+        },
+        .Err(_e) => {
+            assert false
+        },
+    }
+}
+
+test "unreachable instruction traps" {
+    let m = make_single_func_module([], [], [0u8], [0x00u8], "boom")
+    assert run_fails(m.view_of(), "boom", [])
+}
+
+test "format_val formats all wasm types" {
+    assert format_val(.I32(-42i32)) == "-42"
+    assert format_val(.I64(1234567890123i64)) == "1234567890123"
+    assert format_val(.F32(1.5f32)) == "1.5"
+    assert format_val(.F64(3.25f64)) == "3.25"
+}
+
+test "start function executes during instantiation" {
+    let m = wasm_header()
+    push_section(mut m, 1u8, [2u8, 0x60u8, 0u8, 0u8, 0x60u8, 0u8, 1u8, 0x7Fu8])
+    push_section(mut m, 3u8, [2u8, 0u8, 1u8])
+    push_section(mut m, 6u8, [1u8, 0x7Fu8, 1u8, 0x41u8, 0u8, 0x0Bu8])
+    let ex: Vec<u8> = [1u8]
+    push_name(mut ex, "get")
+    ex.push(0x00u8)
+    ex.push(1u8)
+    push_section(mut m, 7u8, ex.view_of())
+    push_section(mut m, 8u8, [0u8]) // start = func 0
+    let f0: Vec<u8> = [0u8, 0x41u8, 42u8, 0x24u8, 0u8, 0x0Bu8]
+    let f1: Vec<u8> = [0u8, 0x23u8, 0u8, 0x0Bu8]
+    let c: Vec<u8> = [2u8]
+    push_u32_leb(mut c, f0.len().to_u32())
+    for x in f0 { c.push(x) }
+    push_u32_leb(mut c, f1.len().to_u32())
+    for x in f1 { c.push(x) }
+    push_section(mut m, 10u8, c.view_of())
+
+    expect_i32(run_ok(m.view_of(), "get", []).view_of(), 42i32)
+}
+
+test "sub-word signed and unsigned memory loads" {
+    let m = wasm_header()
+    push_section(mut m, 1u8, [1u8, 0x60u8, 0u8, 1u8, 0x7Fu8])
+    push_section(mut m, 3u8, [1u8, 0u8])
+    push_section(mut m, 5u8, [1u8, 0u8, 1u8])
+    let ex: Vec<u8> = [1u8]
+    push_name(mut ex, "test_loads")
+    ex.push(0x00u8)
+    ex.push(0u8)
+    push_section(mut m, 7u8, ex.view_of())
+    let b: Vec<u8> = [
+        0u8,
+        0x41u8, 0u8, 0x41u8, 0x7Fu8, 0x3Au8, 0u8, 0u8, // store8 0xFF (-1)
+        0x41u8, 0u8, 0x2Cu8, 0u8, 0u8,                 // load8_s -> -1
+        0x41u8, 0u8, 0x2Du8, 0u8, 0u8,                 // load8_u -> 255
+        0x6Au8,                                         // -1 + 255 = 254
+        0x0Bu8,
+    ]
+    let c: Vec<u8> = [1u8]
+    push_u32_leb(mut c, b.len().to_u32())
+    for x in b { c.push(x) }
+    push_section(mut m, 10u8, c.view_of())
+
+    expect_i32(run_ok(m.view_of(), "test_loads", []).view_of(), 254i32)
+}

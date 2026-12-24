@@ -1,0 +1,643 @@
+/// Chrome DevTools Protocol (CDP) JSON-RPC 2.0 dispatcher (port of Ladybird LibDevTools).
+namespace libdevtools;
+
+pub fn version() -> str {
+    "0.1.0"
+}
+
+pub struct DevToolsSession {
+    pub page: libweb.Page,
+    pub network_enabled: bool,
+    pub console_enabled: bool,
+    pub last_response_body: str,
+    pub last_response_url: str,
+}
+
+pub fn DevToolsSession.new(move page: libweb.Page) -> DevToolsSession {
+    let url = page.url.clone()
+    let body = serialize_outer_html(page.doc, page.doc.root)
+    DevToolsSession {
+        page: move page,
+        network_enabled: false,
+        console_enabled: false,
+        last_response_body: move body,
+        last_response_url: move url,
+    }
+}
+
+fn str_to_bytes_vec(s: str) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        v.push(s.byte(i))
+        i = i + 1u64
+    }
+    v
+}
+
+fn bytes_slice_to_str(bs: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < bs.len {
+        out.push_byte(bs[i])
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push_byte(92u8)
+            out.push_byte(34u8)
+        } else if b == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(92u8)
+        } else if b == 8u8 {
+            out.push_byte(92u8)
+            out.push_byte(98u8)
+        } else if b == 12u8 {
+            out.push_byte(92u8)
+            out.push_byte(102u8)
+        } else if b == 10u8 {
+            out.push_byte(92u8)
+            out.push_byte(110u8)
+        } else if b == 13u8 {
+            out.push_byte(92u8)
+            out.push_byte(114u8)
+        } else if b == 9u8 {
+            out.push_byte(92u8)
+            out.push_byte(116u8)
+        } else if b < 32u8 {
+            let hi = std.enc.hex_digit_lower((b >> 4u8).to_u64())
+            let lo = std.enc.hex_digit_lower((b & 15u8).to_u64())
+            out.push_byte(92u8)
+            out.push_byte(117u8)
+            out.push_byte(48u8)
+            out.push_byte(48u8)
+            out.push_byte(hi)
+            out.push_byte(lo)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.push_byte(34u8)
+    out.into_str_lossy()
+}
+
+fn json_ok(id_raw: str, result_json: str) -> str {
+    "{\"id\":$id_raw,\"result\":$result_json}"
+}
+
+fn json_err(id_raw: str, code: i64, msg: str) -> str {
+    let esc = json_escape(msg)
+    "{\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":$esc}}"
+}
+
+fn html_escape_attr(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 38u8 {
+            out.push_byte(38u8)
+            out.push_byte(97u8)
+            out.push_byte(109u8)
+            out.push_byte(112u8)
+            out.push_byte(59u8)
+        } else if b == 34u8 {
+            out.push_byte(38u8)
+            out.push_byte(113u8)
+            out.push_byte(117u8)
+            out.push_byte(111u8)
+            out.push_byte(116u8)
+            out.push_byte(59u8)
+        } else if b == 60u8 {
+            out.push_byte(38u8)
+            out.push_byte(108u8)
+            out.push_byte(116u8)
+            out.push_byte(59u8)
+        } else if b == 62u8 {
+            out.push_byte(38u8)
+            out.push_byte(103u8)
+            out.push_byte(116u8)
+            out.push_byte(59u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn html_escape_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 38u8 {
+            out.push_byte(38u8)
+            out.push_byte(97u8)
+            out.push_byte(109u8)
+            out.push_byte(112u8)
+            out.push_byte(59u8)
+        } else if b == 60u8 {
+            out.push_byte(38u8)
+            out.push_byte(108u8)
+            out.push_byte(116u8)
+            out.push_byte(59u8)
+        } else if b == 62u8 {
+            out.push_byte(38u8)
+            out.push_byte(103u8)
+            out.push_byte(116u8)
+            out.push_byte(59u8)
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn is_void_tag(tag: str) -> bool {
+    tag == "area" || tag == "base" || tag == "br" || tag == "col"
+        || tag == "embed" || tag == "hr" || tag == "img" || tag == "input"
+        || tag == "link" || tag == "meta" || tag == "param" || tag == "source"
+        || tag == "track" || tag == "wbr"
+}
+
+fn serialize_outer_html(doc: libhtml.Document, node_id: u64) -> str {
+    if node_id >= doc.nodes.len() {
+        return ""
+    }
+    let n = doc.nodes[node_id]
+    match n.kind {
+        .Document => {
+            let out = ""
+            for cid in n.children {
+                out.push(serialize_outer_html(doc, cid))
+            }
+            out
+        },
+        .Doctype => "<!DOCTYPE ${n.tag}>",
+        .Comment => "<!--${n.text}-->",
+        .Text => html_escape_text(n.text),
+        .Element => {
+            let out = "<${n.tag}"
+            for a in n.attrs {
+                let ev = html_escape_attr(a.value)
+                out.push(" ${a.name}=\"$ev\"")
+            }
+            out.push(">")
+            if !is_void_tag(n.tag) {
+                for cid in n.children {
+                    out.push(serialize_outer_html(doc, cid))
+                }
+                out.push("</${n.tag}>")
+            }
+            out
+        },
+    }
+}
+
+fn cdp_node_type(k: libhtml.NodeKind) -> i32 {
+    match k {
+        .Element => 1i32,
+        .Text => 3i32,
+        .Comment => 8i32,
+        .Document => 9i32,
+        .Doctype => 10i32,
+    }
+}
+
+fn serialize_node_json(doc: libhtml.Document, node_id: u64, max_depth: i64, cur_depth: i64) -> str {
+    if node_id >= doc.nodes.len() {
+        return "null"
+    }
+    let n = doc.nodes[node_id]
+    let nt = cdp_node_type(n.kind)
+    let name = json_escape(n.tag)
+    let out = "{\"nodeId\":${n.id},\"nodeType\":$nt,\"nodeName\":$name"
+    if n.kind == .Element {
+        out.push(",\"localName\":$name,\"attributes\":[")
+        let i = 0u64
+        while i < n.attrs.len() {
+            if i > 0u64 { out.push(",") }
+            let a = n.attrs[i]
+            out.push(json_escape(a.name))
+            out.push(",")
+            out.push(json_escape(a.value))
+            i = i + 1u64
+        }
+        out.push("]")
+    } else if n.kind == .Text || n.kind == .Comment {
+        let tv = json_escape(n.text)
+        out.push(",\"nodeValue\":$tv")
+    }
+    let cc = n.children.len()
+    out.push(",\"childNodeCount\":$cc")
+    if max_depth < 0i64 || cur_depth < max_depth {
+        out.push(",\"children\":[")
+        let j = 0u64
+        while j < n.children.len() {
+            if j > 0u64 { out.push(",") }
+            out.push(serialize_node_json(doc, n.children[j], max_depth, cur_depth + 1i64))
+            j = j + 1u64
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+fn color_to_css(c: libcss.Color) -> str {
+    if c.a == 255u8 {
+        "rgb(${c.r}, ${c.g}, ${c.b})"
+    } else {
+        let alpha = ""
+        std.text.push_f64_trimmed(mut alpha, c.a.to_f64() / 255.0f64, 3u8)
+        "rgba(${c.r}, ${c.g}, ${c.b}, $alpha)"
+    }
+}
+
+fn length_to_css(l: libcss.Length) -> str {
+    let num = ""
+    std.text.push_f64_trimmed(mut num, l.value, 2u8)
+    match l.unit {
+        .Auto => "auto",
+        .Px => "${num}px",
+        .Em => "${num}em",
+        .Rem => "${num}rem",
+        .Percent => "${num}%",
+        .Vw => "${num}vw",
+        .Vh => "${num}vh",
+        .Calc => {
+            let p = ""
+            std.text.push_f64_trimmed(mut p, l.pct, 2u8)
+            "calc(${p}% + ${num}px)"
+        },
+    }
+}
+
+fn display_to_css(d: libcss.Display) -> str {
+    match d {
+        .Block => "block",
+        .Inline => "inline",
+        .InlineBlock => "inline-block",
+        .Flex => "flex",
+        .InlineFlex => "inline-flex",
+        .Grid => "grid",
+        .InlineGrid => "inline-grid",
+        .None => "none",
+        .ListItem => "list-item",
+        .Table => "table",
+        .TableRow => "table-row",
+        .TableCell => "table-cell",
+    }
+}
+
+fn position_to_css(p: libcss.Position) -> str {
+    match p {
+        .Static => "static",
+        .Relative => "relative",
+        .Absolute => "absolute",
+        .Fixed => "fixed",
+    }
+}
+
+fn text_align_to_css(ta: libcss.TextAlign) -> str {
+    match ta {
+        .Left => "left",
+        .Center => "center",
+        .Right => "right",
+        .Justify => "justify",
+    }
+}
+
+fn flex_dir_to_css(fd: libcss.FlexDirection) -> str {
+    match fd {
+        .Row => "row",
+        .Column => "column",
+    }
+}
+
+fn push_style_prop(mut out: str, first: bool, name: str, value: str) -> bool {
+    if !first { out.push(",") }
+    let en = json_escape(name)
+    let ev = json_escape(value)
+    out.push("{\"name\":$en,\"value\":$ev}")
+    false
+}
+
+fn serialize_computed_style(st: libcss.ComputedStyle) -> str {
+    let out = "["
+    let first = true
+    first = push_style_prop(mut out, first, "display", display_to_css(st.display))
+    first = push_style_prop(mut out, first, "position", position_to_css(st.position))
+    first = push_style_prop(mut out, first, "color", color_to_css(st.color))
+    first = push_style_prop(mut out, first, "background-color", color_to_css(st.background_color))
+    first = push_style_prop(mut out, first, "width", length_to_css(st.width))
+    first = push_style_prop(mut out, first, "height", length_to_css(st.height))
+    let fs = ""
+    std.text.push_f64_trimmed(mut fs, st.font_size, 2u8)
+    first = push_style_prop(mut out, first, "font-size", "${fs}px")
+    first = push_style_prop(mut out, first, "font-weight", "${st.font_weight}")
+    first = push_style_prop(mut out, first, "font-family", st.font_family)
+    first = push_style_prop(mut out, first, "text-align", text_align_to_css(st.text_align))
+    first = push_style_prop(mut out, first, "flex-direction", flex_dir_to_css(st.flex_direction))
+    let op = ""
+    std.text.push_f64_trimmed(mut op, st.opacity, 3u8)
+    first = push_style_prop(mut out, first, "opacity", op)
+    let pt = ""
+    std.text.push_f64_trimmed(mut pt, st.padding.top, 2u8)
+    let mt = ""
+    std.text.push_f64_trimmed(mut mt, st.margin.top, 2u8)
+    first = push_style_prop(mut out, first, "padding-top", "${pt}px")
+    let _f = push_style_prop(mut out, first, "margin-top", "${mt}px")
+    out.push("]")
+    out
+}
+
+fn format_js_remote_object(vm: libjs.Vm, v: libjs.JsValue) -> str {
+    match v {
+        .Undefined => "{\"type\":\"undefined\"}",
+        .Null => "{\"type\":\"object\",\"subtype\":\"null\",\"value\":null}",
+        .Bool(b) => {
+            let bs = if b { "true" } else { "false" }
+            "{\"type\":\"boolean\",\"value\":$bs}"
+        },
+        .Number(n) => {
+            if std.f64.is_nan(n) {
+                "{\"type\":\"number\",\"unserializableValue\":\"NaN\"}"
+            } else if std.f64.is_infinite(n) {
+                let s = if n > 0.0f64 { "Infinity" } else { "-Infinity" }
+                "{\"type\":\"number\",\"unserializableValue\":\"$s\"}"
+            } else {
+                let ns = ""
+                std.text.push_f64_shortest(mut ns, n)
+                "{\"type\":\"number\",\"value\":$ns}"
+            }
+        },
+        .Str(s) => {
+            let es = json_escape(s)
+            "{\"type\":\"string\",\"value\":$es}"
+        },
+        _ => {
+            let desc = json_escape(libjs.value_to_string(vm, v))
+            "{\"type\":\"object\",\"description\":$desc}"
+        },
+    }
+}
+
+fn handle_dom_get_document(session: DevToolsSession, id_raw: str, params: Option<std.json.Cursor>) -> str {
+    let depth = -1i64
+    if params is .Some(p) {
+        let d_res: Result<Option<i64>, str> = try { Result.Ok(p.opt_i64("depth")?) } catch { std.json.Bad { .. } => Result.Err("bad") }
+        if d_res is .Ok(.Some(d)) {
+            depth = d
+        }
+    }
+    let root_json = serialize_node_json(session.page.doc, session.page.doc.root, depth, 0i64)
+    json_ok(id_raw, "{\"root\":$root_json}")
+}
+
+fn handle_dom_query_selector(session: DevToolsSession, id_raw: str, params: Option<std.json.Cursor>) -> str {
+    let .Some(p) = params else {
+        return json_err(id_raw, -32602i64, "DOM.querySelector requires params.selector")
+    }
+    let sel_res: Result<Option<str>, str> = try { Result.Ok(p.opt_str("selector")?) } catch { std.json.Bad { .. } => Result.Err("invalid selector") }
+    let sel = match sel_res {
+        .Ok(.Some(s)) => s,
+        _ => return json_err(id_raw, -32602i64, "DOM.querySelector requires string selector"),
+    }
+    let found = match session.page.doc.query_selector(sel) {
+        .Some(nid) => nid,
+        .None => 0u64,
+    }
+    json_ok(id_raw, "{\"nodeId\":$found}")
+}
+
+fn handle_dom_get_outer_html(session: DevToolsSession, id_raw: str, params: Option<std.json.Cursor>) -> str {
+    let nid = session.page.doc.root
+    if params is .Some(p) {
+        let nr: Result<Option<u64>, str> = try { Result.Ok(p.opt_u64("nodeId")?) } catch { std.json.Bad { .. } => Result.Err("bad") }
+        if nr is .Ok(.Some(v)) {
+            nid = v
+        }
+    }
+    if nid >= session.page.doc.nodes.len() {
+        return json_err(id_raw, -32000i64, "Could not find node with given id")
+    }
+    let html = serialize_outer_html(session.page.doc, nid)
+    let esc = json_escape(html)
+    json_ok(id_raw, "{\"outerHTML\":$esc}")
+}
+
+fn handle_css_computed_style(session: DevToolsSession, id_raw: str, params: Option<std.json.Cursor>) -> str {
+    let .Some(p) = params else {
+        return json_err(id_raw, -32602i64, "CSS.getComputedStyleForNode requires params.nodeId")
+    }
+    let nr: Result<Option<u64>, str> = try { Result.Ok(p.opt_u64("nodeId")?) } catch { std.json.Bad { .. } => Result.Err("bad") }
+    let nid = match nr {
+        .Ok(.Some(v)) => v,
+        _ => return json_err(id_raw, -32602i64, "CSS.getComputedStyleForNode requires numeric nodeId"),
+    }
+    if nid >= session.page.doc.nodes.len() {
+        return json_err(id_raw, -32000i64, "Could not find node with given id")
+    }
+    let style = match session.page.styles.lookup(nid) {
+        .Some(st) => st,
+        .None => libcss.ComputedStyle.default(),
+    }
+    let props_json = serialize_computed_style(style)
+    json_ok(id_raw, "{\"computedStyle\":$props_json}")
+}
+
+fn handle_runtime_evaluate(mut session: DevToolsSession, id_raw: str, params: Option<std.json.Cursor>) -> str {
+    let .Some(p) = params else {
+        return json_err(id_raw, -32602i64, "Runtime.evaluate requires params.expression")
+    }
+    let er: Result<Option<str>, str> = try { Result.Ok(p.opt_str("expression")?) } catch { std.json.Bad { .. } => Result.Err("bad") }
+    let expr = match er {
+        .Ok(.Some(s)) => s,
+        _ => return json_err(id_raw, -32602i64, "Runtime.evaluate requires string expression"),
+    }
+    let log_before = session.page.js_vm.console_log.len()
+    session.page.js_vm.last_error = .None
+    let val = session.page.js_vm.eval(expr)
+    session.page.console_log = session.page.js_vm.console_log.clone()
+    session.page.last_js_error = session.page.js_vm.last_error.clone()
+    let remote = format_js_remote_object(session.page.js_vm, val)
+    let logs = "["
+    let i = log_before
+    while i < session.page.console_log.len() {
+        if i > log_before { logs.push(",") }
+        logs.push(json_escape(session.page.console_log[i]))
+        i = i + 1u64
+    }
+    logs.push("]")
+    if session.page.last_js_error is .Some(err_msg) {
+        let em = json_escape(err_msg)
+        return json_ok(id_raw, "{\"result\":$remote,\"console\":$logs,\"exceptionDetails\":{\"text\":$em}}")
+    }
+    json_ok(id_raw, "{\"result\":$remote,\"console\":$logs}")
+}
+
+fn handle_page_navigate(mut session: DevToolsSession, id_raw: str, params: Option<std.json.Cursor>) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let .Some(p) = params else {
+        return json_err(id_raw, -32602i64, "Page.navigate requires params.url")
+    }
+    let ur: Result<Option<str>, str> = try { Result.Ok(p.opt_str("url")?) } catch { std.json.Bad { .. } => Result.Err("bad") }
+    let url = match ur {
+        .Ok(.Some(s)) => s,
+        _ => return json_err(id_raw, -32602i64, "Page.navigate requires string url"),
+    }
+    let next_page = libweb.Page.load_url(url, session.page.viewport_w, session.page.viewport_h)
+    let final_url = next_page.url.clone()
+    let body_html = serialize_outer_html(next_page.doc, next_page.doc.root)
+    session.last_response_url = final_url.clone()
+    session.last_response_body = move body_html
+    session.page = move next_page
+    let eu = json_escape(final_url)
+    json_ok(id_raw, "{\"frameId\":\"main\",\"loaderId\":\"1\",\"url\":$eu}")
+}
+
+fn handle_page_get_frame_tree(session: DevToolsSession, id_raw: str) -> str {
+    let eu = json_escape(session.page.url)
+    let et = json_escape(session.page.title)
+    json_ok(id_raw, "{\"frameTree\":{\"frame\":{\"id\":\"main\",\"url\":$eu,\"name\":$et,\"mimeType\":\"text/html\"}}}")
+}
+
+fn handle_page_capture_screenshot(session: DevToolsSession, id_raw: str) -> str {
+    let fb = session.page.render_framebuffer()
+    let w = fb.width
+    let h = fb.height
+    let enc_res: Result<Vec<u8>, str> = try {
+        Result.Ok(libgfx.encode_png(fb)?)
+    } catch {
+        libgfx.GfxError { message } => Result.Err(message),
+    }
+    match move enc_res {
+        .Ok(png) => {
+            let b64 = std.enc.base64_str(png.view_of(), std.enc.Base64.Standard)
+            let eb = json_escape(b64)
+            json_ok(id_raw, "{\"data\":$eb,\"format\":\"png\",\"width\":$w,\"height\":$h}")
+        },
+        .Err(msg) => json_err(id_raw, -32000i64, "Screenshot failed: $msg"),
+    }
+}
+
+fn handle_network_get_response_body(session: DevToolsSession, id_raw: str) -> str {
+    let body = if session.last_response_body.len() > 0u64 {
+        session.last_response_body.clone()
+    } else {
+        serialize_outer_html(session.page.doc, session.page.doc.root)
+    }
+    let eb = json_escape(body)
+    json_ok(id_raw, "{\"body\":$eb,\"base64Encoded\":false}")
+}
+
+/// Dispatches a JSON-RPC 2.0 Chrome DevTools Protocol message against a DevToolsSession.
+pub fn DevToolsSession.dispatch(mut session: DevToolsSession, req_json: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let raw_bytes = str_to_bytes_vec(req_json)
+    let cur = std.json.Cursor.new(raw_bytes.view_of())
+    let kind_res: Result<std.json.Kind, str> = try {
+        Result.Ok(cur.kind()?)
+    } catch {
+        std.json.Bad { .. } => Result.Err("Parse error: invalid JSON"),
+    }
+    match kind_res {
+        .Ok(.Object) => {},
+        .Ok(_) => return json_err("null", -32600i64, "Invalid Request: expected JSON object"),
+        .Err(msg) => return json_err("null", -32700i64, msg),
+    }
+
+    let id_raw = "null"
+    let id_opt: Result<Option<std.json.Cursor>, str> = try {
+        Result.Ok(cur.opt_field("id")?)
+    } catch {
+        std.json.Bad { .. } => Result.Err("Parse error"),
+    }
+    match id_opt {
+        .Ok(.Some(ic)) => {
+            let rr: Result<[u8], str> = try { Result.Ok(ic.raw()?) } catch { std.json.Bad { .. } => Result.Err("bad") }
+            if rr is .Ok(slice) {
+                id_raw = bytes_slice_to_str(slice)
+            }
+        },
+        .Ok(.None) => {},
+        .Err(_) => return json_err("null", -32700i64, "Parse error: malformed id field"),
+    }
+
+    let method_res: Result<Option<str>, str> = try {
+        Result.Ok(cur.opt_str("method")?)
+    } catch {
+        std.json.Bad { .. } => Result.Err("Invalid Request: malformed method"),
+    }
+    let method = match method_res {
+        .Ok(.Some(m)) => m,
+        .Ok(.None) => return json_err(id_raw, -32600i64, "Invalid Request: missing method"),
+        .Err(msg) => return json_err(id_raw, -32600i64, msg),
+    }
+
+    let params_res: Result<Option<std.json.Cursor>, str> = try {
+        Result.Ok(cur.opt_field("params")?)
+    } catch {
+        std.json.Bad { .. } => Result.Err("Parse error: malformed params"),
+    }
+    let params = match params_res {
+        .Ok(opt) => opt,
+        .Err(msg) => return json_err(id_raw, -32700i64, msg),
+    }
+
+    if method == "DOM.getDocument" {
+        handle_dom_get_document(session, id_raw, params)
+    } else if method == "DOM.querySelector" {
+        handle_dom_query_selector(session, id_raw, params)
+    } else if method == "DOM.getOuterHTML" {
+        handle_dom_get_outer_html(session, id_raw, params)
+    } else if method == "CSS.getComputedStyleForNode" {
+        handle_css_computed_style(session, id_raw, params)
+    } else if method == "Runtime.evaluate" {
+        handle_runtime_evaluate(mut session, id_raw, params)
+    } else if method == "Page.navigate" {
+        handle_page_navigate(mut session, id_raw, params)
+    } else if method == "Page.getFrameTree" {
+        handle_page_get_frame_tree(session, id_raw)
+    } else if method == "Page.captureScreenshot" {
+        handle_page_capture_screenshot(session, id_raw)
+    } else if method == "Network.enable" {
+        session.network_enabled = true
+        json_ok(id_raw, "{}")
+    } else if method == "Network.getResponseBody" {
+        handle_network_get_response_body(session, id_raw)
+    } else if method == "Console.enable" {
+        session.console_enabled = true
+        json_ok(id_raw, "{}")
+    } else {
+        json_err(id_raw, -32601i64, "Method not found: $method")
+    }
+}
+
+/// Convenience one-shot CDP dispatcher operating directly on a `libweb.Page`.
+pub fn dispatch_cdp(mut page: libweb.Page, req_json: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let url = page.url.clone()
+    let body = serialize_outer_html(page.doc, page.doc.root)
+    let session = DevToolsSession {
+        page: move page,
+        network_enabled: false,
+        console_enabled: false,
+        last_response_body: move body,
+        last_response_url: move url,
+    }
+    let resp = session.dispatch(req_json)
+    page = move session.page
+    resp
+}
