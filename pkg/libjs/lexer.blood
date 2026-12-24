@@ -48,6 +48,12 @@ pub enum TokenKind {
     KwVoid,
     KwDelete,
     KwInstanceof,
+    KwClass,
+    KwExtends,
+    KwSuper,
+    KwStatic,
+    KwAsync,
+    KwAwait,
     // Punctuation
     LParen,
     RParen,
@@ -216,6 +222,12 @@ fn keyword_kind(s: str) -> TokenKind {
     if s == "void" { return .KwVoid }
     if s == "delete" { return .KwDelete }
     if s == "instanceof" { return .KwInstanceof }
+    if s == "class" { return .KwClass }
+    if s == "extends" { return .KwExtends }
+    if s == "super" { return .KwSuper }
+    if s == "static" { return .KwStatic }
+    if s == "async" { return .KwAsync }
+    if s == "await" { return .KwAwait }
     .Ident
 }
 
@@ -534,6 +546,7 @@ pub fn Lexer.next(mut lx: Lexer) -> Token {
             .KwInstanceof => true,
             .KwElse => true,
             .KwDo => true,
+            .KwAwait => true,
             _ => false,
         }
         return Token { kind: k, text: move s, flags: "", num_val: 0.0f64, line_before: lb, pos: start_pos }

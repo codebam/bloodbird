@@ -1,16 +1,18 @@
 namespace libjs;
 
-// Built-in globals (console, Math, JSON, Object, Array, parseInt, parseFloat,
-// isNaN, isFinite, Number, String, Boolean, NaN, Infinity, undefined, document),
-// Array & String instance methods, and DOM mirror bridge methods.
+// Built-in globals (console, Math, JSON, Object, Array, Promise, RegExp, Map, Set,
+// Error hierarchy, Symbol, queueMicrotask, parseInt, parseFloat, isNaN, isFinite,
+// Number, String, Boolean, NaN, Infinity, undefined, document), Array/String/Promise/
+// RegExp/Map/Set/Function/Object instance methods, and DOM mirror bridge methods.
 
 // NativeFn ID table:
 // 1..4   console.log / warn / error / info
-// 10..20 Math.floor/ceil/round/abs/min/max/sqrt/pow/trunc/sin/cos/tan/log/exp
+// 10..23 Math.*
 // 30..31 JSON.stringify / parse
-// 40..43 Object.keys / values / entries / assign
-// 50     Array.isArray
-// 60..66 parseInt / parseFloat / isNaN / isFinite / Number / String / Boolean
+// 40..49 Object.keys / values / entries / assign / create / getPrototypeOf / setPrototypeOf / defineProperty / hasOwn / fromEntries
+// 50..52 Array.isArray / from / of
+// 60..67 parseInt / parseFloat / isNaN / isFinite / Number / String / Boolean / queueMicrotask
+// 70..75 Promise.resolve / reject / all / race / allSettled / any
 
 pub fn install_builtins(mut vm: Vm) {
     let g = vm.global_env
@@ -24,6 +26,7 @@ pub fn install_builtins(mut vm: Vm) {
     env_define(mut vm, g, "Number", .NativeFn(64u32), false)
     env_define(mut vm, g, "String", .NativeFn(65u32), false)
     env_define(mut vm, g, "Boolean", .NativeFn(66u32), false)
+    env_define(mut vm, g, "queueMicrotask", .NativeFn(67u32), false)
 
     // console
     let console_id = alloc_object(mut vm)
@@ -65,12 +68,109 @@ pub fn install_builtins(mut vm: Vm) {
     vm.objects[obj_id].props.insert("values", .NativeFn(41u32))
     vm.objects[obj_id].props.insert("entries", .NativeFn(42u32))
     vm.objects[obj_id].props.insert("assign", .NativeFn(43u32))
+    vm.objects[obj_id].props.insert("create", .NativeFn(44u32))
+    vm.objects[obj_id].props.insert("getPrototypeOf", .NativeFn(45u32))
+    vm.objects[obj_id].props.insert("setPrototypeOf", .NativeFn(46u32))
+    vm.objects[obj_id].props.insert("defineProperty", .NativeFn(47u32))
+    vm.objects[obj_id].props.insert("hasOwn", .NativeFn(48u32))
+    vm.objects[obj_id].props.insert("fromEntries", .NativeFn(49u32))
     env_define(mut vm, g, "Object", .Object(obj_id), false)
 
     // Array
     let arr_id = alloc_object(mut vm)
     vm.objects[arr_id].props.insert("isArray", .NativeFn(50u32))
+    vm.objects[arr_id].props.insert("from", .NativeFn(51u32))
+    vm.objects[arr_id].props.insert("of", .NativeFn(52u32))
     env_define(mut vm, g, "Array", .Object(arr_id), false)
+
+    // Promise constructor + static combinators
+    let promise_fid = alloc_native_tag_func(mut vm, 20u8, 0u64, Vec.new(), .Undefined)
+    vm.funcs[promise_fid].name = "Promise"
+    vm.funcs[promise_fid].props.insert("resolve", .NativeFn(70u32))
+    vm.funcs[promise_fid].props.insert("reject", .NativeFn(71u32))
+    vm.funcs[promise_fid].props.insert("all", .NativeFn(72u32))
+    vm.funcs[promise_fid].props.insert("race", .NativeFn(73u32))
+    vm.funcs[promise_fid].props.insert("allSettled", .NativeFn(74u32))
+    vm.funcs[promise_fid].props.insert("any", .NativeFn(75u32))
+    env_define(mut vm, g, "Promise", .Function(promise_fid), false)
+
+    // RegExp constructor
+    let regexp_fid = alloc_native_tag_func(mut vm, 21u8, 0u64, Vec.new(), .Undefined)
+    vm.funcs[regexp_fid].name = "RegExp"
+    env_define(mut vm, g, "RegExp", .Function(regexp_fid), false)
+
+    // Map constructor
+    let map_fid = alloc_native_tag_func(mut vm, 22u8, 0u64, Vec.new(), .Undefined)
+    vm.funcs[map_fid].name = "Map"
+    env_define(mut vm, g, "Map", .Function(map_fid), false)
+
+    // Set constructor
+    let set_fid = alloc_native_tag_func(mut vm, 23u8, 0u64, Vec.new(), .Undefined)
+    vm.funcs[set_fid].name = "Set"
+    env_define(mut vm, g, "Set", .Function(set_fid), false)
+
+    // Error hierarchy prototypes
+    let err_p = alloc_object(mut vm)
+    vm.objects[err_p].props.insert("name", .Str("Error"))
+    vm.objects[err_p].props.insert("message", .Str(""))
+    vm.error_proto = err_p
+
+    let te_p = alloc_object_with_proto(mut vm, .Some(err_p), false)
+    vm.objects[te_p].props.insert("name", .Str("TypeError"))
+    vm.type_error_proto = te_p
+
+    let re_p = alloc_object_with_proto(mut vm, .Some(err_p), false)
+    vm.objects[re_p].props.insert("name", .Str("RangeError"))
+    vm.range_error_proto = re_p
+
+    let ref_p = alloc_object_with_proto(mut vm, .Some(err_p), false)
+    vm.objects[ref_p].props.insert("name", .Str("ReferenceError"))
+    vm.ref_error_proto = ref_p
+
+    let syn_p = alloc_object_with_proto(mut vm, .Some(err_p), false)
+    vm.objects[syn_p].props.insert("name", .Str("SyntaxError"))
+    vm.syntax_error_proto = syn_p
+
+    let err_fid = alloc_native_tag_func(mut vm, 24u8, 0u64, Vec.new(), .Undefined)
+    vm.funcs[err_fid].name = "Error"
+    vm.funcs[err_fid].proto_oid = .Some(err_p)
+    vm.funcs[err_fid].props.insert("prototype", .Object(err_p))
+    env_define(mut vm, g, "Error", .Function(err_fid), false)
+
+    let te_fid = alloc_native_tag_func(mut vm, 24u8, 1u64, Vec.new(), .Undefined)
+    vm.funcs[te_fid].name = "TypeError"
+    vm.funcs[te_fid].proto_oid = .Some(te_p)
+    vm.funcs[te_fid].props.insert("prototype", .Object(te_p))
+    env_define(mut vm, g, "TypeError", .Function(te_fid), false)
+
+    let re_fid = alloc_native_tag_func(mut vm, 24u8, 2u64, Vec.new(), .Undefined)
+    vm.funcs[re_fid].name = "RangeError"
+    vm.funcs[re_fid].proto_oid = .Some(re_p)
+    vm.funcs[re_fid].props.insert("prototype", .Object(re_p))
+    env_define(mut vm, g, "RangeError", .Function(re_fid), false)
+
+    let ref_fid = alloc_native_tag_func(mut vm, 24u8, 3u64, Vec.new(), .Undefined)
+    vm.funcs[ref_fid].name = "ReferenceError"
+    vm.funcs[ref_fid].proto_oid = .Some(ref_p)
+    vm.funcs[ref_fid].props.insert("prototype", .Object(ref_p))
+    env_define(mut vm, g, "ReferenceError", .Function(ref_fid), false)
+
+    let syn_fid = alloc_native_tag_func(mut vm, 24u8, 4u64, Vec.new(), .Undefined)
+    vm.funcs[syn_fid].name = "SyntaxError"
+    vm.funcs[syn_fid].proto_oid = .Some(syn_p)
+    vm.funcs[syn_fid].props.insert("prototype", .Object(syn_p))
+    env_define(mut vm, g, "SyntaxError", .Function(syn_fid), false)
+
+    // Symbol factory
+    let sym_iter = alloc_symbol(mut vm, "Symbol.iterator")
+    let sym_tag = alloc_symbol(mut vm, "Symbol.toStringTag")
+    vm.sym_iterator = sym_iter
+    vm.sym_to_string_tag = sym_tag
+    let sym_fid = alloc_native_tag_func(mut vm, 25u8, 0u64, Vec.new(), .Undefined)
+    vm.funcs[sym_fid].name = "Symbol"
+    vm.funcs[sym_fid].props.insert("iterator", .Symbol(sym_iter))
+    vm.funcs[sym_fid].props.insert("toStringTag", .Symbol(sym_tag))
+    env_define(mut vm, g, "Symbol", .Function(sym_fid), false)
 
     // DOM document
     env_define(mut vm, g, "document", .DomDocument, false)
@@ -83,6 +183,375 @@ fn arg_or_undef(args: [JsValue], idx: u64) -> JsValue {
     } else {
         JsValue.Undefined
     }
+}
+
+fn is_callable(v: JsValue) -> bool {
+    v is .Function(_) || v is .NativeFn(_)
+}
+
+fn extract_iterable_items(mut vm: Vm, val: JsValue) -> Vec<JsValue> {
+    let out = Vec.new()
+    match val {
+        .Array(aid) => {
+            if aid < vm.arrays.len() {
+                return vm.arrays[aid].clone()
+            }
+        },
+        .Str(s) => {
+            let chars = str_split_chars(s)
+            let i = 0u64
+            while i < chars.len() {
+                out.push(.Str(chars[i].clone()))
+                i = i + 1u64
+            }
+        },
+        .SetObj(sid) => {
+            if sid < vm.set_objs.len() {
+                return vm.set_objs[sid].items.clone()
+            }
+        },
+        .MapObj(mid) => {
+            if mid < vm.map_objs.len() {
+                let ents = vm.map_objs[mid].entries.clone()
+                let i = 0u64
+                while i < ents.len() {
+                    let pair = Vec.new()
+                    pair.push(ents[i].key.clone())
+                    pair.push(ents[i].val.clone())
+                    out.push(JsValue.Array(alloc_array(mut vm, move pair)))
+                    i = i + 1u64
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+fn same_value_zero(a: JsValue, b: JsValue) -> bool {
+    match (a, b) {
+        (.Number(x), .Number(y)) => {
+            if std.f64.is_nan(x) && std.f64.is_nan(y) {
+                true
+            } else {
+                x == y
+            }
+        },
+        _ => js_strict_eq(a, b),
+    }
+}
+
+pub fn call_tagged_func(mut vm: Vm, move f: JsFunc, move args: Vec<JsValue>) -> Flow {
+    let tag = f.native_tag
+    // 1: Promise resolve
+    if tag == 1u8 {
+        resolve_promise(mut vm, f.native_data, arg_or_undef(args, 0u64))
+        return .Normal(.Undefined)
+    }
+    // 2: Promise reject
+    if tag == 2u8 {
+        reject_promise(mut vm, f.native_data, arg_or_undef(args, 0u64))
+        return .Normal(.Undefined)
+    }
+    // 3: .finally fulfilled wrapper
+    if tag == 3u8 {
+        let v = arg_or_undef(args, 0u64)
+        if f.bound_args.len() > 0u64 {
+            let cb = f.bound_args[0u64].clone()
+            match call_value(mut vm, cb, .Undefined, Vec.new()) {
+                .Throw(e) => { return .Throw(move e) },
+                .Normal(res) => {
+                    if res is .Promise(cp) {
+                        let p = alloc_promise(mut vm)
+                        let pass = alloc_native_tag_func(mut vm, 11u8, 0u64, {
+                            let ba = Vec.new()
+                            ba.push(v.clone())
+                            ba
+                        }, .Undefined)
+                        let _ = promise_then(mut vm, cp, .Some(.Function(pass)), .None)
+                        let _ = p
+                    }
+                },
+                _ => {},
+            }
+        }
+        return .Normal(move v)
+    }
+    // 4: .finally rejected wrapper
+    if tag == 4u8 {
+        let reason = arg_or_undef(args, 0u64)
+        if f.bound_args.len() > 0u64 {
+            let cb = f.bound_args[0u64].clone()
+            match call_value(mut vm, cb, .Undefined, Vec.new()) {
+                .Throw(e) => { return .Throw(move e) },
+                _ => {},
+            }
+        }
+        return .Throw(move reason)
+    }
+    // 5: fn.bind(thisArg, ...preset)
+    if tag == 5u8 {
+        if f.bound_args.len() == 0u64 {
+            return .Normal(.Undefined)
+        }
+        let target = f.bound_args[0u64].clone()
+        let full = Vec.new()
+        let i = 1u64
+        while i < f.bound_args.len() {
+            full.push(f.bound_args[i].clone())
+            i = i + 1u64
+        }
+        let j = 0u64
+        while j < args.len() {
+            full.push(args[j].clone())
+            j = j + 1u64
+        }
+        return call_value(mut vm, target, f.bound_this, move full)
+    }
+    // 6: Promise.all item resolver
+    if tag == 6u8 {
+        let state_oid = f.native_data
+        let idx = if f.bound_args.len() > 0u64 { value_to_i64_clamp(f.bound_args[0u64].clone()).to_u64() } else { 0u64 }
+        let val = arg_or_undef(args, 0u64)
+        if state_oid < vm.objects.len() {
+            let res_aid = match vm.objects[state_oid].props.get_cloned_str("results") {
+                .Some(.Array(a)) => a,
+                _ => { return .Normal(.Undefined) },
+            }
+            let out_pid = match vm.objects[state_oid].props.get_cloned_str("pid") {
+                .Some(.Number(n)) => n.to_u64(),
+                _ => { return .Normal(.Undefined) },
+            }
+            let rem = match vm.objects[state_oid].props.get_cloned_str("remaining") {
+                .Some(.Number(n)) => n.to_i64(),
+                _ => 0i64,
+            }
+            if res_aid < vm.arrays.len() && idx < vm.arrays[res_aid].len() {
+                vm.arrays[res_aid][idx] = move val
+            }
+            let nrem = rem - 1i64
+            vm.objects[state_oid].props.insert("remaining", .Number(nrem.to_f64()))
+            if nrem == 0i64 {
+                resolve_promise(mut vm, out_pid, .Array(res_aid))
+            }
+        }
+        return .Normal(.Undefined)
+    }
+    // 7/8: Promise.allSettled fulfill / reject handler
+    if tag == 7u8 || tag == 8u8 {
+        let state_oid = f.native_data
+        let idx = if f.bound_args.len() > 0u64 { value_to_i64_clamp(f.bound_args[0u64].clone()).to_u64() } else { 0u64 }
+        let val = arg_or_undef(args, 0u64)
+        if state_oid < vm.objects.len() {
+            let res_aid = match vm.objects[state_oid].props.get_cloned_str("results") {
+                .Some(.Array(a)) => a,
+                _ => { return .Normal(.Undefined) },
+            }
+            let out_pid = match vm.objects[state_oid].props.get_cloned_str("pid") {
+                .Some(.Number(n)) => n.to_u64(),
+                _ => { return .Normal(.Undefined) },
+            }
+            let rem = match vm.objects[state_oid].props.get_cloned_str("remaining") {
+                .Some(.Number(n)) => n.to_i64(),
+                _ => 0i64,
+            }
+            let entry_oid = alloc_object(mut vm)
+            if tag == 7u8 {
+                vm.objects[entry_oid].props.insert("status", .Str("fulfilled"))
+                vm.objects[entry_oid].props.insert("value", move val)
+            } else {
+                vm.objects[entry_oid].props.insert("status", .Str("rejected"))
+                vm.objects[entry_oid].props.insert("reason", move val)
+            }
+            if res_aid < vm.arrays.len() && idx < vm.arrays[res_aid].len() {
+                vm.arrays[res_aid][idx] = .Object(entry_oid)
+            }
+            let nrem = rem - 1i64
+            vm.objects[state_oid].props.insert("remaining", .Number(nrem.to_f64()))
+            if nrem == 0i64 {
+                resolve_promise(mut vm, out_pid, .Array(res_aid))
+            }
+        }
+        return .Normal(.Undefined)
+    }
+    // 9: Promise.any reject handler
+    if tag == 9u8 {
+        let state_oid = f.native_data
+        let idx = if f.bound_args.len() > 0u64 { value_to_i64_clamp(f.bound_args[0u64].clone()).to_u64() } else { 0u64 }
+        let err = arg_or_undef(args, 0u64)
+        if state_oid < vm.objects.len() {
+            let errs_aid = match vm.objects[state_oid].props.get_cloned_str("errors") {
+                .Some(.Array(a)) => a,
+                _ => { return .Normal(.Undefined) },
+            }
+            let out_pid = match vm.objects[state_oid].props.get_cloned_str("pid") {
+                .Some(.Number(n)) => n.to_u64(),
+                _ => { return .Normal(.Undefined) },
+            }
+            let rem = match vm.objects[state_oid].props.get_cloned_str("remaining") {
+                .Some(.Number(n)) => n.to_i64(),
+                _ => 0i64,
+            }
+            if errs_aid < vm.arrays.len() && idx < vm.arrays[errs_aid].len() {
+                vm.arrays[errs_aid][idx] = move err
+            }
+            let nrem = rem - 1i64
+            vm.objects[state_oid].props.insert("remaining", .Number(nrem.to_f64()))
+            if nrem == 0i64 {
+                let agg_oid = alloc_object_with_proto(mut vm, .Some(vm.error_proto), false)
+                vm.objects[agg_oid].props.insert("name", .Str("AggregateError"))
+                vm.objects[agg_oid].props.insert("message", .Str("All promises were rejected"))
+                vm.objects[agg_oid].props.insert("errors", .Array(errs_aid))
+                reject_promise(mut vm, out_pid, .Object(agg_oid))
+            }
+        }
+        return .Normal(.Undefined)
+    }
+    // 11: return constant bound value
+    if tag == 11u8 {
+        if f.bound_args.len() > 0u64 {
+            return .Normal(f.bound_args[0u64].clone())
+        }
+        return .Normal(.Undefined)
+    }
+    // 20: new Promise(executor)
+    if tag == 20u8 {
+        let executor = arg_or_undef(args, 0u64)
+        if !is_callable(executor) {
+            return .Throw(.Str("TypeError: Promise resolver is not a function"))
+        }
+        let pid = alloc_promise(mut vm)
+        let res_fid = alloc_native_tag_func(mut vm, 1u8, pid, Vec.new(), .Undefined)
+        let rej_fid = alloc_native_tag_func(mut vm, 2u8, pid, Vec.new(), .Undefined)
+        let eargs = Vec.new()
+        eargs.push(JsValue.Function(res_fid))
+        eargs.push(JsValue.Function(rej_fid))
+        match call_value(mut vm, executor, .Undefined, move eargs) {
+            .Throw(err) => reject_promise(mut vm, pid, move err),
+            _ => {},
+        }
+        return .Normal(.Promise(pid))
+    }
+    // 21: new RegExp(pattern, flags)
+    if tag == 21u8 {
+        let p_arg = arg_or_undef(args, 0u64)
+        let f_arg = arg_or_undef(args, 1u64)
+        let pat = match p_arg {
+            .RegExp(rid) => if rid < vm.regexps.len() { vm.regexps[rid].pattern.clone() } else { "" },
+            .Undefined => "",
+            _ => value_to_string(vm, p_arg),
+        }
+        let fl = match f_arg {
+            .Undefined => {
+                match p_arg {
+                    .RegExp(rid) => if rid < vm.regexps.len() { vm.regexps[rid].flags.clone() } else { "" },
+                    _ => "",
+                }
+            },
+            _ => value_to_string(vm, f_arg),
+        }
+        match regex_compile(pat, fl) {
+            .Ok(re) => {
+                let rid = alloc_regexp(mut vm, move re)
+                return .Normal(.RegExp(rid))
+            },
+            .Err(msg) => { return .Throw(.Str(move msg)) },
+        }
+    }
+    // 22: new Map(entries?)
+    if tag == 22u8 {
+        let mid = alloc_map_obj(mut vm)
+        if args.len() > 0u64 && !is_nullish(args[0u64].clone()) {
+            let items = extract_iterable_items(mut vm, args[0u64].clone())
+            let i = 0u64
+            while i < items.len() {
+                if items[i] is .Array(paid) && paid < vm.arrays.len() {
+                    let k = if vm.arrays[paid].len() > 0u64 { vm.arrays[paid][0u64].clone() } else { JsValue.Undefined }
+                    let v = if vm.arrays[paid].len() > 1u64 { vm.arrays[paid][1u64].clone() } else { JsValue.Undefined }
+                    map_set_entry(mut vm, mid, move k, move v)
+                }
+                i = i + 1u64
+            }
+        }
+        return .Normal(.MapObj(mid))
+    }
+    // 23: new Set(items?)
+    if tag == 23u8 {
+        let sid = alloc_set_obj(mut vm)
+        if args.len() > 0u64 && !is_nullish(args[0u64].clone()) {
+            let items = extract_iterable_items(mut vm, args[0u64].clone())
+            let i = 0u64
+            while i < items.len() {
+                set_add_item(mut vm, sid, items[i].clone())
+                i = i + 1u64
+            }
+        }
+        return .Normal(.SetObj(sid))
+    }
+    // 24: Error / TypeError / RangeError / ReferenceError / SyntaxError
+    if tag == 24u8 {
+        let kind = f.native_data
+        let (name, proto_oid) = if kind == 1u64 {
+            ("TypeError", vm.type_error_proto)
+        } else if kind == 2u64 {
+            ("RangeError", vm.range_error_proto)
+        } else if kind == 3u64 {
+            ("ReferenceError", vm.ref_error_proto)
+        } else if kind == 4u64 {
+            ("SyntaxError", vm.syntax_error_proto)
+        } else {
+            ("Error", vm.error_proto)
+        }
+        let oid = alloc_object_with_proto(mut vm, .Some(proto_oid), false)
+        let msg = if args.len() > 0u64 && !(args[0u64] is .Undefined) {
+            value_to_string(vm, args[0u64].clone())
+        } else {
+            ""
+        }
+        vm.objects[oid].props.insert("name", .Str(name.clone()))
+        vm.objects[oid].props.insert("message", .Str(msg.clone()))
+        vm.objects[oid].props.insert("stack", .Str("${name}: ${msg}"))
+        return .Normal(.Object(oid))
+    }
+    // 25: Symbol(desc?)
+    if tag == 25u8 {
+        let desc = if args.len() > 0u64 && !(args[0u64] is .Undefined) {
+            value_to_string(vm, args[0u64].clone())
+        } else {
+            ""
+        }
+        return .Normal(.Symbol(alloc_symbol(mut vm, desc)))
+    }
+    .Normal(.Undefined)
+}
+
+fn map_set_entry(mut vm: Vm, mid: u64, move key: JsValue, move val: JsValue) {
+    if mid >= vm.map_objs.len() {
+        return
+    }
+    let i = 0u64
+    while i < vm.map_objs[mid].entries.len() {
+        if same_value_zero(vm.map_objs[mid].entries[i].key.clone(), key) {
+            vm.map_objs[mid].entries[i].val = move val
+            return
+        }
+        i = i + 1u64
+    }
+    vm.map_objs[mid].entries.push(MapEntry { key: move key, val: move val })
+}
+
+fn set_add_item(mut vm: Vm, sid: u64, move item: JsValue) {
+    if sid >= vm.set_objs.len() {
+        return
+    }
+    let i = 0u64
+    while i < vm.set_objs[sid].items.len() {
+        if same_value_zero(vm.set_objs[sid].items[i].clone(), item) {
+            return
+        }
+        i = i + 1u64
+    }
+    vm.set_objs[sid].items.push(move item)
 }
 
 pub fn call_native_fn(mut vm: Vm, nid: u32, move this_val: JsValue, move args: Vec<JsValue>) -> Flow {
@@ -105,7 +574,6 @@ pub fn call_native_fn(mut vm: Vm, nid: u32, move this_val: JsValue, move args: V
     if nid == 10u32 { return .Normal(.Number(std.f64.floor(value_to_number(arg_or_undef(args, 0u64))))) }
     if nid == 11u32 { return .Normal(.Number(std.f64.ceil(value_to_number(arg_or_undef(args, 0u64))))) }
     if nid == 12u32 {
-        // JS Math.round rounds half towards +Infinity: floor(x + 0.5)
         let x = value_to_number(arg_or_undef(args, 0u64))
         return .Normal(.Number(std.f64.floor(x + 0.5f64)))
     }
@@ -205,12 +673,129 @@ pub fn call_native_fn(mut vm: Vm, nid: u32, move this_val: JsValue, move args: V
         }
         return .Normal(move target)
     }
-    // Array.isArray
+    if nid == 44u32 {
+        // Object.create(proto)
+        let p = arg_or_undef(args, 0u64)
+        let (proto_opt, is_null) = match p {
+            .Null => (Option.None<u64>, true),
+            .Object(poid) => (Option.Some(poid), false),
+            _ => { return .Throw(.Str("TypeError: Object prototype may only be an Object or null")) },
+        }
+        let oid = alloc_object_with_proto(mut vm, proto_opt, is_null)
+        return .Normal(.Object(oid))
+    }
+    if nid == 45u32 {
+        // Object.getPrototypeOf(obj)
+        let v = arg_or_undef(args, 0u64)
+        if v is .Object(oid) && oid < vm.objects.len() {
+            if vm.objects[oid].proto is .Some(poid) {
+                return .Normal(.Object(poid))
+            }
+        }
+        return .Normal(.Null)
+    }
+    if nid == 46u32 {
+        // Object.setPrototypeOf(obj, proto)
+        let target = arg_or_undef(args, 0u64)
+        let p = arg_or_undef(args, 1u64)
+        if target is .Object(oid) && oid < vm.objects.len() {
+            match p {
+                .Null => {
+                    vm.objects[oid].proto = .None
+                    vm.objects[oid].null_proto = true
+                },
+                .Object(poid) => {
+                    vm.objects[oid].proto = .Some(poid)
+                    vm.objects[oid].null_proto = false
+                },
+                _ => { return .Throw(.Str("TypeError: Object prototype may only be an Object or null")) },
+            }
+        }
+        return .Normal(move target)
+    }
+    if nid == 47u32 {
+        // Object.defineProperty(obj, prop, descriptor)
+        let target = arg_or_undef(args, 0u64)
+        let prop = value_to_string(vm, arg_or_undef(args, 1u64))
+        let desc = arg_or_undef(args, 2u64)
+        if target is .Object(oid) && oid < vm.objects.len() {
+            if desc is .Object(doid) && doid < vm.objects.len() {
+                if vm.objects[doid].props.get_cloned_str("get") is .Some(gfn) {
+                    vm.objects[oid].getters.insert(prop.clone(), move gfn)
+                }
+                if vm.objects[doid].props.get_cloned_str("set") is .Some(sfn) {
+                    vm.objects[oid].setters.insert(prop.clone(), move sfn)
+                }
+                if vm.objects[doid].props.get_cloned_str("value") is .Some(val) {
+                    vm.objects[oid].props.insert(prop.clone(), move val)
+                }
+            }
+        }
+        return .Normal(move target)
+    }
+    if nid == 48u32 {
+        // Object.hasOwn(obj, prop)
+        let target = arg_or_undef(args, 0u64)
+        let prop = value_to_string(vm, arg_or_undef(args, 1u64))
+        let has = match target {
+            .Object(oid) => oid < vm.objects.len() && (vm.objects[oid].props.contains(prop) || vm.objects[oid].getters.contains(prop) || vm.objects[oid].setters.contains(prop)),
+            .Array(aid) => {
+                if aid < vm.arrays.len() {
+                    if prop == "length" { true }
+                    else { parse_array_index(prop) is .Some(idx) && idx < vm.arrays[aid].len() }
+                } else { false }
+            },
+            _ => false,
+        }
+        return .Normal(.Bool(has))
+    }
+    if nid == 49u32 {
+        // Object.fromEntries(entries)
+        let oid = alloc_object(mut vm)
+        let items = extract_iterable_items(mut vm, arg_or_undef(args, 0u64))
+        let i = 0u64
+        while i < items.len() {
+            if items[i] is .Array(paid) && paid < vm.arrays.len() {
+                let k = if vm.arrays[paid].len() > 0u64 { value_to_string(vm, vm.arrays[paid][0u64].clone()) } else { "undefined" }
+                let v = if vm.arrays[paid].len() > 1u64 { vm.arrays[paid][1u64].clone() } else { JsValue.Undefined }
+                vm.objects[oid].props.insert(move k, move v)
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Object(oid))
+    }
+    // Array.*
     if nid == 50u32 {
         let v = arg_or_undef(args, 0u64)
         return .Normal(.Bool(v is .Array(_)))
     }
-    // Global conversions
+    if nid == 51u32 {
+        // Array.from(iterable, mapFn?)
+        let src = arg_or_undef(args, 0u64)
+        let items = extract_iterable_items(mut vm, src)
+        if args.len() >= 2u64 && is_callable(args[1u64].clone()) {
+            let map_fn = args[1u64].clone()
+            let mapped = Vec.new()
+            let i = 0u64
+            while i < items.len() {
+                let cargs = Vec.new()
+                cargs.push(items[i].clone())
+                cargs.push(JsValue.Number(i.to_f64()))
+                match call_value(mut vm, map_fn, .Undefined, move cargs) {
+                    .Normal(mv) => mapped.push(move mv),
+                    other => { return other },
+                }
+                i = i + 1u64
+            }
+            return .Normal(.Array(alloc_array(mut vm, move mapped)))
+        }
+        return .Normal(.Array(alloc_array(mut vm, move items)))
+    }
+    if nid == 52u32 {
+        // Array.of(...items)
+        return .Normal(.Array(alloc_array(mut vm, move args)))
+    }
+    // Global conversions & queueMicrotask
     if nid == 60u32 {
         let s = value_to_string(vm, arg_or_undef(args, 0u64))
         let r_opt: Option<i64> = if args.len() >= 2u64 && !(args[1u64] is .Undefined) {
@@ -241,6 +826,166 @@ pub fn call_native_fn(mut vm: Vm, nid: u32, move this_val: JsValue, move args: V
     if nid == 66u32 {
         return .Normal(.Bool(value_to_bool(arg_or_undef(args, 0u64))))
     }
+    if nid == 67u32 {
+        let cb = arg_or_undef(args, 0u64)
+        if is_callable(cb) {
+            vm.microtasks.push(.RunCallback(move cb))
+        }
+        return .Normal(.Undefined)
+    }
+    // Promise static combinators
+    if nid == 70u32 {
+        let v = arg_or_undef(args, 0u64)
+        if v is .Promise(_) {
+            return .Normal(move v)
+        }
+        let pid = alloc_promise(mut vm)
+        resolve_promise(mut vm, pid, move v)
+        return .Normal(.Promise(pid))
+    }
+    if nid == 71u32 {
+        let r = arg_or_undef(args, 0u64)
+        let pid = alloc_promise(mut vm)
+        reject_promise(mut vm, pid, move r)
+        return .Normal(.Promise(pid))
+    }
+    if nid == 72u32 {
+        // Promise.all(iterable)
+        let items = extract_iterable_items(mut vm, arg_or_undef(args, 0u64))
+        let out_pid = alloc_promise(mut vm)
+        if items.len() == 0u64 {
+            resolve_promise(mut vm, out_pid, .Array(alloc_array(mut vm, Vec.new())))
+            return .Normal(.Promise(out_pid))
+        }
+        let results = Vec.new()
+        let i = 0u64
+        while i < items.len() {
+            results.push(JsValue.Undefined)
+            i = i + 1u64
+        }
+        let res_aid = alloc_array(mut vm, move results)
+        let state_oid = alloc_object(mut vm)
+        vm.objects[state_oid].props.insert("results", .Array(res_aid))
+        vm.objects[state_oid].props.insert("pid", .Number(out_pid.to_f64()))
+        vm.objects[state_oid].props.insert("remaining", .Number(items.len().to_f64()))
+        let rej_fid = alloc_native_tag_func(mut vm, 2u8, out_pid, Vec.new(), .Undefined)
+        let j = 0u64
+        while j < items.len() {
+            let p_id = if items[j] is .Promise(ep) {
+                ep
+            } else {
+                let np = alloc_promise(mut vm)
+                resolve_promise(mut vm, np, items[j].clone())
+                np
+            }
+            let ba = Vec.new()
+            ba.push(JsValue.Number(j.to_f64()))
+            let on_f = alloc_native_tag_func(mut vm, 6u8, state_oid, move ba, .Undefined)
+            let _ = promise_then(mut vm, p_id, .Some(.Function(on_f)), .Some(.Function(rej_fid)))
+            j = j + 1u64
+        }
+        return .Normal(.Promise(out_pid))
+    }
+    if nid == 73u32 {
+        // Promise.race(iterable)
+        let items = extract_iterable_items(mut vm, arg_or_undef(args, 0u64))
+        let out_pid = alloc_promise(mut vm)
+        let res_fid = alloc_native_tag_func(mut vm, 1u8, out_pid, Vec.new(), .Undefined)
+        let rej_fid = alloc_native_tag_func(mut vm, 2u8, out_pid, Vec.new(), .Undefined)
+        let i = 0u64
+        while i < items.len() {
+            let p_id = if items[i] is .Promise(ep) {
+                ep
+            } else {
+                let np = alloc_promise(mut vm)
+                resolve_promise(mut vm, np, items[i].clone())
+                np
+            }
+            let _ = promise_then(mut vm, p_id, .Some(.Function(res_fid)), .Some(.Function(rej_fid)))
+            i = i + 1u64
+        }
+        return .Normal(.Promise(out_pid))
+    }
+    if nid == 74u32 {
+        // Promise.allSettled(iterable)
+        let items = extract_iterable_items(mut vm, arg_or_undef(args, 0u64))
+        let out_pid = alloc_promise(mut vm)
+        if items.len() == 0u64 {
+            resolve_promise(mut vm, out_pid, .Array(alloc_array(mut vm, Vec.new())))
+            return .Normal(.Promise(out_pid))
+        }
+        let results = Vec.new()
+        let i = 0u64
+        while i < items.len() {
+            results.push(JsValue.Undefined)
+            i = i + 1u64
+        }
+        let res_aid = alloc_array(mut vm, move results)
+        let state_oid = alloc_object(mut vm)
+        vm.objects[state_oid].props.insert("results", .Array(res_aid))
+        vm.objects[state_oid].props.insert("pid", .Number(out_pid.to_f64()))
+        vm.objects[state_oid].props.insert("remaining", .Number(items.len().to_f64()))
+        let j = 0u64
+        while j < items.len() {
+            let p_id = if items[j] is .Promise(ep) {
+                ep
+            } else {
+                let np = alloc_promise(mut vm)
+                resolve_promise(mut vm, np, items[j].clone())
+                np
+            }
+            let ba1 = Vec.new()
+            ba1.push(JsValue.Number(j.to_f64()))
+            let ba2 = Vec.new()
+            ba2.push(JsValue.Number(j.to_f64()))
+            let on_f = alloc_native_tag_func(mut vm, 7u8, state_oid, move ba1, .Undefined)
+            let on_r = alloc_native_tag_func(mut vm, 8u8, state_oid, move ba2, .Undefined)
+            let _ = promise_then(mut vm, p_id, .Some(.Function(on_f)), .Some(.Function(on_r)))
+            j = j + 1u64
+        }
+        return .Normal(.Promise(out_pid))
+    }
+    if nid == 75u32 {
+        // Promise.any(iterable)
+        let items = extract_iterable_items(mut vm, arg_or_undef(args, 0u64))
+        let out_pid = alloc_promise(mut vm)
+        if items.len() == 0u64 {
+            let agg_oid = alloc_object_with_proto(mut vm, .Some(vm.error_proto), false)
+            vm.objects[agg_oid].props.insert("name", .Str("AggregateError"))
+            vm.objects[agg_oid].props.insert("message", .Str("All promises were rejected"))
+            vm.objects[agg_oid].props.insert("errors", .Array(alloc_array(mut vm, Vec.new())))
+            reject_promise(mut vm, out_pid, .Object(agg_oid))
+            return .Normal(.Promise(out_pid))
+        }
+        let errs = Vec.new()
+        let i = 0u64
+        while i < items.len() {
+            errs.push(JsValue.Undefined)
+            i = i + 1u64
+        }
+        let errs_aid = alloc_array(mut vm, move errs)
+        let state_oid = alloc_object(mut vm)
+        vm.objects[state_oid].props.insert("errors", .Array(errs_aid))
+        vm.objects[state_oid].props.insert("pid", .Number(out_pid.to_f64()))
+        vm.objects[state_oid].props.insert("remaining", .Number(items.len().to_f64()))
+        let res_fid = alloc_native_tag_func(mut vm, 1u8, out_pid, Vec.new(), .Undefined)
+        let j = 0u64
+        while j < items.len() {
+            let p_id = if items[j] is .Promise(ep) {
+                ep
+            } else {
+                let np = alloc_promise(mut vm)
+                resolve_promise(mut vm, np, items[j].clone())
+                np
+            }
+            let ba = Vec.new()
+            ba.push(JsValue.Number(j.to_f64()))
+            let on_r = alloc_native_tag_func(mut vm, 9u8, state_oid, move ba, .Undefined)
+            let _ = promise_then(mut vm, p_id, .Some(.Function(res_fid)), .Some(.Function(on_r)))
+            j = j + 1u64
+        }
+        return .Normal(.Promise(out_pid))
+    }
     .Normal(.Undefined)
 }
 
@@ -248,6 +993,48 @@ pub fn call_method(mut vm: Vm, move recv: JsValue, prop: str, move args: Vec<JsV
     match recv {
         .Array(aid) => call_array_method(mut vm, aid, prop, move args),
         .Str(s) => call_string_method(mut vm, s, prop, move args),
+        .Promise(pid) => call_promise_method(mut vm, pid, prop, move args),
+        .RegExp(rid) => call_regexp_method(mut vm, rid, prop, move args),
+        .MapObj(mid) => call_map_method(mut vm, mid, prop, move args),
+        .SetObj(sid) => call_set_method(mut vm, sid, prop, move args),
+        .Symbol(sym_id) => {
+            if prop == "toString" {
+                let d = if sym_id < vm.symbols.len() { vm.symbols[sym_id].clone() } else { "" }
+                return .Normal(.Str("Symbol(${d})"))
+            }
+            .Throw(.Str("TypeError: symbol.${prop} is not a function"))
+        },
+        .Function(fid) => {
+            if prop == "call" {
+                let this_arg = arg_or_undef(args, 0u64)
+                let cargs = Vec.new()
+                let i = 1u64
+                while i < args.len() {
+                    cargs.push(args[i].clone())
+                    i = i + 1u64
+                }
+                return call_js_func(mut vm, fid, move this_arg, move cargs)
+            }
+            if prop == "apply" {
+                let this_arg = arg_or_undef(args, 0u64)
+                let cargs = if args.len() >= 2u64 { extract_iterable_items(mut vm, args[1u64].clone()) } else { Vec.new() }
+                return call_js_func(mut vm, fid, move this_arg, move cargs)
+            }
+            if prop == "bind" {
+                let this_arg = arg_or_undef(args, 0u64)
+                let ba = Vec.new()
+                ba.push(JsValue.Function(fid))
+                let i = 1u64
+                while i < args.len() {
+                    ba.push(args[i].clone())
+                    i = i + 1u64
+                }
+                let bfid = alloc_native_tag_func(mut vm, 5u8, 0u64, move ba, move this_arg)
+                return .Normal(.Function(bfid))
+            }
+            let fn_val = get_property(mut vm, .Function(fid), prop)
+            call_value(mut vm, fn_val, .Function(fid), move args)
+        },
         .DomDocument => call_document_method(mut vm, prop, move args),
         .DomElement(nid) => call_dom_element_method(mut vm, nid, prop, move args),
         .Object(oid) => {
@@ -255,12 +1042,298 @@ pub fn call_method(mut vm: Vm, move recv: JsValue, prop: str, move args: Vec<JsV
                 return call_classlist_method(mut vm, nid, prop, move args)
             }
             let fn_val = get_property(mut vm, .Object(oid), prop)
-            call_value(mut vm, fn_val, .Object(oid), move args)
+            if is_callable(fn_val) {
+                return call_value(mut vm, fn_val, .Object(oid), move args)
+            }
+            // Object.prototype built-in methods (unless created with Object.create(null))
+            if oid < vm.objects.len() && !vm.objects[oid].null_proto {
+                if prop == "hasOwnProperty" {
+                    let key = value_to_string(vm, arg_or_undef(args, 0u64))
+                    let has = vm.objects[oid].props.contains(key) || vm.objects[oid].getters.contains(key) || vm.objects[oid].setters.contains(key)
+                    return .Normal(.Bool(has))
+                }
+                if prop == "toString" {
+                    return .Normal(.Str(value_to_string(vm, .Object(oid))))
+                }
+                if prop == "valueOf" {
+                    return .Normal(.Object(oid))
+                }
+            }
+            .Throw(.Str("TypeError: obj.${prop} is not a function"))
         },
         _ => {
             let fn_val = get_property(mut vm, recv, prop)
             call_value(mut vm, fn_val, move recv, move args)
         },
+    }
+}
+
+fn call_promise_method(mut vm: Vm, pid: u64, method: str, move args: Vec<JsValue>) -> Flow {
+    if method == "then" {
+        let on_f: Option<JsValue> = if args.len() >= 1u64 && is_callable(args[0u64].clone()) { .Some(args[0u64].clone()) } else { .None }
+        let on_r: Option<JsValue> = if args.len() >= 2u64 && is_callable(args[1u64].clone()) { .Some(args[1u64].clone()) } else { .None }
+        return .Normal(.Promise(promise_then(mut vm, pid, move on_f, move on_r)))
+    }
+    if method == "catch" {
+        let on_r: Option<JsValue> = if args.len() >= 1u64 && is_callable(args[0u64].clone()) { .Some(args[0u64].clone()) } else { .None }
+        return .Normal(.Promise(promise_then(mut vm, pid, .None, move on_r)))
+    }
+    if method == "finally" {
+        let cb = arg_or_undef(args, 0u64)
+        if !is_callable(cb) {
+            return .Normal(.Promise(promise_then(mut vm, pid, .None, .None)))
+        }
+        let ba1 = Vec.new()
+        ba1.push(cb.clone())
+        let ba2 = Vec.new()
+        ba2.push(move cb)
+        let wf = alloc_native_tag_func(mut vm, 3u8, 0u64, move ba1, .Undefined)
+        let wr = alloc_native_tag_func(mut vm, 4u8, 0u64, move ba2, .Undefined)
+        return .Normal(.Promise(promise_then(mut vm, pid, .Some(.Function(wf)), .Some(.Function(wr)))))
+    }
+    .Throw(.Str("TypeError: promise.${method} is not a function"))
+}
+
+fn match_to_exec_array(mut vm: Vm, input: str, m: RegExpMatch) -> u64 {
+    let items = Vec.new()
+    let i = 0u64
+    while i < m.groups.len() {
+        if m.groups[i] is .Some((gs, ge)) {
+            items.push(JsValue.Str(bytes_slice_to_str(input, gs, ge)))
+        } else {
+            items.push(JsValue.Undefined)
+        }
+        i = i + 1u64
+    }
+    let aid = alloc_array(mut vm, move items)
+    set_array_prop(mut vm, aid, "index", .Number(m.start_char.to_f64()))
+    set_array_prop(mut vm, aid, "input", .Str(input.clone()))
+    aid
+}
+
+fn call_regexp_method(mut vm: Vm, rid: u64, method: str, move args: Vec<JsValue>) -> Flow {
+    if rid >= vm.regexps.len() {
+        return .Throw(.Str("TypeError: invalid RegExp"))
+    }
+    let input = value_to_string(vm, arg_or_undef(args, 0u64))
+    if method == "test" {
+        let start_c = if vm.regexps[rid].flag_g { vm.regexps[rid].last_index } else { 0u64 }
+        let m_opt = regex_exec(vm.regexps[rid], input, start_c)
+        if m_opt is .Some(m) {
+            if vm.regexps[rid].flag_g {
+                vm.regexps[rid].last_index = m.end_char
+            }
+            return .Normal(.Bool(true))
+        }
+        if vm.regexps[rid].flag_g {
+            vm.regexps[rid].last_index = 0u64
+        }
+        return .Normal(.Bool(false))
+    }
+    if method == "exec" {
+        let start_c = if vm.regexps[rid].flag_g { vm.regexps[rid].last_index } else { 0u64 }
+        let m_opt = regex_exec(vm.regexps[rid], input, start_c)
+        if m_opt is .Some(m) {
+            if vm.regexps[rid].flag_g {
+                vm.regexps[rid].last_index = m.end_char
+            }
+            let aid = match_to_exec_array(mut vm, input, m)
+            return .Normal(.Array(aid))
+        }
+        if vm.regexps[rid].flag_g {
+            vm.regexps[rid].last_index = 0u64
+        }
+        return .Normal(.Null)
+    }
+    if method == "toString" {
+        let pat = vm.regexps[rid].pattern.clone()
+        let fl = vm.regexps[rid].flags.clone()
+        return .Normal(.Str("/${pat}/${fl}"))
+    }
+    .Throw(.Str("TypeError: regexp.${method} is not a function"))
+}
+
+fn call_map_method(mut vm: Vm, mid: u64, method: str, move args: Vec<JsValue>) -> Flow {
+    if mid >= vm.map_objs.len() {
+        return .Throw(.Str("TypeError: invalid Map"))
+    }
+    if method == "set" {
+        map_set_entry(mut vm, mid, arg_or_undef(args, 0u64), arg_or_undef(args, 1u64))
+        return .Normal(.MapObj(mid))
+    }
+    if method == "get" {
+        let k = arg_or_undef(args, 0u64)
+        let i = 0u64
+        while i < vm.map_objs[mid].entries.len() {
+            if same_value_zero(vm.map_objs[mid].entries[i].key.clone(), k) {
+                return .Normal(vm.map_objs[mid].entries[i].val.clone())
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Undefined)
+    }
+    if method == "has" {
+        let k = arg_or_undef(args, 0u64)
+        let i = 0u64
+        while i < vm.map_objs[mid].entries.len() {
+            if same_value_zero(vm.map_objs[mid].entries[i].key.clone(), k) {
+                return .Normal(.Bool(true))
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Bool(false))
+    }
+    if method == "delete" {
+        let k = arg_or_undef(args, 0u64)
+        let found = false
+        let kept = Vec.new()
+        let i = 0u64
+        while i < vm.map_objs[mid].entries.len() {
+            if !found && same_value_zero(vm.map_objs[mid].entries[i].key.clone(), k) {
+                found = true
+            } else {
+                kept.push(vm.map_objs[mid].entries[i].clone())
+            }
+            i = i + 1u64
+        }
+        vm.map_objs[mid].entries = move kept
+        return .Normal(.Bool(found))
+    }
+    if method == "clear" {
+        vm.map_objs[mid].entries.clear()
+        return .Normal(.Undefined)
+    }
+    if method == "keys" {
+        let out = Vec.new()
+        let i = 0u64
+        while i < vm.map_objs[mid].entries.len() {
+            out.push(vm.map_objs[mid].entries[i].key.clone())
+            i = i + 1u64
+        }
+        return .Normal(.Array(alloc_array(mut vm, move out)))
+    }
+    if method == "values" {
+        let out = Vec.new()
+        let i = 0u64
+        while i < vm.map_objs[mid].entries.len() {
+            out.push(vm.map_objs[mid].entries[i].val.clone())
+            i = i + 1u64
+        }
+        return .Normal(.Array(alloc_array(mut vm, move out)))
+    }
+    if method == "entries" {
+        let out = Vec.new()
+        let ents = vm.map_objs[mid].entries.clone()
+        let i = 0u64
+        while i < ents.len() {
+            let pair = Vec.new()
+            pair.push(ents[i].key.clone())
+            pair.push(ents[i].val.clone())
+            out.push(JsValue.Array(alloc_array(mut vm, move pair)))
+            i = i + 1u64
+        }
+        return .Normal(.Array(alloc_array(mut vm, move out)))
+    }
+    if method == "forEach" {
+        let cb = arg_or_undef(args, 0u64)
+        let ents = vm.map_objs[mid].entries.clone()
+        let i = 0u64
+        while i < ents.len() {
+            let cargs = Vec.new()
+            cargs.push(ents[i].val.clone())
+            cargs.push(ents[i].key.clone())
+            cargs.push(.MapObj(mid))
+            match call_value(mut vm, cb, .Undefined, move cargs) {
+                .Normal(_) => {},
+                other => { return other },
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Undefined)
+    }
+    .Throw(.Str("TypeError: map.${method} is not a function"))
+}
+
+fn call_set_method(mut vm: Vm, sid: u64, method: str, move args: Vec<JsValue>) -> Flow {
+    if sid >= vm.set_objs.len() {
+        return .Throw(.Str("TypeError: invalid Set"))
+    }
+    if method == "add" {
+        set_add_item(mut vm, sid, arg_or_undef(args, 0u64))
+        return .Normal(.SetObj(sid))
+    }
+    if method == "has" {
+        let v = arg_or_undef(args, 0u64)
+        let i = 0u64
+        while i < vm.set_objs[sid].items.len() {
+            if same_value_zero(vm.set_objs[sid].items[i].clone(), v) {
+                return .Normal(.Bool(true))
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Bool(false))
+    }
+    if method == "delete" {
+        let v = arg_or_undef(args, 0u64)
+        let found = false
+        let kept = Vec.new()
+        let i = 0u64
+        while i < vm.set_objs[sid].items.len() {
+            if !found && same_value_zero(vm.set_objs[sid].items[i].clone(), v) {
+                found = true
+            } else {
+                kept.push(vm.set_objs[sid].items[i].clone())
+            }
+            i = i + 1u64
+        }
+        vm.set_objs[sid].items = move kept
+        return .Normal(.Bool(found))
+    }
+    if method == "clear" {
+        vm.set_objs[sid].items.clear()
+        return .Normal(.Undefined)
+    }
+    if method == "values" || method == "keys" {
+        let out = vm.set_objs[sid].items.clone()
+        return .Normal(.Array(alloc_array(mut vm, move out)))
+    }
+    if method == "forEach" {
+        let cb = arg_or_undef(args, 0u64)
+        let items = vm.set_objs[sid].items.clone()
+        let i = 0u64
+        while i < items.len() {
+            let cargs = Vec.new()
+            cargs.push(items[i].clone())
+            cargs.push(items[i].clone())
+            cargs.push(.SetObj(sid))
+            match call_value(mut vm, cb, .Undefined, move cargs) {
+                .Normal(_) => {},
+                other => { return other },
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Undefined)
+    }
+    .Throw(.Str("TypeError: set.${method} is not a function"))
+}
+
+fn flatten_array_into(vm: Vm, aid: u64, depth: i64, mut out: Vec<JsValue>) {
+    if aid >= vm.arrays.len() {
+        return
+    }
+    let items = vm.arrays[aid].clone()
+    let i = 0u64
+    while i < items.len() {
+        let it = items[i].clone()
+        if depth > 0i64 {
+            if it is .Array(nested) {
+                flatten_array_into(vm, nested, depth - 1i64, mut out)
+                i = i + 1u64
+                continue
+            }
+        }
+        out.push(move it)
+        i = i + 1u64
     }
 }
 
@@ -365,6 +1438,25 @@ fn call_array_method(mut vm: Vm, aid: u64, method: str, move args: Vec<JsValue>)
         }
         return .Normal(.Array(alloc_array(mut vm, move out)))
     }
+    if method == "flat" {
+        let depth = if args.len() >= 1u64 && !(args[0u64] is .Undefined) {
+            value_to_i64_clamp(args[0u64].clone())
+        } else {
+            1i64
+        }
+        let out = Vec.new()
+        flatten_array_into(vm, aid, depth, mut out)
+        return .Normal(.Array(alloc_array(mut vm, move out)))
+    }
+    if method == "at" {
+        let len = vm.arrays[aid].len().to_i64()
+        let idx = value_to_i64_clamp(arg_or_undef(args, 0u64))
+        if idx < 0i64 { idx = len + idx }
+        if idx < 0i64 || idx >= len {
+            return .Normal(.Undefined)
+        }
+        return .Normal(vm.arrays[aid][idx.to_u64()].clone())
+    }
     if method == "reverse" {
         vm.arrays[aid].reverse()
         return .Normal(.Array(aid))
@@ -384,7 +1476,7 @@ fn call_array_method(mut vm: Vm, aid: u64, method: str, move args: Vec<JsValue>)
         let needle = arg_or_undef(args, 0u64)
         let i = 0u64
         while i < vm.arrays[aid].len() {
-            if js_strict_eq(vm.arrays[aid][i].clone(), needle) {
+            if same_value_zero(vm.arrays[aid][i].clone(), needle) {
                 return .Normal(.Bool(true))
             }
             i = i + 1u64
@@ -399,7 +1491,7 @@ fn call_array_method(mut vm: Vm, aid: u64, method: str, move args: Vec<JsValue>)
         while i < items.len() {
             let cargs = Vec.new()
             cargs.push(items[i].clone())
-            cargs.push(.Number(i.to_f64()))
+            cargs.push(JsValue.Number(i.to_f64()))
             cargs.push(.Array(aid))
             match call_value(mut vm, cb, .Undefined, move cargs) {
                 .Normal(v) => { out.push(move v) },
@@ -417,7 +1509,7 @@ fn call_array_method(mut vm: Vm, aid: u64, method: str, move args: Vec<JsValue>)
         while i < items.len() {
             let cargs = Vec.new()
             cargs.push(items[i].clone())
-            cargs.push(.Number(i.to_f64()))
+            cargs.push(JsValue.Number(i.to_f64()))
             cargs.push(.Array(aid))
             match call_value(mut vm, cb, .Undefined, move cargs) {
                 .Normal(v) => {
@@ -438,7 +1530,7 @@ fn call_array_method(mut vm: Vm, aid: u64, method: str, move args: Vec<JsValue>)
         while i < items.len() {
             let cargs = Vec.new()
             cargs.push(items[i].clone())
-            cargs.push(.Number(i.to_f64()))
+            cargs.push(JsValue.Number(i.to_f64()))
             cargs.push(.Array(aid))
             match call_value(mut vm, cb, .Undefined, move cargs) {
                 .Normal(_) => {},
@@ -466,7 +1558,7 @@ fn call_array_method(mut vm: Vm, aid: u64, method: str, move args: Vec<JsValue>)
             let cargs = Vec.new()
             cargs.push(move acc)
             cargs.push(items[i].clone())
-            cargs.push(.Number(i.to_f64()))
+            cargs.push(JsValue.Number(i.to_f64()))
             cargs.push(.Array(aid))
             match call_value(mut vm, cb, .Undefined, move cargs) {
                 .Normal(v) => { acc = move v },
@@ -483,7 +1575,7 @@ fn call_array_method(mut vm: Vm, aid: u64, method: str, move args: Vec<JsValue>)
         while i < items.len() {
             let cargs = Vec.new()
             cargs.push(items[i].clone())
-            cargs.push(.Number(i.to_f64()))
+            cargs.push(JsValue.Number(i.to_f64()))
             cargs.push(.Array(aid))
             match call_value(mut vm, cb, .Undefined, move cargs) {
                 .Normal(v) => {
@@ -504,7 +1596,7 @@ fn call_array_method(mut vm: Vm, aid: u64, method: str, move args: Vec<JsValue>)
         while i < items.len() {
             let cargs = Vec.new()
             cargs.push(items[i].clone())
-            cargs.push(.Number(i.to_f64()))
+            cargs.push(JsValue.Number(i.to_f64()))
             cargs.push(.Array(aid))
             match call_value(mut vm, cb, .Undefined, move cargs) {
                 .Normal(v) => {
@@ -525,7 +1617,7 @@ fn call_array_method(mut vm: Vm, aid: u64, method: str, move args: Vec<JsValue>)
         while i < items.len() {
             let cargs = Vec.new()
             cargs.push(items[i].clone())
-            cargs.push(.Number(i.to_f64()))
+            cargs.push(JsValue.Number(i.to_f64()))
             cargs.push(.Array(aid))
             match call_value(mut vm, cb, .Undefined, move cargs) {
                 .Normal(v) => {
@@ -546,7 +1638,7 @@ fn call_array_method(mut vm: Vm, aid: u64, method: str, move args: Vec<JsValue>)
         while i < items.len() {
             let cargs = Vec.new()
             cargs.push(items[i].clone())
-            cargs.push(.Number(i.to_f64()))
+            cargs.push(JsValue.Number(i.to_f64()))
             cargs.push(.Array(aid))
             match call_value(mut vm, cb, .Undefined, move cargs) {
                 .Normal(v) => {
@@ -566,17 +1658,147 @@ fn call_array_method(mut vm: Vm, aid: u64, method: str, move args: Vec<JsValue>)
     .Throw(.Str("TypeError: array.${method} is not a function"))
 }
 
+fn replace_with_regex(mut vm: Vm, s: str, rid: u64, repl_val: JsValue, force_global: bool) -> Flow {
+    if rid >= vm.regexps.len() {
+        return .Normal(.Str(s.clone()))
+    }
+    let re = vm.regexps[rid].clone()
+    let do_global = force_global || re.flag_g
+    let matches = if do_global {
+        regex_find_all(re, s)
+    } else {
+        let out = Vec.new()
+        if regex_exec_at_byte(re, s, 0u64) is .Some(m) {
+            out.push(move m)
+        }
+        out
+    }
+    if matches.len() == 0u64 {
+        return .Normal(.Str(s.clone()))
+    }
+    let is_fn = is_callable(repl_val)
+    let repl_str = if is_fn { "" } else { value_to_string(vm, repl_val) }
+    let out = ""
+    let cursor = 0u64
+    let i = 0u64
+    while i < matches.len() {
+        let m = matches[i].clone()
+        out.push(bytes_slice_to_str(s, cursor, m.start_byte))
+        if is_fn {
+            let cargs = Vec.new()
+            let gi = 0u64
+            while gi < m.groups.len() {
+                if m.groups[gi] is .Some((gs, ge)) {
+                    cargs.push(JsValue.Str(bytes_slice_to_str(s, gs, ge)))
+                } else {
+                    cargs.push(JsValue.Undefined)
+                }
+                gi = gi + 1u64
+            }
+            cargs.push(JsValue.Number(m.start_char.to_f64()))
+            cargs.push(.Str(s.clone()))
+            match call_value(mut vm, repl_val, .Undefined, move cargs) {
+                .Normal(rv) => out.push(value_to_string(vm, rv)),
+                other => { return other },
+            }
+        } else {
+            out.push(regex_replace_expand(repl_str, s, m))
+        }
+        cursor = m.end_byte
+        i = i + 1u64
+    }
+    out.push(bytes_slice_to_str(s, cursor, s.len()))
+    .Normal(.Str(move out))
+}
+
 fn call_string_method(mut vm: Vm, s: str, method: str, move args: Vec<JsValue>) -> Flow {
     if method == "trim" { return .Normal(.Str(std.text.trim(s))) }
     if method == "trimStart" { return .Normal(.Str(std.text.trim_start(s))) }
     if method == "trimEnd" { return .Normal(.Str(std.text.trim_end(s))) }
     if method == "toLowerCase" { return .Normal(.Str(std.text.ascii_lower_str(s))) }
     if method == "toUpperCase" { return .Normal(.Str(std.text.ascii_upper_str(s))) }
+    if method == "match" {
+        let re_arg = arg_or_undef(args, 0u64)
+        let rid = match re_arg {
+            .RegExp(id) => id,
+            _ => {
+                let pat = value_to_string(vm, re_arg)
+                match regex_compile(pat, "") {
+                    .Ok(r) => alloc_regexp(mut vm, move r),
+                    .Err(msg) => { return .Throw(.Str(move msg)) },
+                }
+            },
+        }
+        if rid >= vm.regexps.len() {
+            return .Normal(.Null)
+        }
+        if vm.regexps[rid].flag_g {
+            let ms = regex_find_all(vm.regexps[rid], s)
+            if ms.len() == 0u64 {
+                return .Normal(.Null)
+            }
+            let out = Vec.new()
+            let i = 0u64
+            while i < ms.len() {
+                out.push(JsValue.Str(bytes_slice_to_str(s, ms[i].start_byte, ms[i].end_byte)))
+                i = i + 1u64
+            }
+            return .Normal(.Array(alloc_array(mut vm, move out)))
+        }
+        if regex_exec_at_byte(vm.regexps[rid], s, 0u64) is .Some(m) {
+            return .Normal(.Array(match_to_exec_array(mut vm, s, m)))
+        }
+        return .Normal(.Null)
+    }
+    if method == "search" {
+        let re_arg = arg_or_undef(args, 0u64)
+        let re_obj = match re_arg {
+            .RegExp(rid) => {
+                if rid >= vm.regexps.len() { return .Normal(.Number(-1.0f64)) }
+                vm.regexps[rid].clone()
+            },
+            _ => {
+                let pat = value_to_string(vm, re_arg)
+                match regex_compile(pat, "") {
+                    .Ok(r) => r,
+                    .Err(msg) => { return .Throw(.Str(move msg)) },
+                }
+            },
+        }
+        if regex_exec_at_byte(re_obj, s, 0u64) is .Some(m) {
+            return .Normal(.Number(m.start_char.to_f64()))
+        }
+        return .Normal(.Number(-1.0f64))
+    }
     if method == "split" {
         let out = Vec.new()
         if args.len() == 0u64 || args[0u64] is .Undefined {
             out.push(JsValue.Str(s.clone()))
             return .Normal(.Array(alloc_array(mut vm, move out)))
+        }
+        if args[0u64] is .RegExp(rid) {
+            if rid < vm.regexps.len() {
+                let ms = regex_find_all(vm.regexps[rid], s)
+                let cursor = 0u64
+                let i = 0u64
+                while i < ms.len() {
+                    let m = ms[i].clone()
+                    out.push(.Str(bytes_slice_to_str(s, cursor, m.start_byte)))
+                    let gi = 1u64
+                    while gi < m.groups.len() {
+                        if m.groups[gi] is .Some((gs, ge)) {
+                            out.push(.Str(bytes_slice_to_str(s, gs, ge)))
+                        } else {
+                            out.push(.Undefined)
+                        }
+                        gi = gi + 1u64
+                    }
+                    cursor = m.end_byte
+                    i = i + 1u64
+                }
+                out.push(.Str(bytes_slice_to_str(s, cursor, s.len())))
+                return .Normal(.Array(alloc_array(mut vm, move out)))
+            }
         }
         let sep = value_to_string(vm, args[0u64].clone())
         if sep.len() == 0u64 {
@@ -666,13 +1888,23 @@ fn call_string_method(mut vm: Vm, s: str, method: str, move args: Vec<JsValue>) 
         return .Normal(.Bool(std.text.ends_with(s, suffix)))
     }
     if method == "replace" {
-        let needle = value_to_string(vm, arg_or_undef(args, 0u64))
-        let repl = value_to_string(vm, arg_or_undef(args, 1u64))
+        let first = arg_or_undef(args, 0u64)
+        let repl_v = arg_or_undef(args, 1u64)
+        if first is .RegExp(rid) {
+            return replace_with_regex(mut vm, s, rid, repl_v, false)
+        }
+        let needle = value_to_string(vm, first)
+        let repl = value_to_string(vm, repl_v)
         return .Normal(.Str(str_replace_first(s, needle, repl)))
     }
     if method == "replaceAll" {
-        let needle = value_to_string(vm, arg_or_undef(args, 0u64))
-        let repl = value_to_string(vm, arg_or_undef(args, 1u64))
+        let first = arg_or_undef(args, 0u64)
+        let repl_v = arg_or_undef(args, 1u64)
+        if first is .RegExp(rid) {
+            return replace_with_regex(mut vm, s, rid, repl_v, true)
+        }
+        let needle = value_to_string(vm, first)
+        let repl = value_to_string(vm, repl_v)
         return .Normal(.Str(str_replace_all(s, needle, repl)))
     }
     if method == "charAt" {
@@ -857,7 +2089,6 @@ fn matches_simple_selector(node: DomNodeSnapshot, raw_sel: str) -> bool {
         let cls = bytes_slice_to_str(sel, 1u64, sel.len())
         return node_has_class(node.classes, cls)
     }
-    // Support simple tag.cls or tag#id
     let i = 0u64
     while i < sel.len() {
         let b = sel.byte(i)

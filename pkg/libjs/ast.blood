@@ -71,6 +71,7 @@ pub struct ObjPropAst {
     pub key_expr: Option<u64>,
     pub value: u64,
     pub is_spread: bool,
+    pub kind: u8,
 }
 
 @derive(Copy)
@@ -84,6 +85,29 @@ pub struct FuncParamAst {
     pub default_expr: Option<u64>,
 }
 
+pub struct ClassMethodAst {
+    pub name: str,
+    pub params: Vec<FuncParamAst>,
+    pub rest_param: Option<str>,
+    pub body: u64,
+    pub is_static: bool,
+    pub kind: u8,
+    pub is_async: bool,
+}
+
+pub struct ClassFieldAst {
+    pub name: str,
+    pub init: Option<u64>,
+    pub is_static: bool,
+}
+
+pub struct ClassDefAst {
+    pub name: str,
+    pub super_expr: Option<u64>,
+    pub fields: Vec<ClassFieldAst>,
+    pub methods: Vec<ClassMethodAst>,
+}
+
 pub enum Expr {
     Undefined,
     Null,
@@ -95,7 +119,11 @@ pub enum Expr {
     Array(Vec<ArrayElemAst>),
     Object(Vec<ObjPropAst>),
     Template { parts: Vec<str>, exprs: Vec<u64> },
-    Function { name: str, params: Vec<FuncParamAst>, rest_param: Option<str>, body: u64, is_arrow: bool },
+    Function { name: str, params: Vec<FuncParamAst>, rest_param: Option<str>, body: u64, is_arrow: bool, is_async: bool },
+    ClassExpr(ClassDefAst),
+    SuperCall { args: Vec<ArrayElemAst> },
+    SuperMember { prop: str },
+    Await(u64),
     Unary { op: UnaryOp, arg: u64 },
     Update { op_inc: bool, prefix: bool, arg: u64 },
     Binary { op: BinOp, left: u64, right: u64 },
@@ -127,7 +155,8 @@ pub enum Stmt {
     Expr(u64),
     Block(Vec<u64>),
     VarDecl { kind: VarKind, decls: Vec<VarDeclAst> },
-    FuncDecl { name: str, params: Vec<FuncParamAst>, rest_param: Option<str>, body: u64 },
+    FuncDecl { name: str, params: Vec<FuncParamAst>, rest_param: Option<str>, body: u64, is_async: bool },
+    ClassDecl(ClassDefAst),
     If { cond: u64, then_s: u64, else_s: Option<u64> },
     While { cond: u64, body: u64 },
     DoWhile { body: u64, cond: u64 },

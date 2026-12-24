@@ -13,6 +13,11 @@ pub enum JsValue {
     Array(u64),
     Function(u64),
     NativeFn(u32),
+    Promise(u64),
+    RegExp(u64),
+    MapObj(u64),
+    SetObj(u64),
+    Symbol(u64),
     DomElement(u64),
     DomDocument,
 }
@@ -73,6 +78,11 @@ pub fn value_to_bool(v: JsValue) -> bool {
         .Array(_) => true,
         .Function(_) => true,
         .NativeFn(_) => true,
+        .Promise(_) => true,
+        .RegExp(_) => true,
+        .MapObj(_) => true,
+        .SetObj(_) => true,
+        .Symbol(_) => true,
         .DomElement(_) => true,
         .DomDocument => true,
     }
@@ -89,6 +99,11 @@ pub fn value_typeof(v: JsValue) -> str {
         .Array(_) => "object",
         .Function(_) => "function",
         .NativeFn(_) => "function",
+        .Promise(_) => "object",
+        .RegExp(_) => "object",
+        .MapObj(_) => "object",
+        .SetObj(_) => "object",
+        .Symbol(_) => "symbol",
         .DomElement(_) => "object",
         .DomDocument => "object",
     }
@@ -130,6 +145,11 @@ pub fn value_to_number(v: JsValue) -> f64 {
         .Array(_) => std.f64.NAN,
         .Function(_) => std.f64.NAN,
         .NativeFn(_) => std.f64.NAN,
+        .Promise(_) => std.f64.NAN,
+        .RegExp(_) => std.f64.NAN,
+        .MapObj(_) => std.f64.NAN,
+        .SetObj(_) => std.f64.NAN,
+        .Symbol(_) => std.f64.NAN,
         .DomElement(_) => std.f64.NAN,
         .DomDocument => std.f64.NAN,
     }
@@ -542,6 +562,11 @@ pub fn js_strict_eq(a: JsValue, b: JsValue) -> bool {
         (.Array(x), .Array(y)) => x == y,
         (.Function(x), .Function(y)) => x == y,
         (.NativeFn(x), .NativeFn(y)) => x == y,
+        (.Promise(x), .Promise(y)) => x == y,
+        (.RegExp(x), .RegExp(y)) => x == y,
+        (.MapObj(x), .MapObj(y)) => x == y,
+        (.SetObj(x), .SetObj(y)) => x == y,
+        (.Symbol(x), .Symbol(y)) => x == y,
         (.DomElement(x), .DomElement(y)) => x == y,
         (.DomDocument, .DomDocument) => true,
         _ => false,
@@ -574,7 +599,39 @@ pub fn value_to_string(vm: Vm, v: JsValue) -> str {
         .Bool(b) => if b { "true" } else { "false" },
         .Number(n) => number_to_str(n),
         .Str(s) => s.clone(),
-        .Object(_) => "[object Object]",
+        .Object(oid) => {
+            if oid < vm.objects.len() {
+                if vm.objects[oid].props.get_cloned_str("name") is .Some(nm) {
+                    if vm.objects[oid].props.get_cloned_str("message") is .Some(msg) {
+                        let ns = value_to_string(vm, nm)
+                        let ms = value_to_string(vm, msg)
+                        if ms.len() > 0u64 {
+                            return "${ns}: ${ms}"
+                        }
+                        return ns
+                    }
+                }
+            }
+            "[object Object]"
+        },
+        .Promise(_) => "[object Promise]",
+        .RegExp(rid) => {
+            if rid < vm.regexps.len() {
+                let pat = vm.regexps[rid].pattern.clone()
+                let fl = vm.regexps[rid].flags.clone()
+                return "/${pat}/${fl}"
+            }
+            "/(?:)/"
+        },
+        .MapObj(_) => "[object Map]",
+        .SetObj(_) => "[object Set]",
+        .Symbol(sym_id) => {
+            if sym_id < vm.symbols.len() {
+                let d = vm.symbols[sym_id].clone()
+                return "Symbol(${d})"
+            }
+            "Symbol()"
+        },
         .Array(aid) => {
             if aid >= vm.arrays.len() {
                 return ""

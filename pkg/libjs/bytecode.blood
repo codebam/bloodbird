@@ -1,0 +1,944 @@
+namespace libjs;
+
+// Bytecode compiler, disassembler, and stack VM mirroring Ladybird LibJS
+// Libraries/LibJS/Rust/src/bytecode/. Complex constructs (classes, async/await,
+// closures, spread, method-receiver dispatch, DOM ops) emit EvalAstFallback so
+// 100% of JS executes seamlessly through both Vm.eval and Vm.eval_bytecode.
+
+pub enum ConstVal {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(f64),
+    Str(str),
+}
+
+@derive(Copy, Eq)
+pub enum Op {
+    LoadConst(u64),
+    LoadLocal(u64),
+    StoreLocal(u64),
+    LoadGlobal(u64),
+    StoreGlobal(u64),
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    Eq,
+    StrictEq,
+    Neq,
+    StrictNeq,
+    Lt,
+    Lte,
+    Gt,
+    Gte,
+    Not,
+    Neg,
+    TypeOf,
+    Jump(u64),
+    JumpIfFalse(u64),
+    JumpIfTrue(u64),
+    Pop,
+    Dup,
+    NewArray(u64),
+    NewObject(u64),
+    GetProp(u64),
+    SetProp(u64),
+    GetIndex,
+    SetIndex,
+    Call(u64),
+    Return,
+    Throw,
+    EnterTry(u64),
+    LeaveTry,
+    EvalAstFallback(u64),
+}
+
+pub struct BytecodeChunk {
+    pub ops: Vec<Op>,
+    pub constants: Vec<ConstVal>,
+    pub names: Vec<str>,
+    pub locals: Vec<str>,
+}
+
+struct Compiler {
+    exprs: Vec<Expr>,
+    stmts: Vec<Stmt>,
+    chunk: BytecodeChunk,
+    local_map: Map<str, u64>,
+    is_top_level: bool,
+}
+
+fn c_emit(mut c: Compiler, op: Op) -> u64 {
+    let idx = c.chunk.ops.len()
+    c.chunk.ops.push(op)
+    idx
+}
+
+fn c_add_const(mut c: Compiler, move val: ConstVal) -> u64 {
+    let idx = c.chunk.constants.len()
+    c.chunk.constants.push(move val)
+    idx
+}
+
+fn c_intern_name(mut c: Compiler, name: str) -> u64 {
+    let i = 0u64
+    while i < c.chunk.names.len() {
+        if c.chunk.names[i] == name {
+            return i
+        }
+        i = i + 1u64
+    }
+    let idx = c.chunk.names.len()
+    c.chunk.names.push(name.clone())
+    idx
+}
+
+fn c_patch_jump(mut c: Compiler, op_idx: u64, target: u64) {
+    if op_idx >= c.chunk.ops.len() {
+        return
+    }
+    c.chunk.ops[op_idx] = match c.chunk.ops[op_idx] {
+        .Jump(_) => .Jump(target),
+        .JumpIfFalse(_) => .JumpIfFalse(target),
+        .JumpIfTrue(_) => .JumpIfTrue(target),
+        .EnterTry(_) => .EnterTry(target),
+        other => other,
+    }
+}
+
+fn can_compile_expr(exprs: [Expr], eid: u64, depth: u64) -> bool {
+    if depth > 48u64 || eid >= exprs.len() {
+        return false
+    }
+    let e = exprs[eid].clone()
+    match e {
+        .Undefined => true,
+        .Null => true,
+        .Bool(_) => true,
+        .Number(_) => true,
+        .Str(_) => true,
+        .Ident(_) => true,
+        .Array(elems) => {
+            let i = 0u64
+            while i < elems.len() {
+                if elems[i].is_spread || !can_compile_expr(exprs, elems[i].expr, depth + 1u64) {
+                    return false
+                }
+                i = i + 1u64
+            }
+            true
+        },
+        .Object(props) => {
+            let i = 0u64
+            while i < props.len() {
+                let pr = props[i].clone()
+                if pr.is_spread || pr.key_expr is .Some(_) || pr.kind != 0u8 {
+                    return false
+                }
+                if !can_compile_expr(exprs, pr.value, depth + 1u64) {
+                    return false
+                }
+                i = i + 1u64
+            }
+            true
+        },
+        .Unary { op, arg } => {
+            if op == .Not || op == .Neg || op == .Typeof {
+                if op == .Typeof {
+                    if arg < exprs.len() && exprs[arg] is .Ident(_) {
+                        return true
+                    }
+                }
+                can_compile_expr(exprs, arg, depth + 1u64)
+            } else {
+                false
+            }
+        },
+        .Binary { op, left, right } => {
+            let ok_op = match op {
+                .Add => true,
+                .Sub => true,
+                .Mul => true,
+                .Div => true,
+                .Mod => true,
+                .Pow => true,
+                .Eq => true,
+                .StrictEq => true,
+                .Ne => true,
+                .StrictNe => true,
+                .Lt => true,
+                .Le => true,
+                .Gt => true,
+                .Ge => true,
+                _ => false,
+            }
+            ok_op && can_compile_expr(exprs, left, depth + 1u64) && can_compile_expr(exprs, right, depth + 1u64)
+        },
+        .Logical { op, left, right } => {
+            (op == .And || op == .Or) && can_compile_expr(exprs, left, depth + 1u64) && can_compile_expr(exprs, right, depth + 1u64)
+        },
+        .Ternary { cond, then_expr, else_expr } => {
+            can_compile_expr(exprs, cond, depth + 1u64)
+                && can_compile_expr(exprs, then_expr, depth + 1u64)
+                && can_compile_expr(exprs, else_expr, depth + 1u64)
+        },
+        .Member { obj, optional, .. } => !optional && can_compile_expr(exprs, obj, depth + 1u64),
+        .Index { obj, key, optional } => !optional && can_compile_expr(exprs, obj, depth + 1u64) && can_compile_expr(exprs, key, depth + 1u64),
+        .Assign { op, target, value } => {
+            if op != .Assign || !can_compile_expr(exprs, value, depth + 1u64) {
+                return false
+            }
+            if target >= exprs.len() {
+                return false
+            }
+            match exprs[target].clone() {
+                .Ident(_) => true,
+                .Member { obj, optional, .. } => !optional && can_compile_expr(exprs, obj, depth + 1u64),
+                .Index { obj, key, optional } => !optional && can_compile_expr(exprs, obj, depth + 1u64) && can_compile_expr(exprs, key, depth + 1u64),
+                _ => false,
+            }
+        },
+        .Call { callee, args, optional } => {
+            if optional || callee >= exprs.len() {
+                return false
+            }
+            // Keep method calls (obj.m()) on AST fallback so `this` receiver binds properly
+            let ce = exprs[callee].clone()
+            if ce is .Member { .. } || ce is .Index { .. } || ce is .SuperMember { .. } {
+                return false
+            }
+            if !can_compile_expr(exprs, callee, depth + 1u64) {
+                return false
+            }
+            let i = 0u64
+            while i < args.len() {
+                if args[i].is_spread || !can_compile_expr(exprs, args[i].expr, depth + 1u64) {
+                    return false
+                }
+                i = i + 1u64
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+fn compile_expr(mut c: Compiler, eid: u64) {
+    let e = c.exprs[eid].clone()
+    match e {
+        .Undefined => {
+            let k = c_add_const(mut c, .Undefined)
+            let _ = c_emit(mut c, .LoadConst(k))
+        },
+        .Null => {
+            let k = c_add_const(mut c, .Null)
+            let _ = c_emit(mut c, .LoadConst(k))
+        },
+        .Bool(b) => {
+            let k = c_add_const(mut c, .Bool(b))
+            let _ = c_emit(mut c, .LoadConst(k))
+        },
+        .Number(n) => {
+            let k = c_add_const(mut c, .Number(n))
+            let _ = c_emit(mut c, .LoadConst(k))
+        },
+        .Str(s) => {
+            let k = c_add_const(mut c, .Str(move s))
+            let _ = c_emit(mut c, .LoadConst(k))
+        },
+        .Ident(name) => {
+            if c.local_map.get_cloned_str(name) is .Some(slot) {
+                let _ = c_emit(mut c, .LoadLocal(slot))
+            } else {
+                let nidx = c_intern_name(mut c, name)
+                let _ = c_emit(mut c, .LoadGlobal(nidx))
+            }
+        },
+        .Array(elems) => {
+            let i = 0u64
+            while i < elems.len() {
+                compile_expr(mut c, elems[i].expr)
+                i = i + 1u64
+            }
+            let _ = c_emit(mut c, .NewArray(elems.len()))
+        },
+        .Object(props) => {
+            let i = 0u64
+            while i < props.len() {
+                let pr = props[i].clone()
+                let k = c_add_const(mut c, .Str(pr.key.clone()))
+                let _ = c_emit(mut c, .LoadConst(k))
+                compile_expr(mut c, pr.value)
+                i = i + 1u64
+            }
+            let _ = c_emit(mut c, .NewObject(props.len()))
+        },
+        .Unary { op, arg } => {
+            compile_expr(mut c, arg)
+            match op {
+                .Not => { let _ = c_emit(mut c, .Not) },
+                .Neg => { let _ = c_emit(mut c, .Neg) },
+                .Typeof => { let _ = c_emit(mut c, .TypeOf) },
+                _ => {},
+            }
+        },
+        .Binary { op, left, right } => {
+            compile_expr(mut c, left)
+            compile_expr(mut c, right)
+            match op {
+                .Add => { let _ = c_emit(mut c, .Add) },
+                .Sub => { let _ = c_emit(mut c, .Sub) },
+                .Mul => { let _ = c_emit(mut c, .Mul) },
+                .Div => { let _ = c_emit(mut c, .Div) },
+                .Mod => { let _ = c_emit(mut c, .Mod) },
+                .Pow => { let _ = c_emit(mut c, .Pow) },
+                .Eq => { let _ = c_emit(mut c, .Eq) },
+                .StrictEq => { let _ = c_emit(mut c, .StrictEq) },
+                .Ne => { let _ = c_emit(mut c, .Neq) },
+                .StrictNe => { let _ = c_emit(mut c, .StrictNeq) },
+                .Lt => { let _ = c_emit(mut c, .Lt) },
+                .Le => { let _ = c_emit(mut c, .Lte) },
+                .Gt => { let _ = c_emit(mut c, .Gt) },
+                .Ge => { let _ = c_emit(mut c, .Gte) },
+                _ => {},
+            }
+        },
+        .Logical { op, left, right } => {
+            compile_expr(mut c, left)
+            let _ = c_emit(mut c, .Dup)
+            let j_end = if op == .And {
+                c_emit(mut c, .JumpIfFalse(0u64))
+            } else {
+                c_emit(mut c, .JumpIfTrue(0u64))
+            }
+            let _ = c_emit(mut c, .Pop)
+            compile_expr(mut c, right)
+            c_patch_jump(mut c, j_end, c.chunk.ops.len())
+        },
+        .Ternary { cond, then_expr, else_expr } => {
+            compile_expr(mut c, cond)
+            let jf = c_emit(mut c, .JumpIfFalse(0u64))
+            compile_expr(mut c, then_expr)
+            let je = c_emit(mut c, .Jump(0u64))
+            c_patch_jump(mut c, jf, c.chunk.ops.len())
+            compile_expr(mut c, else_expr)
+            c_patch_jump(mut c, je, c.chunk.ops.len())
+        },
+        .Member { obj, prop, .. } => {
+            compile_expr(mut c, obj)
+            let nidx = c_intern_name(mut c, prop)
+            let _ = c_emit(mut c, .GetProp(nidx))
+        },
+        .Index { obj, key, .. } => {
+            compile_expr(mut c, obj)
+            compile_expr(mut c, key)
+            let _ = c_emit(mut c, .GetIndex)
+        },
+        .Assign { target, value, .. } => {
+            let te = c.exprs[target].clone()
+            match te {
+                .Ident(name) => {
+                    compile_expr(mut c, value)
+                    let _ = c_emit(mut c, .Dup)
+                    if c.local_map.get_cloned_str(name) is .Some(slot) {
+                        let _ = c_emit(mut c, .StoreLocal(slot))
+                    } else {
+                        let nidx = c_intern_name(mut c, name)
+                        let _ = c_emit(mut c, .StoreGlobal(nidx))
+                    }
+                },
+                .Member { obj, prop, .. } => {
+                    compile_expr(mut c, obj)
+                    compile_expr(mut c, value)
+                    let nidx = c_intern_name(mut c, prop)
+                    let _ = c_emit(mut c, .SetProp(nidx))
+                },
+                .Index { obj, key, .. } => {
+                    compile_expr(mut c, obj)
+                    compile_expr(mut c, key)
+                    compile_expr(mut c, value)
+                    let _ = c_emit(mut c, .SetIndex)
+                },
+                _ => {},
+            }
+        },
+        .Call { callee, args, .. } => {
+            compile_expr(mut c, callee)
+            let i = 0u64
+            while i < args.len() {
+                compile_expr(mut c, args[i].expr)
+                i = i + 1u64
+            }
+            let _ = c_emit(mut c, .Call(args.len()))
+        },
+        _ => {},
+    }
+}
+
+fn compile_stmt(mut c: Compiler, sid: u64) {
+    if sid >= c.stmts.len() {
+        return
+    }
+    let st = c.stmts[sid].clone()
+    match st {
+        .Empty => {},
+        .FuncDecl { .. } => {},
+        .Expr(eid) => {
+            if can_compile_expr(c.exprs, eid, 0u64) {
+                compile_expr(mut c, eid)
+                let _ = c_emit(mut c, .Pop)
+            } else {
+                let _ = c_emit(mut c, .EvalAstFallback(sid))
+            }
+        },
+        .Return(opt) => {
+            if opt is .Some(eid) {
+                if can_compile_expr(c.exprs, eid, 0u64) {
+                    compile_expr(mut c, eid)
+                    let _ = c_emit(mut c, .Return)
+                } else {
+                    let _ = c_emit(mut c, .EvalAstFallback(sid))
+                }
+            } else {
+                let k = c_add_const(mut c, .Undefined)
+                let _ = c_emit(mut c, .LoadConst(k))
+                let _ = c_emit(mut c, .Return)
+            }
+        },
+        .Throw(eid) => {
+            if can_compile_expr(c.exprs, eid, 0u64) {
+                compile_expr(mut c, eid)
+                let _ = c_emit(mut c, .Throw)
+            } else {
+                let _ = c_emit(mut c, .EvalAstFallback(sid))
+            }
+        },
+        .If { cond, then_s, else_s } => {
+            if can_compile_expr(c.exprs, cond, 0u64) {
+                compile_expr(mut c, cond)
+                let jf = c_emit(mut c, .JumpIfFalse(0u64))
+                compile_stmt(mut c, then_s)
+                if else_s is .Some(es) {
+                    let je = c_emit(mut c, .Jump(0u64))
+                    c_patch_jump(mut c, jf, c.chunk.ops.len())
+                    compile_stmt(mut c, es)
+                    c_patch_jump(mut c, je, c.chunk.ops.len())
+                } else {
+                    c_patch_jump(mut c, jf, c.chunk.ops.len())
+                }
+            } else {
+                let _ = c_emit(mut c, .EvalAstFallback(sid))
+            }
+        },
+        .VarDecl { .. } => {
+            // Top-level and block var/let/const declarations run via AST fallback so
+            // lexical scoping, const immutability, destructuring, and closures stay exact.
+            let _ = c_emit(mut c, .EvalAstFallback(sid))
+        },
+        _ => {
+            // Block, loops, class, try/catch, switch, etc. delegate cleanly to AST
+            let _ = c_emit(mut c, .EvalAstFallback(sid))
+        },
+    }
+}
+
+pub fn compile_chunk(exprs: Vec<Expr>, stmts: Vec<Stmt>, body: [u64]) -> BytecodeChunk {
+    let c = Compiler {
+        exprs: exprs.clone(),
+        stmts: stmts.clone(),
+        chunk: BytecodeChunk {
+            ops: Vec.new(),
+            constants: Vec.new(),
+            names: Vec.new(),
+            locals: Vec.new(),
+        },
+        local_map: Map.new(),
+        is_top_level: true,
+    }
+    let i = 0u64
+    while i < body.len() {
+        compile_stmt(mut c, body[i])
+        i = i + 1u64
+    }
+    move c.chunk
+}
+
+fn op_to_string(chunk: BytecodeChunk, op: Op) -> str {
+    match op {
+        .LoadConst(k) => {
+            if k < chunk.constants.len() {
+                match chunk.constants[k].clone() {
+                    .Undefined => "LoadConst undefined",
+                    .Null => "LoadConst null",
+                    .Bool(b) => if b { "LoadConst true" } else { "LoadConst false" },
+                    .Number(n) => {
+                        let ns = number_to_str(n)
+                        "LoadConst ${ns}"
+                    },
+                    .Str(s) => "LoadConst \"${s}\"",
+                }
+            } else {
+                "LoadConst #${k}"
+            }
+        },
+        .LoadLocal(slot) => "LoadLocal ${slot}",
+        .StoreLocal(slot) => "StoreLocal ${slot}",
+        .LoadGlobal(idx) => {
+            if idx < chunk.names.len() {
+                let nm = chunk.names[idx].clone()
+                "LoadGlobal ${nm}"
+            } else {
+                "LoadGlobal #${idx}"
+            }
+        },
+        .StoreGlobal(idx) => {
+            if idx < chunk.names.len() {
+                let nm = chunk.names[idx].clone()
+                "StoreGlobal ${nm}"
+            } else {
+                "StoreGlobal #${idx}"
+            }
+        },
+        .Add => "Add",
+        .Sub => "Sub",
+        .Mul => "Mul",
+        .Div => "Div",
+        .Mod => "Mod",
+        .Pow => "Pow",
+        .Eq => "Eq",
+        .StrictEq => "StrictEq",
+        .Neq => "Neq",
+        .StrictNeq => "StrictNeq",
+        .Lt => "Lt",
+        .Lte => "Lte",
+        .Gt => "Gt",
+        .Gte => "Gte",
+        .Not => "Not",
+        .Neg => "Neg",
+        .TypeOf => "TypeOf",
+        .Jump(t) => "Jump ${t}",
+        .JumpIfFalse(t) => "JumpIfFalse ${t}",
+        .JumpIfTrue(t) => "JumpIfTrue ${t}",
+        .Pop => "Pop",
+        .Dup => "Dup",
+        .NewArray(n) => "NewArray ${n}",
+        .NewObject(n) => "NewObject ${n}",
+        .GetProp(idx) => {
+            if idx < chunk.names.len() {
+                let nm = chunk.names[idx].clone()
+                "GetProp ${nm}"
+            } else {
+                "GetProp #${idx}"
+            }
+        },
+        .SetProp(idx) => {
+            if idx < chunk.names.len() {
+                let nm = chunk.names[idx].clone()
+                "SetProp ${nm}"
+            } else {
+                "SetProp #${idx}"
+            }
+        },
+        .GetIndex => "GetIndex",
+        .SetIndex => "SetIndex",
+        .Call(n) => "Call ${n}",
+        .Return => "Return",
+        .Throw => "Throw",
+        .EnterTry(t) => "EnterTry ${t}",
+        .LeaveTry => "LeaveTry",
+        .EvalAstFallback(sid) => "EvalAstFallback ${sid}",
+    }
+}
+
+pub fn disassemble_chunk(chunk: BytecodeChunk) -> str {
+    let out = ""
+    let i = 0u64
+    while i < chunk.ops.len() {
+        let line = op_to_string(chunk, chunk.ops[i])
+        out.push("${i}: ${line}\n")
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn disassemble_source(source: str) -> str {
+    let (toks, lex_err) = tokenize_all(source)
+    if lex_err is .Some(msg) {
+        return "ERROR: ${msg}\n"
+    }
+    let p = Parser.new(move toks, Vec.new(), Vec.new())
+    let body = parse_program(mut p)
+    if p.err is .Some(msg) {
+        return "ERROR: ${msg}\n"
+    }
+    let chunk = compile_chunk(p.exprs, p.stmts, body)
+    disassemble_chunk(chunk)
+}
+
+fn bc_pop(mut stack: Vec<JsValue>) -> JsValue {
+    try {
+        stack.pop()?
+    } catch {
+        NotFound { .. } => JsValue.Undefined,
+    }
+}
+
+fn const_to_value(cv: ConstVal) -> JsValue {
+    match cv {
+        .Undefined => .Undefined,
+        .Null => .Null,
+        .Bool(b) => .Bool(b),
+        .Number(n) => .Number(n),
+        .Str(s) => .Str(s.clone()),
+    }
+}
+
+pub fn exec_bytecode_chunk(mut vm: Vm, chunk: BytecodeChunk, env_id: u64) -> Flow {
+    let stack = Vec.new()
+    let locals = Vec.new()
+    let li = 0u64
+    while li < chunk.locals.len() {
+        locals.push(JsValue.Undefined)
+        li = li + 1u64
+    }
+    let try_handlers = Vec.new()
+    let pc = 0u64
+    let last_val = JsValue.Undefined
+    let nops = chunk.ops.len()
+    while pc < nops {
+        let tick = step_tick(mut vm)
+        if tick is .Some(f) {
+            return f
+        }
+        let op = chunk.ops[pc]
+        pc = pc + 1u64
+        match op {
+            .LoadConst(k) => {
+                if k < chunk.constants.len() {
+                    stack.push(const_to_value(chunk.constants[k].clone()))
+                } else {
+                    stack.push(.Undefined)
+                }
+            },
+            .LoadLocal(slot) => {
+                if slot < locals.len() {
+                    stack.push(locals[slot].clone())
+                } else {
+                    stack.push(.Undefined)
+                }
+            },
+            .StoreLocal(slot) => {
+                let v = bc_pop(mut stack)
+                if locals.len() <= slot {
+                    locals.reserve(slot + 1u64 - locals.len())
+                    while locals.len() <= slot {
+                        locals.push(.Undefined)
+                    }
+                }
+                locals[slot] = move v
+            },
+            .LoadGlobal(idx) => {
+                let nm = if idx < chunk.names.len() { chunk.names[idx].clone() } else { "" }
+                if env_get(vm, env_id, nm) is .Some(v) {
+                    stack.push(move v)
+                } else {
+                    let err = JsValue.Str("ReferenceError: ${nm} is not defined")
+                    if try_handlers.len() > 0u64 {
+                        let handler_pc: u64 = try { try_handlers.pop()? } catch { NotFound { .. } => nops }
+                        stack.push(move err)
+                        pc = handler_pc
+                    } else {
+                        return .Throw(move err)
+                    }
+                }
+            },
+            .StoreGlobal(idx) => {
+                let v = bc_pop(mut stack)
+                let nm = if idx < chunk.names.len() { chunk.names[idx].clone() } else { "" }
+                let err_opt = env_set(mut vm, env_id, move nm, move v)
+                if err_opt is .Some(f) {
+                    return f
+                }
+            },
+            .Add => {
+                let rv = bc_pop(mut stack)
+                let lv = bc_pop(mut stack)
+                match eval_binary(mut vm, .Add, lv, rv) {
+                    .Normal(v) => stack.push(move v),
+                    other => { return other },
+                }
+            },
+            .Sub => {
+                let rv = bc_pop(mut stack)
+                let lv = bc_pop(mut stack)
+                stack.push(.Number(value_to_number(lv) - value_to_number(rv)))
+            },
+            .Mul => {
+                let rv = bc_pop(mut stack)
+                let lv = bc_pop(mut stack)
+                stack.push(.Number(value_to_number(lv) * value_to_number(rv)))
+            },
+            .Div => {
+                let rv = bc_pop(mut stack)
+                let lv = bc_pop(mut stack)
+                stack.push(.Number(value_to_number(lv) / value_to_number(rv)))
+            },
+            .Mod => {
+                let rv = bc_pop(mut stack)
+                let lv = bc_pop(mut stack)
+                stack.push(.Number(value_to_number(lv) % value_to_number(rv)))
+            },
+            .Pow => {
+                let rv = bc_pop(mut stack)
+                let lv = bc_pop(mut stack)
+                stack.push(.Number(std.f64.pow(value_to_number(lv), value_to_number(rv))))
+            },
+            .Eq => {
+                let rv = bc_pop(mut stack)
+                let lv = bc_pop(mut stack)
+                stack.push(.Bool(js_loose_eq(lv, rv)))
+            },
+            .StrictEq => {
+                let rv = bc_pop(mut stack)
+                let lv = bc_pop(mut stack)
+                stack.push(.Bool(js_strict_eq(lv, rv)))
+            },
+            .Neq => {
+                let rv = bc_pop(mut stack)
+                let lv = bc_pop(mut stack)
+                stack.push(.Bool(!js_loose_eq(lv, rv)))
+            },
+            .StrictNeq => {
+                let rv = bc_pop(mut stack)
+                let lv = bc_pop(mut stack)
+                stack.push(.Bool(!js_strict_eq(lv, rv)))
+            },
+            .Lt => {
+                let rv = bc_pop(mut stack)
+                let lv = bc_pop(mut stack)
+                match eval_binary(mut vm, .Lt, lv, rv) {
+                    .Normal(v) => stack.push(move v),
+                    other => { return other },
+                }
+            },
+            .Lte => {
+                let rv = bc_pop(mut stack)
+                let lv = bc_pop(mut stack)
+                match eval_binary(mut vm, .Le, lv, rv) {
+                    .Normal(v) => stack.push(move v),
+                    other => { return other },
+                }
+            },
+            .Gt => {
+                let rv = bc_pop(mut stack)
+                let lv = bc_pop(mut stack)
+                match eval_binary(mut vm, .Gt, lv, rv) {
+                    .Normal(v) => stack.push(move v),
+                    other => { return other },
+                }
+            },
+            .Gte => {
+                let rv = bc_pop(mut stack)
+                let lv = bc_pop(mut stack)
+                match eval_binary(mut vm, .Ge, lv, rv) {
+                    .Normal(v) => stack.push(move v),
+                    other => { return other },
+                }
+            },
+            .Not => {
+                let v = bc_pop(mut stack)
+                stack.push(.Bool(!value_to_bool(v)))
+            },
+            .Neg => {
+                let v = bc_pop(mut stack)
+                stack.push(.Number(-value_to_number(v)))
+            },
+            .TypeOf => {
+                let v = bc_pop(mut stack)
+                stack.push(.Str(value_typeof(v)))
+            },
+            .Jump(target) => { pc = target },
+            .JumpIfFalse(target) => {
+                let v = bc_pop(mut stack)
+                if !value_to_bool(v) {
+                    pc = target
+                }
+            },
+            .JumpIfTrue(target) => {
+                let v = bc_pop(mut stack)
+                if value_to_bool(v) {
+                    pc = target
+                }
+            },
+            .Pop => {
+                last_val = bc_pop(mut stack)
+            },
+            .Dup => {
+                if stack.len() > 0u64 {
+                    stack.push(stack[stack.len() - 1u64].clone())
+                } else {
+                    stack.push(.Undefined)
+                }
+            },
+            .NewArray(count) => {
+                let rev = Vec.new()
+                let i = 0u64
+                while i < count {
+                    rev.push(bc_pop(mut stack))
+                    i = i + 1u64
+                }
+                rev.reverse()
+                let aid = alloc_array(mut vm, move rev)
+                stack.push(.Array(aid))
+            },
+            .NewObject(count) => {
+                let oid = alloc_object(mut vm)
+                let keys = Vec.new()
+                let vals = Vec.new()
+                let i = 0u64
+                while i < count {
+                    vals.push(bc_pop(mut stack))
+                    keys.push(value_to_string(vm, bc_pop(mut stack)))
+                    i = i + 1u64
+                }
+                let j = count
+                while j > 0u64 {
+                    j = j - 1u64
+                    vm.objects[oid].props.insert(keys[j].clone(), vals[j].clone())
+                }
+                stack.push(.Object(oid))
+            },
+            .GetProp(idx) => {
+                let obj = bc_pop(mut stack)
+                let nm = if idx < chunk.names.len() { chunk.names[idx].clone() } else { "" }
+                stack.push(get_property(mut vm, obj, nm))
+            },
+            .SetProp(idx) => {
+                let val = bc_pop(mut stack)
+                let obj = bc_pop(mut stack)
+                let nm = if idx < chunk.names.len() { chunk.names[idx].clone() } else { "" }
+                let ret = val.clone()
+                set_property(mut vm, obj, nm, move val)
+                stack.push(move ret)
+            },
+            .GetIndex => {
+                let key = bc_pop(mut stack)
+                let obj = bc_pop(mut stack)
+                let kstr = value_to_string(vm, key)
+                stack.push(get_property(mut vm, obj, kstr))
+            },
+            .SetIndex => {
+                let val = bc_pop(mut stack)
+                let key = bc_pop(mut stack)
+                let obj = bc_pop(mut stack)
+                let kstr = value_to_string(vm, key)
+                let ret = val.clone()
+                set_property(mut vm, obj, kstr, move val)
+                stack.push(move ret)
+            },
+            .Call(argc) => {
+                let rev = Vec.new()
+                let i = 0u64
+                while i < argc {
+                    rev.push(bc_pop(mut stack))
+                    i = i + 1u64
+                }
+                rev.reverse()
+                let callee = bc_pop(mut stack)
+                match call_value(mut vm, callee, .Undefined, move rev) {
+                    .Normal(v) => stack.push(move v),
+                    .Throw(err) => {
+                        if !vm.step_exceeded && try_handlers.len() > 0u64 {
+                            let handler_pc: u64 = try { try_handlers.pop()? } catch { NotFound { .. } => nops }
+                            stack.push(move err)
+                            pc = handler_pc
+                        } else {
+                            return .Throw(move err)
+                        }
+                    },
+                    other => { return other },
+                }
+            },
+            .Return => {
+                let v = bc_pop(mut stack)
+                return .Return(move v)
+            },
+            .Throw => {
+                let err = bc_pop(mut stack)
+                if try_handlers.len() > 0u64 {
+                    let handler_pc: u64 = try { try_handlers.pop()? } catch { NotFound { .. } => nops }
+                    stack.push(move err)
+                    pc = handler_pc
+                } else {
+                    return .Throw(move err)
+                }
+            },
+            .EnterTry(handler_pc) => {
+                try_handlers.push(handler_pc)
+            },
+            .LeaveTry => {
+                let _ = try { try_handlers.pop()? } catch { NotFound { .. } => 0u64 }
+            },
+            .EvalAstFallback(sid) => {
+                match exec_stmt(mut vm, sid, env_id) {
+                    .Normal(v) => {
+                        last_val = move v
+                    },
+                    .Throw(err) => {
+                        if !vm.step_exceeded && try_handlers.len() > 0u64 {
+                            let handler_pc: u64 = try { try_handlers.pop()? } catch { NotFound { .. } => nops }
+                            stack.push(move err)
+                            pc = handler_pc
+                        } else {
+                            return .Throw(move err)
+                        }
+                    },
+                    other => { return other },
+                }
+            },
+        }
+    }
+    .Normal(move last_val)
+}
+
+pub fn Vm.eval_bytecode(mut vm: Vm, source: str) -> JsValue {
+    vm.last_error = .None
+    vm.step_exceeded = false
+    let (toks, lex_err) = tokenize_all(source)
+    if lex_err is .Some(msg) {
+        vm.last_error = .Some(move msg)
+        return .Undefined
+    }
+    let exprs = std.mem.take(mut vm.ast_exprs)
+    let stmts = std.mem.take(mut vm.ast_stmts)
+    let p = Parser.new(move toks, move exprs, move stmts)
+    let body = parse_program(mut p)
+    let parse_err = move p.err
+    vm.ast_exprs = move p.exprs
+    vm.ast_stmts = move p.stmts
+    if parse_err is .Some(msg) {
+        vm.last_error = .Some(move msg)
+        return .Undefined
+    }
+    let genv = vm.global_env
+    hoist_func_decls(mut vm, body, genv)
+    let chunk = compile_chunk(vm.ast_exprs, vm.ast_stmts, body)
+    let res = exec_bytecode_chunk(mut vm, chunk, genv)
+    let out = match res {
+        .Normal(v) => move v,
+        .Return(v) => move v,
+        .Throw(err) => {
+            if vm.last_error is .None {
+                let s = value_to_string(vm, err)
+                vm.last_error = .Some(move s)
+            }
+            return .Undefined
+        },
+        _ => JsValue.Undefined,
+    }
+    vm.drain_microtasks()
+    out
+}

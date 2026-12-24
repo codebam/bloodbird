@@ -1,11 +1,16 @@
 namespace libjs;
 
-// Tree-walking JavaScript VM with lexical environments (closures), heap arrays/objects,
-// DOM mirror with immediate read-after-write + dirty DomOp log, and step-limit guard.
+// JavaScript VM with lexical environments (closures), prototype chains,
+// ES6 classes/inheritance, Promises & FIFO microtask queue, async/await,
+// RegExp objects, Map/Set/Symbol built-ins, DOM mirror with immediate
+// read-after-write + dirty DomOp log, and step-limit guard.
 
 pub struct JsObject {
     pub props: Map<str, JsValue>,
+    pub getters: Map<str, JsValue>,
+    pub setters: Map<str, JsValue>,
     pub proto: Option<u64>,
+    pub null_proto: bool,
 }
 
 pub struct JsFunc {
@@ -15,8 +20,18 @@ pub struct JsFunc {
     pub rest_param: Option<str>,
     pub body: u64,
     pub is_arrow: bool,
+    pub is_async: bool,
     pub bound_this: JsValue,
     pub props: Map<str, JsValue>,
+    pub super_proto: Option<u64>,
+    pub super_ctor: Option<u64>,
+    pub parent_class: Option<u64>,
+    pub proto_oid: Option<u64>,
+    pub is_class_ctor: bool,
+    pub class_fields: Vec<ClassFieldAst>,
+    pub native_tag: u8,
+    pub native_data: u64,
+    pub bound_args: Vec<JsValue>,
 }
 
 pub struct Env {
@@ -25,12 +40,60 @@ pub struct Env {
     pub parent: Option<u64>,
 }
 
+pub enum PromiseState {
+    Pending,
+    Fulfilled(JsValue),
+    Rejected(JsValue),
+}
+
+pub struct PromiseReaction {
+    pub on_fulfilled: Option<JsValue>,
+    pub on_rejected: Option<JsValue>,
+    pub child_promise: u64,
+}
+
+pub struct JsPromise {
+    pub state: PromiseState,
+    pub reactions: Vec<PromiseReaction>,
+}
+
+pub struct AsyncResumeState {
+    pub promise_id: u64,
+    pub env_id: u64,
+    pub stmts: Vec<u64>,
+    pub next_idx: u64,
+    pub this_val: JsValue,
+    pub bind_name: Option<str>,
+    pub bind_const: bool,
+    pub is_return: bool,
+}
+
+pub enum Microtask {
+    RunCallback(JsValue),
+    SettleReaction { fulfilled: bool, value: JsValue, reaction: PromiseReaction },
+    ResumeAsync { fulfilled: bool, value: JsValue, state: AsyncResumeState },
+}
+
+pub struct MapEntry {
+    pub key: JsValue,
+    pub val: JsValue,
+}
+
+pub struct JsMapObj {
+    pub entries: Vec<MapEntry>,
+}
+
+pub struct JsSetObj {
+    pub items: Vec<JsValue>,
+}
+
 pub enum Flow {
     Normal(JsValue),
     Return(JsValue),
     Break,
     Continue,
     Throw(JsValue),
+    Suspended,
 }
 
 pub struct Vm {
@@ -47,7 +110,15 @@ pub struct Vm {
     pub global_env: u64,
     pub objects: Vec<JsObject>,
     pub arrays: Vec<Vec<JsValue>>,
+    pub array_props: Map<u64, Map<str, JsValue>>,
     pub funcs: Vec<JsFunc>,
+    pub promises: Vec<JsPromise>,
+    pub microtasks: Vec<Microtask>,
+    pub microtask_head: u64,
+    pub regexps: Vec<JsRegExp>,
+    pub map_objs: Vec<JsMapObj>,
+    pub set_objs: Vec<JsSetObj>,
+    pub symbols: Vec<str>,
     pub ast_exprs: Vec<Expr>,
     pub ast_stmts: Vec<Stmt>,
     pub dom_styles: Map<u64, Map<str, str>>,
@@ -57,9 +128,20 @@ pub struct Vm {
     pub node_to_classlist_obj: Map<u64, u64>,
     pub next_temp_dom_id: u64,
     pub this_stack: Vec<JsValue>,
+    pub super_proto_stack: Vec<Option<u64>>,
+    pub super_ctor_stack: Vec<Option<u64>>,
+    pub active_ctor_fields: Vec<Vec<ClassFieldAst>>,
     pub call_depth: u64,
     pub max_call_depth: u64,
     pub step_exceeded: bool,
+    // Built-in prototypes for instanceof / Error hierarchy
+    pub error_proto: u64,
+    pub type_error_proto: u64,
+    pub range_error_proto: u64,
+    pub ref_error_proto: u64,
+    pub syntax_error_proto: u64,
+    pub sym_iterator: u64,
+    pub sym_to_string_tag: u64,
 }
 
 pub fn Vm.new() -> Vm {
@@ -79,7 +161,15 @@ pub fn Vm.new() -> Vm {
         global_env: 0u64,
         objects: Vec.new(),
         arrays: Vec.new(),
+        array_props: Map.new(),
         funcs: Vec.new(),
+        promises: Vec.new(),
+        microtasks: Vec.new(),
+        microtask_head: 0u64,
+        regexps: Vec.new(),
+        map_objs: Vec.new(),
+        set_objs: Vec.new(),
+        symbols: Vec.new(),
         ast_exprs: Vec.new(),
         ast_stmts: Vec.new(),
         dom_styles: Map.new(),
@@ -89,9 +179,19 @@ pub fn Vm.new() -> Vm {
         node_to_classlist_obj: Map.new(),
         next_temp_dom_id: 1000000u64,
         this_stack: Vec.new(),
+        super_proto_stack: Vec.new(),
+        super_ctor_stack: Vec.new(),
+        active_ctor_fields: Vec.new(),
         call_depth: 0u64,
         max_call_depth: 256u64,
         step_exceeded: false,
+        error_proto: 0u64,
+        type_error_proto: 0u64,
+        range_error_proto: 0u64,
+        ref_error_proto: 0u64,
+        syntax_error_proto: 0u64,
+        sym_iterator: 0u64,
+        sym_to_string_tag: 0u64,
     }
     install_builtins(mut vm)
     vm
@@ -116,50 +216,55 @@ pub fn Vm.take_dom_ops(mut vm: Vm) -> Vec<DomOp> {
 }
 
 pub fn Vm.eval(mut vm: Vm, source: str) -> JsValue {
-    vm.last_error = .None
-    vm.step_exceeded = false
-    let (toks, lex_err) = tokenize_all(source)
-    if lex_err is .Some(msg) {
-        vm.last_error = .Some(move msg)
-        return .Undefined
-    }
-    let exprs = std.mem.take(mut vm.ast_exprs)
-    let stmts = std.mem.take(mut vm.ast_stmts)
-    let p = Parser.new(move toks, move exprs, move stmts)
-    let body = parse_program(mut p)
-    let parse_err = move p.err
-    vm.ast_exprs = move p.exprs
-    vm.ast_stmts = move p.stmts
-    if parse_err is .Some(msg) {
-        vm.last_error = .Some(move msg)
-        return .Undefined
-    }
-    let genv = vm.global_env
-    hoist_func_decls(mut vm, body, genv)
-    let last_val = JsValue.Undefined
-    let i = 0u64
-    while i < body.len() {
-        let sid = body[i]
-        match exec_stmt(mut vm, sid, genv) {
-            .Normal(v) => {
-                last_val = move v
-            },
-            .Return(v) => {
-                last_val = move v
-                break
-            },
-            .Throw(err) => {
-                if vm.last_error is .None {
-                    let s = value_to_string(vm, err)
-                    vm.last_error = .Some(move s)
-                }
-                return .Undefined
-            },
-            _ => {},
+    vm.eval_bytecode(source)
+}
+
+pub fn Vm.drain_microtasks(mut vm: Vm) {
+    while vm.microtask_head < vm.microtasks.len() {
+        if vm.step_exceeded {
+            break
         }
-        i = i + 1u64
+        let tick = step_tick(mut vm)
+        if tick is .Some(_) {
+            break
+        }
+        let idx = vm.microtask_head
+        vm.microtask_head = vm.microtask_head + 1u64
+        let task = vm.microtasks[idx].clone()
+        match task {
+            .RunCallback(cb) => {
+                let res = call_value(mut vm, cb, .Undefined, Vec.new())
+                if res is .Throw(err) {
+                    if vm.last_error is .None {
+                        vm.last_error = .Some(value_to_string(vm, err))
+                    }
+                }
+            },
+            .SettleReaction { fulfilled, value, reaction } => {
+                let handler_opt = if fulfilled { reaction.on_fulfilled } else { reaction.on_rejected }
+                if handler_opt is .Some(h) {
+                    let args = Vec.new()
+                    args.push(value)
+                    match call_value(mut vm, h, .Undefined, move args) {
+                        .Normal(res_v) => resolve_promise(mut vm, reaction.child_promise, move res_v),
+                        .Throw(err) => reject_promise(mut vm, reaction.child_promise, move err),
+                        _ => resolve_promise(mut vm, reaction.child_promise, .Undefined),
+                    }
+                } else if fulfilled {
+                    resolve_promise(mut vm, reaction.child_promise, move value)
+                } else {
+                    reject_promise(mut vm, reaction.child_promise, move value)
+                }
+            },
+            .ResumeAsync { fulfilled, value, state } => {
+                resume_async_state(mut vm, fulfilled, move value, move state)
+            },
+        }
     }
-    last_val
+    if vm.microtask_head >= vm.microtasks.len() && vm.microtasks.len() > 0u64 {
+        vm.microtasks.clear()
+        vm.microtask_head = 0u64
+    }
 }
 
 pub fn Vm.call_click(mut vm: Vm, node_id: u64) {
@@ -193,11 +298,30 @@ pub fn Vm.call_click(mut vm: Vm, node_id: u64) {
         }
         j = j + 1u64
     }
+    vm.drain_microtasks()
 }
 
 pub fn alloc_object(mut vm: Vm) -> u64 {
     let id = vm.objects.len()
-    vm.objects.push(JsObject { props: Map.new(), proto: .None })
+    vm.objects.push(JsObject {
+        props: Map.new(),
+        getters: Map.new(),
+        setters: Map.new(),
+        proto: .None,
+        null_proto: false,
+    })
+    id
+}
+
+pub fn alloc_object_with_proto(mut vm: Vm, proto: Option<u64>, null_proto: bool) -> u64 {
+    let id = vm.objects.len()
+    vm.objects.push(JsObject {
+        props: Map.new(),
+        getters: Map.new(),
+        setters: Map.new(),
+        proto: proto,
+        null_proto: null_proto,
+    })
     id
 }
 
@@ -219,6 +343,169 @@ pub fn alloc_func(mut vm: Vm, move f: JsFunc) -> u64 {
     id
 }
 
+priv fn make_simple_func(move name: str, env_id: u64, move params: Vec<FuncParamAst>, move rest_param: Option<str>, body: u64, is_arrow: bool, is_async: bool, move bound_this: JsValue) -> JsFunc {
+    JsFunc {
+        name: move name,
+        env_id: env_id,
+        params: move params,
+        rest_param: move rest_param,
+        body: body,
+        is_arrow: is_arrow,
+        is_async: is_async,
+        bound_this: move bound_this,
+        props: Map.new(),
+        super_proto: .None,
+        super_ctor: .None,
+        parent_class: .None,
+        proto_oid: .None,
+        is_class_ctor: false,
+        class_fields: Vec.new(),
+        native_tag: 0u8,
+        native_data: 0u64,
+        bound_args: Vec.new(),
+    }
+}
+
+pub fn alloc_native_tag_func(mut vm: Vm, tag: u8, data: u64, move bound_args: Vec<JsValue>, move bound_this: JsValue) -> u64 {
+    alloc_func(mut vm, JsFunc {
+        name: "",
+        env_id: vm.global_env,
+        params: Vec.new(),
+        rest_param: .None,
+        body: 0u64,
+        is_arrow: true,
+        is_async: false,
+        bound_this: move bound_this,
+        props: Map.new(),
+        super_proto: .None,
+        super_ctor: .None,
+        parent_class: .None,
+        proto_oid: .None,
+        is_class_ctor: false,
+        class_fields: Vec.new(),
+        native_tag: tag,
+        native_data: data,
+        bound_args: move bound_args,
+    })
+}
+
+pub fn alloc_promise(mut vm: Vm) -> u64 {
+    let id = vm.promises.len()
+    vm.promises.push(JsPromise { state: .Pending, reactions: Vec.new() })
+    id
+}
+
+pub fn alloc_regexp(mut vm: Vm, move re: JsRegExp) -> u64 {
+    let id = vm.regexps.len()
+    vm.regexps.push(move re)
+    id
+}
+
+pub fn alloc_map_obj(mut vm: Vm) -> u64 {
+    let id = vm.map_objs.len()
+    vm.map_objs.push(JsMapObj { entries: Vec.new() })
+    id
+}
+
+pub fn alloc_set_obj(mut vm: Vm) -> u64 {
+    let id = vm.set_objs.len()
+    vm.set_objs.push(JsSetObj { items: Vec.new() })
+    id
+}
+
+pub fn alloc_symbol(mut vm: Vm, desc: str) -> u64 {
+    let id = vm.symbols.len()
+    vm.symbols.push(desc.clone())
+    id
+}
+
+pub fn resolve_promise(mut vm: Vm, pid: u64, move val: JsValue) {
+    if pid >= vm.promises.len() {
+        return
+    }
+    if !(vm.promises[pid].state is .Pending) {
+        return
+    }
+    // Flatten nested Promises
+    if val is .Promise(other_pid) {
+        if other_pid == pid {
+            reject_promise(mut vm, pid, .Str("TypeError: Chaining cycle detected for promise"))
+            return
+        }
+        if other_pid < vm.promises.len() {
+            let st = vm.promises[other_pid].state.clone()
+            match st {
+                .Fulfilled(fv) => {
+                    resolve_promise(mut vm, pid, move fv)
+                },
+                .Rejected(rv) => {
+                    reject_promise(mut vm, pid, move rv)
+                },
+                .Pending => {
+                    vm.promises[other_pid].reactions.push(PromiseReaction {
+                        on_fulfilled: .None,
+                        on_rejected: .None,
+                        child_promise: pid,
+                    })
+                },
+            }
+            return
+        }
+    }
+    let reactions = std.mem.take(mut vm.promises[pid].reactions)
+    vm.promises[pid].state = .Fulfilled(val.clone())
+    let i = 0u64
+    while i < reactions.len() {
+        vm.microtasks.push(.SettleReaction {
+            fulfilled: true,
+            value: val.clone(),
+            reaction: reactions[i].clone(),
+        })
+        i = i + 1u64
+    }
+}
+
+pub fn reject_promise(mut vm: Vm, pid: u64, move reason: JsValue) {
+    if pid >= vm.promises.len() {
+        return
+    }
+    if !(vm.promises[pid].state is .Pending) {
+        return
+    }
+    let reactions = std.mem.take(mut vm.promises[pid].reactions)
+    vm.promises[pid].state = .Rejected(reason.clone())
+    let i = 0u64
+    while i < reactions.len() {
+        vm.microtasks.push(.SettleReaction {
+            fulfilled: false,
+            value: reason.clone(),
+            reaction: reactions[i].clone(),
+        })
+        i = i + 1u64
+    }
+}
+
+pub fn promise_then(mut vm: Vm, pid: u64, move on_f: Option<JsValue>, move on_r: Option<JsValue>) -> u64 {
+    let child = alloc_promise(mut vm)
+    if pid >= vm.promises.len() {
+        return child
+    }
+    let rx = PromiseReaction { on_fulfilled: move on_f, on_rejected: move on_r, child_promise: child }
+    let st = vm.promises[pid].state.clone()
+    match st {
+        .Pending => {
+            vm.promises[pid].reactions.push(move rx)
+        },
+        .Fulfilled(v) => {
+            vm.microtasks.push(.SettleReaction { fulfilled: true, value: move v, reaction: move rx })
+        },
+        .Rejected(r) => {
+            vm.microtasks.push(.SettleReaction { fulfilled: false, value: move r, reaction: move rx })
+        },
+    }
+    child
+}
+
 pub fn find_dom_node_index(vm: Vm, node_id: u64) -> Option<u64> {
     let i = 0u64
     while i < vm.dom_nodes.len() {
@@ -230,7 +517,7 @@ pub fn find_dom_node_index(vm: Vm, node_id: u64) -> Option<u64> {
     .None
 }
 
-fn step_tick(mut vm: Vm) -> Option<Flow> {
+pub fn step_tick(mut vm: Vm) -> Option<Flow> {
     vm.step_count = vm.step_count + 1u64
     if vm.step_count > vm.step_limit {
         vm.step_exceeded = true
@@ -240,7 +527,7 @@ fn step_tick(mut vm: Vm) -> Option<Flow> {
     .None
 }
 
-fn env_define(mut vm: Vm, env_id: u64, move name: str, move val: JsValue, is_const: bool) {
+pub fn env_define(mut vm: Vm, env_id: u64, move name: str, move val: JsValue, is_const: bool) {
     if env_id >= vm.envs.len() {
         return
     }
@@ -251,7 +538,7 @@ fn env_define(mut vm: Vm, env_id: u64, move name: str, move val: JsValue, is_con
     }
 }
 
-fn env_get(vm: Vm, env_id: u64, name: str) -> Option<JsValue> {
+pub fn env_get(vm: Vm, env_id: u64, name: str) -> Option<JsValue> {
     let cur = Option.Some(env_id)
     while cur is .Some(id) {
         if id >= vm.envs.len() {
@@ -266,7 +553,7 @@ fn env_get(vm: Vm, env_id: u64, name: str) -> Option<JsValue> {
     .None
 }
 
-fn env_set(mut vm: Vm, env_id: u64, move name: str, move val: JsValue) -> Option<Flow> {
+pub fn env_set(mut vm: Vm, env_id: u64, move name: str, move val: JsValue) -> Option<Flow> {
     let cur = Option.Some(env_id)
     while cur is .Some(id) {
         if id >= vm.envs.len() {
@@ -286,28 +573,203 @@ fn env_set(mut vm: Vm, env_id: u64, move name: str, move val: JsValue) -> Option
     .None
 }
 
-fn hoist_func_decls(mut vm: Vm, stmt_ids: [u64], env_id: u64) {
+pub fn hoist_func_decls(mut vm: Vm, stmt_ids: [u64], env_id: u64) {
     let i = 0u64
     while i < stmt_ids.len() {
         let sid = stmt_ids[i]
         if sid < vm.ast_stmts.len() {
             let s = vm.ast_stmts[sid].clone()
-            if s is .FuncDecl { name, params, rest_param, body } {
-                let fid = alloc_func(mut vm, JsFunc {
-                    name: name.clone(),
-                    env_id: env_id,
-                    params: move params,
-                    rest_param: move rest_param,
-                    body: body,
-                    is_arrow: false,
-                    bound_this: .Undefined,
-                    props: Map.new(),
-                })
+            if s is .FuncDecl { name, params, rest_param, body, is_async } {
+                let fid = alloc_func(mut vm, make_simple_func(
+                    name.clone(), env_id, move params, move rest_param, body, false, is_async, .Undefined
+                ))
                 env_define(mut vm, env_id, move name, .Function(fid), false)
             }
         }
         i = i + 1u64
     }
+}
+
+fn define_class(mut vm: Vm, def: ClassDefAst, env_id: u64) -> Flow {
+    let super_ctor_opt: Option<u64> = .None
+    let super_proto_opt: Option<u64> = .None
+    if def.super_expr is .Some(se) {
+        let sv = match eval_expr(mut vm, se, env_id) {
+            .Normal(v) => move v,
+            other => { return other },
+        }
+        match sv {
+            .Function(sfid) => {
+                super_ctor_opt = .Some(sfid)
+                if sfid < vm.funcs.len() {
+                    if vm.funcs[sfid].proto_oid is .Some(sp) {
+                        super_proto_opt = .Some(sp)
+                    } else if vm.funcs[sfid].props.get_cloned_str("prototype") is .Some(pv) {
+                        if pv is .Object(sp) {
+                            super_proto_opt = .Some(sp)
+                        }
+                    }
+                }
+            },
+            .Null => {},
+            _ => {
+                return .Throw(.Str("TypeError: Class extends value is not a constructor"))
+            },
+        }
+    }
+
+    let proto_oid = alloc_object_with_proto(mut vm, super_proto_opt, false)
+    let ctor_params = Vec.new()
+    let ctor_rest: Option<str> = .None
+    let ctor_body = 0u64
+    let has_ctor = false
+    let inst_fields = Vec.new()
+    let static_fields = Vec.new()
+    let i = 0u64
+    while i < def.fields.len() {
+        if def.fields[i].is_static {
+            static_fields.push(def.fields[i].clone())
+        } else {
+            inst_fields.push(def.fields[i].clone())
+        }
+        i = i + 1u64
+    }
+    let ctor_fid = alloc_func(mut vm, JsFunc {
+        name: def.name.clone(),
+        env_id: env_id,
+        params: Vec.new(),
+        rest_param: .None,
+        body: 0u64,
+        is_arrow: false,
+        is_async: false,
+        bound_this: .Undefined,
+        props: Map.new(),
+        super_proto: super_proto_opt,
+        super_ctor: super_ctor_opt,
+        parent_class: super_ctor_opt,
+        proto_oid: .Some(proto_oid),
+        is_class_ctor: true,
+        class_fields: move inst_fields,
+        native_tag: 0u8,
+        native_data: 0u64,
+        bound_args: Vec.new(),
+    })
+
+    let mi = 0u64
+    while mi < def.methods.len() {
+        let m = def.methods[mi].clone()
+        if m.kind == 3u8 {
+            has_ctor = true
+            ctor_params = move m.params
+            ctor_rest = move m.rest_param
+            ctor_body = m.body
+        } else {
+            let mf = JsFunc {
+                name: m.name.clone(),
+                env_id: env_id,
+                params: move m.params,
+                rest_param: move m.rest_param,
+                body: m.body,
+                is_arrow: false,
+                is_async: m.is_async,
+                bound_this: .Undefined,
+                props: Map.new(),
+                super_proto: super_proto_opt,
+                super_ctor: super_ctor_opt,
+                parent_class: .None,
+                proto_oid: .None,
+                is_class_ctor: false,
+                class_fields: Vec.new(),
+                native_tag: 0u8,
+                native_data: 0u64,
+                bound_args: Vec.new(),
+            }
+            let mfid = alloc_func(mut vm, move mf)
+            if m.is_static {
+                vm.funcs[ctor_fid].props.insert(m.name.clone(), .Function(mfid))
+            } else if m.kind == 1u8 {
+                vm.objects[proto_oid].getters.insert(m.name.clone(), .Function(mfid))
+            } else if m.kind == 2u8 {
+                vm.objects[proto_oid].setters.insert(m.name.clone(), .Function(mfid))
+            } else {
+                vm.objects[proto_oid].props.insert(m.name.clone(), .Function(mfid))
+            }
+        }
+        mi = mi + 1u64
+    }
+
+    if !has_ctor {
+        if super_ctor_opt is .Some(_) {
+            // Synthesize default forwarding constructor: super(...args)
+            let rp_name = "__args__"
+            let id_e = vm.ast_exprs.len()
+            vm.ast_exprs.push(.Ident(rp_name.clone()))
+            let sargs = Vec.new()
+            sargs.push(ArrayElemAst { expr: id_e, is_spread: true })
+            let sc_e = vm.ast_exprs.len()
+            vm.ast_exprs.push(.SuperCall { args: move sargs })
+            let sc_s = vm.ast_stmts.len()
+            vm.ast_stmts.push(.Expr(sc_e))
+            let bstmts = Vec.new()
+            bstmts.push(sc_s)
+            ctor_body = vm.ast_stmts.len()
+            vm.ast_stmts.push(.Block(move bstmts))
+            ctor_rest = .Some(rp_name)
+        } else {
+            ctor_body = vm.ast_stmts.len()
+            vm.ast_stmts.push(.Block(Vec.new()))
+        }
+    }
+
+    vm.funcs[ctor_fid].params = move ctor_params
+    vm.funcs[ctor_fid].rest_param = move ctor_rest
+    vm.funcs[ctor_fid].body = ctor_body
+    vm.funcs[ctor_fid].props.insert("prototype", .Object(proto_oid))
+    vm.objects[proto_oid].props.insert("constructor", .Function(ctor_fid))
+
+    // Evaluate static fields onto ctor
+    let sfi = 0u64
+    while sfi < static_fields.len() {
+        let sf = static_fields[sfi].clone()
+        let sval = if sf.init is .Some(ie) {
+            match eval_expr(mut vm, ie, env_id) {
+                .Normal(v) => move v,
+                other => { return other },
+            }
+        } else {
+            JsValue.Undefined
+        }
+        vm.funcs[ctor_fid].props.insert(move sf.name, move sval)
+        sfi = sfi + 1u64
+    }
+
+    .Normal(.Function(ctor_fid))
+}
+
+fn init_class_fields(mut vm: Vm, inst_oid: u64, fields: [ClassFieldAst], env_id: u64) -> Option<Flow> {
+    if fields.len() == 0u64 || inst_oid >= vm.objects.len() {
+        return .None
+    }
+    vm.this_stack.push(.Object(inst_oid))
+    let i = 0u64
+    while i < fields.len() {
+        let fl = fields[i].clone()
+        let v = if fl.init is .Some(ie) {
+            match eval_expr(mut vm, ie, env_id) {
+                .Normal(val) => move val,
+                other => {
+                    let _ = try { vm.this_stack.pop()? } catch { NotFound { .. } => .Undefined }
+                    return .Some(other)
+                },
+            }
+        } else {
+            JsValue.Undefined
+        }
+        vm.objects[inst_oid].props.insert(move fl.name, move v)
+        i = i + 1u64
+    }
+    let _ = try { vm.this_stack.pop()? } catch { NotFound { .. } => .Undefined }
+    .None
 }
 
 pub fn exec_stmt(mut vm: Vm, sid: u64, env_id: u64) -> Flow {
@@ -386,6 +848,16 @@ pub fn exec_stmt(mut vm: Vm, sid: u64, env_id: u64) -> Flow {
         .FuncDecl { .. } => {
             // Already hoisted in enclosing block/program
             .Normal(.Undefined)
+        },
+        .ClassDecl(def) => {
+            let cname = def.name.clone()
+            match define_class(mut vm, def, env_id) {
+                .Normal(cval) => {
+                    env_define(mut vm, env_id, move cname, move cval, false)
+                    .Normal(.Undefined)
+                },
+                other => other,
+            }
         },
         .If { cond, then_s, else_s } => {
             let cv = match eval_expr(mut vm, cond, env_id) {
@@ -490,6 +962,24 @@ pub fn exec_stmt(mut vm: Vm, sid: u64, env_id: u64) -> Flow {
                     while ci < chars.len() {
                         items.push(.Str(chars[ci].clone()))
                         ci = ci + 1u64
+                    }
+                },
+                .SetObj(set_id) => {
+                    if set_id < vm.set_objs.len() {
+                        items = vm.set_objs[set_id].items.clone()
+                    }
+                },
+                .MapObj(mid) => {
+                    if mid < vm.map_objs.len() {
+                        let ents = vm.map_objs[mid].entries.clone()
+                        let mi = 0u64
+                        while mi < ents.len() {
+                            let pair = Vec.new()
+                            pair.push(ents[mi].key.clone())
+                            pair.push(ents[mi].val.clone())
+                            items.push(.Array(alloc_array(mut vm, move pair)))
+                            mi = mi + 1u64
+                        }
                     }
                 },
                 _ => {
@@ -634,6 +1124,180 @@ pub fn exec_stmt(mut vm: Vm, sid: u64, env_id: u64) -> Flow {
     }
 }
 
+fn schedule_await_resume(mut vm: Vm, awaited: JsValue, state: AsyncResumeState) {
+    if awaited is .Promise(ap) && ap < vm.promises.len() {
+        let st = vm.promises[ap].state.clone()
+        match st {
+            .Fulfilled(fv) => {
+                vm.microtasks.push(.ResumeAsync { fulfilled: true, value: move fv, state: state.clone() })
+            },
+            .Rejected(rv) => {
+                vm.microtasks.push(.ResumeAsync { fulfilled: false, value: move rv, state: state.clone() })
+            },
+            .Pending => {
+                vm.drain_microtasks()
+                let st2 = vm.promises[ap].state.clone()
+                match st2 {
+                    .Fulfilled(fv) => {
+                        vm.microtasks.push(.ResumeAsync { fulfilled: true, value: move fv, state: state.clone() })
+                    },
+                    .Rejected(rv) => {
+                        vm.microtasks.push(.ResumeAsync { fulfilled: false, value: move rv, state: state.clone() })
+                    },
+                    .Pending => {},
+                }
+            },
+        }
+    } else {
+        vm.microtasks.push(.ResumeAsync { fulfilled: true, value: awaited.clone(), state: state.clone() })
+    }
+}
+
+fn run_async_stmts(mut vm: Vm, stmts: Vec<u64>, start_idx: u64, env_id: u64, pid: u64, move this_val: JsValue) {
+    vm.this_stack.push(this_val.clone())
+    vm.call_depth = vm.call_depth + 1u64
+    let i = start_idx
+    while i < stmts.len() {
+        let sid = stmts[i]
+        if sid < vm.ast_stmts.len() {
+            let st = vm.ast_stmts[sid].clone()
+            // Direct statement-level await suspension for exact JS microtask ordering
+            if st is .Expr(eid) {
+                if eid < vm.ast_exprs.len() {
+                    if vm.ast_exprs[eid].clone() is .Await(inner) {
+                        match eval_expr(mut vm, inner, env_id) {
+                            .Normal(av) => {
+                                let state = AsyncResumeState {
+                                    promise_id: pid,
+                                    env_id: env_id,
+                                    stmts: stmts.clone(),
+                                    next_idx: i + 1u64,
+                                    this_val: move this_val,
+                                    bind_name: .None,
+                                    bind_const: false,
+                                    is_return: false,
+                                }
+                                vm.call_depth = vm.call_depth - 1u64
+                                let _ = try { vm.this_stack.pop()? } catch { NotFound { .. } => .Undefined }
+                                schedule_await_resume(mut vm, av, state)
+                                return
+                            },
+                            .Throw(e) => {
+                                vm.call_depth = vm.call_depth - 1u64
+                                let _ = try { vm.this_stack.pop()? } catch { NotFound { .. } => .Undefined }
+                                reject_promise(mut vm, pid, move e)
+                                return
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            } else if st is .VarDecl { kind, decls } {
+                if decls.len() == 1u64 && decls[0u64].pattern_kind == 0u8 {
+                    if decls[0u64].init is .Some(ie) {
+                        if ie < vm.ast_exprs.len() {
+                            if vm.ast_exprs[ie].clone() is .Await(inner) {
+                                let bname = decls[0u64].name.clone()
+                                let target_env = if kind == .Var { vm.global_env } else { env_id }
+                                match eval_expr(mut vm, inner, env_id) {
+                                    .Normal(av) => {
+                                        let state = AsyncResumeState {
+                                            promise_id: pid,
+                                            env_id: target_env,
+                                            stmts: stmts.clone(),
+                                            next_idx: i + 1u64,
+                                            this_val: move this_val,
+                                            bind_name: .Some(move bname),
+                                            bind_const: kind == .Const,
+                                            is_return: false,
+                                        }
+                                        vm.call_depth = vm.call_depth - 1u64
+                                        let _ = try { vm.this_stack.pop()? } catch { NotFound { .. } => .Undefined }
+                                        schedule_await_resume(mut vm, av, state)
+                                        return
+                                    },
+                                    .Throw(e) => {
+                                        vm.call_depth = vm.call_depth - 1u64
+                                        let _ = try { vm.this_stack.pop()? } catch { NotFound { .. } => .Undefined }
+                                        reject_promise(mut vm, pid, move e)
+                                        return
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if st is .Return(.Some(eid)) {
+                if eid < vm.ast_exprs.len() {
+                    if vm.ast_exprs[eid].clone() is .Await(inner) {
+                        match eval_expr(mut vm, inner, env_id) {
+                            .Normal(av) => {
+                                let state = AsyncResumeState {
+                                    promise_id: pid,
+                                    env_id: env_id,
+                                    stmts: stmts.clone(),
+                                    next_idx: stmts.len(),
+                                    this_val: move this_val,
+                                    bind_name: .None,
+                                    bind_const: false,
+                                    is_return: true,
+                                }
+                                vm.call_depth = vm.call_depth - 1u64
+                                let _ = try { vm.this_stack.pop()? } catch { NotFound { .. } => .Undefined }
+                                schedule_await_resume(mut vm, av, state)
+                                return
+                            },
+                            .Throw(e) => {
+                                vm.call_depth = vm.call_depth - 1u64
+                                let _ = try { vm.this_stack.pop()? } catch { NotFound { .. } => .Undefined }
+                                reject_promise(mut vm, pid, move e)
+                                return
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            }
+        }
+        match exec_stmt(mut vm, sid, env_id) {
+            .Normal(_) => {},
+            .Return(v) => {
+                vm.call_depth = vm.call_depth - 1u64
+                let _ = try { vm.this_stack.pop()? } catch { NotFound { .. } => .Undefined }
+                resolve_promise(mut vm, pid, move v)
+                return
+            },
+            .Throw(e) => {
+                vm.call_depth = vm.call_depth - 1u64
+                let _ = try { vm.this_stack.pop()? } catch { NotFound { .. } => .Undefined }
+                reject_promise(mut vm, pid, move e)
+                return
+            },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    vm.call_depth = vm.call_depth - 1u64
+    let _ = try { vm.this_stack.pop()? } catch { NotFound { .. } => .Undefined }
+    resolve_promise(mut vm, pid, .Undefined)
+}
+
+fn resume_async_state(mut vm: Vm, fulfilled: bool, move value: JsValue, move state: AsyncResumeState) {
+    if !fulfilled {
+        reject_promise(mut vm, state.promise_id, move value)
+        return
+    }
+    if state.is_return {
+        resolve_promise(mut vm, state.promise_id, move value)
+        return
+    }
+    if state.bind_name is .Some(bname) {
+        env_define(mut vm, state.env_id, move bname, move value, state.bind_const)
+    }
+    run_async_stmts(mut vm, state.stmts, state.next_idx, state.env_id, state.promise_id, move state.this_val)
+}
+
 pub fn eval_expr(mut vm: Vm, eid: u64, env_id: u64) -> Flow {
     let tick = step_tick(mut vm)
     if tick is .Some(f) {
@@ -650,10 +1314,13 @@ pub fn eval_expr(mut vm: Vm, eid: u64, env_id: u64) -> Flow {
         .Number(n) => .Normal(.Number(n)),
         .Str(s) => .Normal(.Str(move s)),
         .Regex { pattern, flags } => {
-            let oid = alloc_object(mut vm)
-            vm.objects[oid].props.insert("source", .Str(move pattern))
-            vm.objects[oid].props.insert("flags", .Str(move flags))
-            .Normal(.Object(oid))
+            match regex_compile(pattern, flags) {
+                .Ok(re) => {
+                    let rid = alloc_regexp(mut vm, move re)
+                    .Normal(.RegExp(rid))
+                },
+                .Err(msg) => .Throw(.Str(move msg)),
+            }
         },
         .This => {
             if vm.this_stack.len() > 0u64 {
@@ -696,6 +1363,15 @@ pub fn eval_expr(mut vm: Vm, eid: u64, env_id: u64) -> Flow {
                             out.push(.Str(chars[j].clone()))
                             j = j + 1u64
                         }
+                    } else if v is .SetObj(sid) {
+                        if sid < vm.set_objs.len() {
+                            let src = vm.set_objs[sid].items.clone()
+                            let j = 0u64
+                            while j < src.len() {
+                                out.push(src[j].clone())
+                                j = j + 1u64
+                            }
+                        }
                     }
                 } else {
                     out.push(move v)
@@ -726,7 +1402,13 @@ pub fn eval_expr(mut vm: Vm, eid: u64, env_id: u64) -> Flow {
                     } else {
                         move pr.key
                     }
-                    vm.objects[oid].props.insert(move key, move v)
+                    if pr.kind == 1u8 {
+                        vm.objects[oid].getters.insert(move key, move v)
+                    } else if pr.kind == 2u8 {
+                        vm.objects[oid].setters.insert(move key, move v)
+                    } else {
+                        vm.objects[oid].props.insert(move key, move v)
+                    }
                 }
                 i = i + 1u64
             }
@@ -748,23 +1430,83 @@ pub fn eval_expr(mut vm: Vm, eid: u64, env_id: u64) -> Flow {
             }
             .Normal(.Str(move out))
         },
-        .Function { name, params, rest_param, body, is_arrow } => {
+        .Function { name, params, rest_param, body, is_arrow, is_async } => {
             let bt = if is_arrow && vm.this_stack.len() > 0u64 {
                 vm.this_stack[vm.this_stack.len() - 1u64].clone()
             } else {
                 JsValue.Undefined
             }
-            let fid = alloc_func(mut vm, JsFunc {
-                name: move name,
-                env_id: env_id,
-                params: move params,
-                rest_param: move rest_param,
-                body: body,
-                is_arrow: is_arrow,
-                bound_this: move bt,
-                props: Map.new(),
-            })
+            let fid = alloc_func(mut vm, make_simple_func(
+                move name, env_id, move params, move rest_param, body, is_arrow, is_async, move bt
+            ))
             .Normal(.Function(fid))
+        },
+        .ClassExpr(def) => define_class(mut vm, def, env_id),
+        .SuperCall { args } => {
+            if vm.super_ctor_stack.len() == 0u64 {
+                return .Throw(.Str("SyntaxError: 'super' keyword unexpected here"))
+            }
+            let sctor_opt = vm.super_ctor_stack[vm.super_ctor_stack.len() - 1u64]
+            let evaled = match eval_arg_list(mut vm, args, env_id) {
+                .Ok(a) => move a,
+                .Err(f) => { return f },
+            }
+            let cur_this = if vm.this_stack.len() > 0u64 {
+                vm.this_stack[vm.this_stack.len() - 1u64].clone()
+            } else {
+                JsValue.Undefined
+            }
+            if sctor_opt is .Some(sfid) {
+                let res = call_js_func(mut vm, sfid, cur_this.clone(), move evaled)
+                match res {
+                    .Throw(e) => { return .Throw(move e) },
+                    _ => {},
+                }
+            }
+            // Initialize subclass instance fields immediately after super() completes
+            if cur_this is .Object(inst_oid) && vm.active_ctor_fields.len() > 0u64 {
+                let fidx = vm.active_ctor_fields.len() - 1u64
+                let fields = std.mem.take(mut vm.active_ctor_fields[fidx])
+                if fields.len() > 0u64 {
+                    let ferr = init_class_fields(mut vm, inst_oid, fields, env_id)
+                    if ferr is .Some(f) {
+                        return f
+                    }
+                }
+            }
+            .Normal(move cur_this)
+        },
+        .SuperMember { prop } => {
+            if vm.super_proto_stack.len() == 0u64 {
+                return .Throw(.Str("SyntaxError: 'super' keyword unexpected here"))
+            }
+            let sp_opt = vm.super_proto_stack[vm.super_proto_stack.len() - 1u64]
+            if sp_opt is .Some(sp_oid) {
+                let cur_this = if vm.this_stack.len() > 0u64 {
+                    vm.this_stack[vm.this_stack.len() - 1u64].clone()
+                } else {
+                    JsValue.Object(sp_oid)
+                }
+                return .Normal(get_property_with_receiver(mut vm, sp_oid, prop, cur_this))
+            }
+            .Normal(.Undefined)
+        },
+        .Await(arg) => {
+            let v = match eval_expr(mut vm, arg, env_id) {
+                .Normal(val) => move val,
+                other => { return other },
+            }
+            vm.drain_microtasks()
+            if v is .Promise(pid) && pid < vm.promises.len() {
+                let st = vm.promises[pid].state.clone()
+                match st {
+                    .Fulfilled(fv) => .Normal(move fv),
+                    .Rejected(rv) => .Throw(move rv),
+                    .Pending => .Normal(.Undefined),
+                }
+            } else {
+                .Normal(move v)
+            }
         },
         .Unary { op, arg } => {
             if op == .Typeof {
@@ -786,6 +1528,19 @@ pub fn eval_expr(mut vm: Vm, eid: u64, env_id: u64) -> Flow {
                 return .Normal(.Str(value_typeof(v)))
             }
             if op == .Delete {
+                if arg < vm.ast_exprs.len() {
+                    let ae = vm.ast_exprs[arg].clone()
+                    if ae is .Member { obj, prop, .. } {
+                        let ov = match eval_expr(mut vm, obj, env_id) {
+                            .Normal(val) => move val,
+                            other => { return other },
+                        }
+                        if ov is .Object(oid) && oid < vm.objects.len() {
+                            let _ = vm.objects[oid].props.remove(prop)
+                        }
+                        return .Normal(.Bool(true))
+                    }
+                }
                 let _ = eval_expr(mut vm, arg, env_id)
                 return .Normal(.Bool(true))
             }
@@ -941,11 +1696,26 @@ pub fn eval_expr(mut vm: Vm, eid: u64, env_id: u64) -> Flow {
             }
             match cv {
                 .Function(fid) => {
-                    let inst = alloc_object(mut vm)
+                    let proto_opt: Option<u64> = .None
+                    if fid < vm.funcs.len() {
+                        if vm.funcs[fid].proto_oid is .Some(po) {
+                            proto_opt = .Some(po)
+                        } else if vm.funcs[fid].props.get_cloned_str("prototype") is .Some(pv) {
+                            if pv is .Object(po) {
+                                proto_opt = .Some(po)
+                            }
+                        } else {
+                            let po = alloc_object(mut vm)
+                            vm.objects[po].props.insert("constructor", .Function(fid))
+                            vm.funcs[fid].props.insert("prototype", .Object(po))
+                            proto_opt = .Some(po)
+                        }
+                    }
+                    let inst = alloc_object_with_proto(mut vm, proto_opt, false)
                     let res = call_js_func(mut vm, fid, .Object(inst), move evaled)
                     match res {
                         .Normal(v) => {
-                            if v is .Object(_) || v is .Array(_) {
+                            if v is .Object(_) || v is .Array(_) || v is .Promise(_) || v is .RegExp(_) || v is .MapObj(_) || v is .SetObj(_) {
                                 .Normal(move v)
                             } else {
                                 .Normal(.Object(inst))
@@ -993,6 +1763,15 @@ fn eval_arg_list(mut vm: Vm, args: [ArrayElemAst], env_id: u64) -> Result<Vec<Js
                         j = j + 1u64
                     }
                 }
+            } else if v is .SetObj(sid) {
+                if sid < vm.set_objs.len() {
+                    let src = vm.set_objs[sid].items.clone()
+                    let j = 0u64
+                    while j < src.len() {
+                        out.push(src[j].clone())
+                        j = j + 1u64
+                    }
+                }
             }
         } else {
             out.push(move v)
@@ -1002,7 +1781,72 @@ fn eval_arg_list(mut vm: Vm, args: [ArrayElemAst], env_id: u64) -> Result<Vec<Js
     .Ok(move out)
 }
 
-fn eval_binary(mut vm: Vm, op: BinOp, lv: JsValue, rv: JsValue) -> Flow {
+pub fn obj_has_in_proto_chain(vm: Vm, oid: u64, key: str) -> bool {
+    let cur = Option.Some(oid)
+    let depth = 0u64
+    while cur is .Some(id) && depth < 128u64 {
+        if id >= vm.objects.len() {
+            break
+        }
+        if vm.objects[id].props.contains(key) || vm.objects[id].getters.contains(key) || vm.objects[id].setters.contains(key) {
+            return true
+        }
+        cur = vm.objects[id].proto
+        depth = depth + 1u64
+    }
+    false
+}
+
+pub fn check_instanceof(vm: Vm, lhs: JsValue, rhs: JsValue) -> bool {
+    let target_proto: Option<u64> = match rhs {
+        .Function(fid) => {
+            if fid < vm.funcs.len() {
+                let tag = vm.funcs[fid].native_tag
+                if tag == 20u8 { return lhs is .Promise(_) }
+                if tag == 21u8 { return lhs is .RegExp(_) }
+                if tag == 22u8 { return lhs is .MapObj(_) }
+                if tag == 23u8 { return lhs is .SetObj(_) }
+                if vm.funcs[fid].proto_oid is .Some(po) {
+                    .Some(po)
+                } else if vm.funcs[fid].props.get_cloned_str("prototype") is .Some(pv) {
+                    if pv is .Object(po) { .Some(po) } else { .None }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        },
+        .Object(oid) => {
+            if oid < vm.objects.len() {
+                if vm.objects[oid].props.contains("isArray") {
+                    return lhs is .Array(_)
+                }
+                if vm.objects[oid].props.contains("keys") && vm.objects[oid].props.contains("create") {
+                    return lhs is .Object(_) || lhs is .Array(_) || lhs is .Function(_) || lhs is .Promise(_) || lhs is .RegExp(_) || lhs is .MapObj(_) || lhs is .SetObj(_)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+    if target_proto is .Some(tp) {
+        if lhs is .Object(loid) {
+            let cur: Option<u64> = if loid < vm.objects.len() { vm.objects[loid].proto } else { .None }
+            let depth = 0u64
+            while cur is .Some(id) && depth < 128u64 {
+                if id == tp {
+                    return true
+                }
+                cur = if id < vm.objects.len() { vm.objects[id].proto } else { .None }
+                depth = depth + 1u64
+            }
+        }
+    }
+    false
+}
+
+pub fn eval_binary(mut vm: Vm, op: BinOp, lv: JsValue, rv: JsValue) -> Flow {
     match op {
         .Add => {
             if lv is .Str(_) || rv is .Str(_) {
@@ -1069,11 +1913,22 @@ fn eval_binary(mut vm: Vm, op: BinOp, lv: JsValue, rv: JsValue) -> Flow {
         .In => {
             let key = value_to_string(vm, lv)
             let has = match rv {
-                .Object(oid) => oid < vm.objects.len() && vm.objects[oid].props.contains(key),
+                .Object(oid) => obj_has_in_proto_chain(vm, oid, key),
                 .Array(aid) => {
                     if aid < vm.arrays.len() {
-                        let idx = parse_array_index(key)
-                        idx is .Some(n) && n < vm.arrays[aid].len()
+                        if key == "length" {
+                            true
+                        } else {
+                            let idx = parse_array_index(key)
+                            idx is .Some(n) && n < vm.arrays[aid].len()
+                        }
+                    } else {
+                        false
+                    }
+                },
+                .Function(fid) => {
+                    if fid < vm.funcs.len() {
+                        key == "name" || key == "length" || key == "prototype" || vm.funcs[fid].props.contains(key)
                     } else {
                         false
                     }
@@ -1082,7 +1937,7 @@ fn eval_binary(mut vm: Vm, op: BinOp, lv: JsValue, rv: JsValue) -> Flow {
             }
             .Normal(.Bool(has))
         },
-        .InstanceOf => .Normal(.Bool(false)),
+        .InstanceOf => .Normal(.Bool(check_instanceof(vm, lv, rv))),
     }
 }
 
@@ -1196,6 +2051,50 @@ pub fn get_enumerable_keys(vm: Vm, oval: JsValue) -> Vec<str> {
     out
 }
 
+pub fn get_property_with_receiver(mut vm: Vm, start_oid: u64, prop: str, receiver: JsValue) -> JsValue {
+    let cur = Option.Some(start_oid)
+    let depth = 0u64
+    while cur is .Some(id) && depth < 128u64 {
+        if id >= vm.objects.len() {
+            break
+        }
+        if vm.objects[id].getters.get_cloned_str(prop) is .Some(gfn) {
+            match call_value(mut vm, gfn, receiver.clone(), Vec.new()) {
+                .Normal(v) => { return v },
+                _ => { return .Undefined },
+            }
+        }
+        if vm.objects[id].props.get_cloned_str(prop) is .Some(v) {
+            return v
+        }
+        cur = vm.objects[id].proto
+        depth = depth + 1u64
+    }
+    .Undefined
+}
+
+pub fn get_func_static_prop(vm: Vm, fid: u64, prop: str) -> JsValue {
+    let cur = Option.Some(fid)
+    let depth = 0u64
+    while cur is .Some(id) && depth < 128u64 {
+        if id >= vm.funcs.len() {
+            break
+        }
+        if prop == "name" {
+            return .Str(vm.funcs[id].name.clone())
+        }
+        if prop == "length" {
+            return .Number(vm.funcs[id].params.len().to_f64())
+        }
+        if vm.funcs[id].props.get_cloned_str(prop) is .Some(v) {
+            return v
+        }
+        cur = vm.funcs[id].parent_class
+        depth = depth + 1u64
+    }
+    .Undefined
+}
+
 pub fn get_property(mut vm: Vm, obj: JsValue, prop: str) -> JsValue {
     match obj {
         .Object(oid) => {
@@ -1211,17 +2110,7 @@ pub fn get_property(mut vm: Vm, obj: JsValue, prop: str) -> JsValue {
                 }
                 return .Str("")
             }
-            let cur = Option.Some(oid)
-            while cur is .Some(id) {
-                if id >= vm.objects.len() {
-                    break
-                }
-                if vm.objects[id].props.get_cloned_str(prop) is .Some(v) {
-                    return v
-                }
-                cur = vm.objects[id].proto
-            }
-            .Undefined
+            get_property_with_receiver(mut vm, oid, prop, .Object(oid))
         },
         .Array(aid) => {
             if aid >= vm.arrays.len() {
@@ -1233,6 +2122,11 @@ pub fn get_property(mut vm: Vm, obj: JsValue, prop: str) -> JsValue {
             if parse_array_index(prop) is .Some(idx) {
                 if idx < vm.arrays[aid].len() {
                     return vm.arrays[aid][idx].clone()
+                }
+            }
+            if vm.array_props.get_view(aid) is .Some(pm) {
+                if pm.get_cloned_str(prop) is .Some(v) {
+                    return v
                 }
             }
             .Undefined
@@ -1253,14 +2147,36 @@ pub fn get_property(mut vm: Vm, obj: JsValue, prop: str) -> JsValue {
             if fid >= vm.funcs.len() {
                 return .Undefined
             }
-            if prop == "name" {
-                return .Str(vm.funcs[fid].name.clone())
+            get_func_static_prop(vm, fid, prop)
+        },
+        .RegExp(rid) => {
+            if rid >= vm.regexps.len() {
+                return .Undefined
             }
-            if prop == "length" {
-                return .Number(vm.funcs[fid].params.len().to_f64())
+            if prop == "source" { return .Str(vm.regexps[rid].pattern.clone()) }
+            if prop == "flags" { return .Str(vm.regexps[rid].flags.clone()) }
+            if prop == "global" { return .Bool(vm.regexps[rid].flag_g) }
+            if prop == "ignoreCase" { return .Bool(vm.regexps[rid].flag_i) }
+            if prop == "multiline" { return .Bool(vm.regexps[rid].flag_m) }
+            if prop == "dotAll" { return .Bool(vm.regexps[rid].flag_s) }
+            if prop == "lastIndex" { return .Number(vm.regexps[rid].last_index.to_f64()) }
+            .Undefined
+        },
+        .MapObj(mid) => {
+            if mid < vm.map_objs.len() && prop == "size" {
+                return .Number(vm.map_objs[mid].entries.len().to_f64())
             }
-            if vm.funcs[fid].props.get_cloned_str(prop) is .Some(v) {
-                return v
+            .Undefined
+        },
+        .SetObj(sid) => {
+            if sid < vm.set_objs.len() && prop == "size" {
+                return .Number(vm.set_objs[sid].items.len().to_f64())
+            }
+            .Undefined
+        },
+        .Symbol(sym_id) => {
+            if sym_id < vm.symbols.len() && prop == "description" {
+                return .Str(vm.symbols[sym_id].clone())
             }
             .Undefined
         },
@@ -1306,6 +2222,22 @@ pub fn set_property(mut vm: Vm, obj: JsValue, prop: str, move val: JsValue) {
                 vm.dom_ops.push(.SetStyle { node: nid, prop: prop.clone(), value: move sval })
                 return
             }
+            // Check setters along prototype chain
+            let cur = Option.Some(oid)
+            let depth = 0u64
+            while cur is .Some(id) && depth < 128u64 {
+                if id >= vm.objects.len() {
+                    break
+                }
+                if vm.objects[id].setters.get_cloned_str(prop) is .Some(sfn) {
+                    let sargs = Vec.new()
+                    sargs.push(move val)
+                    let _ = call_value(mut vm, sfn, .Object(oid), move sargs)
+                    return
+                }
+                cur = vm.objects[id].proto
+                depth = depth + 1u64
+            }
             vm.objects[oid].props.insert(prop.clone(), move val)
         },
         .Array(aid) => {
@@ -1327,11 +2259,24 @@ pub fn set_property(mut vm: Vm, obj: JsValue, prop: str, move val: JsValue) {
                     vm.arrays[aid].push(.Undefined)
                 }
                 vm.arrays[aid][idx] = move val
+            } else {
+                set_array_prop(mut vm, aid, prop.clone(), move val)
             }
         },
         .Function(fid) => {
             if fid < vm.funcs.len() {
+                if prop == "prototype" {
+                    if val is .Object(po) {
+                        vm.funcs[fid].proto_oid = .Some(po)
+                    }
+                }
                 vm.funcs[fid].props.insert(prop.clone(), move val)
+            }
+        },
+        .RegExp(rid) => {
+            if rid < vm.regexps.len() && prop == "lastIndex" {
+                let n = std.num.max(value_to_i64_clamp(val), 0i64).to_u64()
+                vm.regexps[rid].last_index = n
             }
         },
         .DomDocument => {
@@ -1346,11 +2291,46 @@ pub fn set_property(mut vm: Vm, obj: JsValue, prop: str, move val: JsValue) {
     }
 }
 
+pub fn set_array_prop(mut vm: Vm, aid: u64, move key: str, move val: JsValue) {
+    if vm.array_props.contains(aid) {
+        let m_opt = vm.array_props.remove(aid)
+        if m_opt is .Some(m) {
+            m.insert(move key, move val)
+            vm.array_props.insert(aid, move m)
+            return
+        }
+    }
+    let m = Map.new()
+    m.insert(move key, move val)
+    vm.array_props.insert(aid, move m)
+}
+
 fn eval_call_expr(mut vm: Vm, callee_id: u64, args: [ArrayElemAst], optional: bool, env_id: u64) -> Flow {
     if callee_id >= vm.ast_exprs.len() {
         return .Throw(.Str("TypeError: invalid call"))
     }
     let ce = vm.ast_exprs[callee_id].clone()
+    // super.method(...) keeps `this` as current instance
+    if ce is .SuperMember { prop } {
+        if vm.super_proto_stack.len() == 0u64 {
+            return .Throw(.Str("SyntaxError: 'super' keyword unexpected here"))
+        }
+        let sp_opt = vm.super_proto_stack[vm.super_proto_stack.len() - 1u64]
+        let cur_this = if vm.this_stack.len() > 0u64 {
+            vm.this_stack[vm.this_stack.len() - 1u64].clone()
+        } else {
+            JsValue.Undefined
+        }
+        let evaled = match eval_arg_list(mut vm, args, env_id) {
+            .Ok(a) => move a,
+            .Err(f) => { return f },
+        }
+        if sp_opt is .Some(sp_oid) {
+            let fn_val = get_property_with_receiver(mut vm, sp_oid, prop, cur_this)
+            return call_value(mut vm, fn_val, move cur_this, move evaled)
+        }
+        return .Throw(.Str("TypeError: super.${prop} is not a function"))
+    }
     // Fast method dispatch for obj.method(...) and obj[method](...)
     if ce is .Member { obj, prop, optional: mem_opt } {
         let recv = match eval_expr(mut vm, obj, env_id) {
@@ -1411,10 +2391,13 @@ pub fn call_js_func(mut vm: Vm, fid: u64, move this_val: JsValue, move args: Vec
     if fid >= vm.funcs.len() {
         return .Throw(.Str("TypeError: invalid function"))
     }
+    let f = vm.funcs[fid].clone()
+    if f.native_tag != 0u8 {
+        return call_tagged_func(mut vm, move f, move args)
+    }
     if vm.call_depth >= vm.max_call_depth {
         return .Throw(.Str("RangeError: Maximum call stack size exceeded"))
     }
-    let f = vm.funcs[fid].clone()
     let fenv = alloc_env(mut vm, .Some(f.env_id))
     let i = 0u64
     while i < f.params.len() {
@@ -1446,10 +2429,52 @@ pub fn call_js_func(mut vm: Vm, fid: u64, move this_val: JsValue, move args: Vec
         env_define(mut vm, fenv, move rname, .Array(raid), false)
     }
     let eff_this = if f.is_arrow { move f.bound_this } else { move this_val }
+
+    // async functions always return a Promise!
+    if f.is_async {
+        let pid = alloc_promise(mut vm)
+        if f.body < vm.ast_stmts.len() {
+            let bstmt = vm.ast_stmts[f.body].clone()
+            if bstmt is .Block(stmts) {
+                hoist_func_decls(mut vm, stmts, fenv)
+                run_async_stmts(mut vm, stmts, 0u64, fenv, pid, move eff_this)
+                return .Normal(.Promise(pid))
+            }
+        }
+        vm.this_stack.push(move eff_this)
+        vm.call_depth = vm.call_depth + 1u64
+        let res = exec_stmt(mut vm, f.body, fenv)
+        vm.call_depth = vm.call_depth - 1u64
+        let _ = try { vm.this_stack.pop()? } catch { NotFound { .. } => .Undefined }
+        match res {
+            .Return(v) => resolve_promise(mut vm, pid, move v),
+            .Normal(v) => resolve_promise(mut vm, pid, move v),
+            .Throw(e) => reject_promise(mut vm, pid, move e),
+            _ => resolve_promise(mut vm, pid, .Undefined),
+        }
+        return .Normal(.Promise(pid))
+    }
+
+    // Class constructor field initialization
+    if f.is_class_ctor && f.super_ctor is .None && f.class_fields.len() > 0u64 {
+        if eff_this is .Object(inst_oid) {
+            let ferr = init_class_fields(mut vm, inst_oid, f.class_fields.clone(), fenv)
+            if ferr is .Some(fe) {
+                return fe
+            }
+        }
+    }
+
     vm.this_stack.push(move eff_this)
+    vm.super_proto_stack.push(f.super_proto)
+    vm.super_ctor_stack.push(f.super_ctor)
+    vm.active_ctor_fields.push(f.class_fields.clone())
     vm.call_depth = vm.call_depth + 1u64
     let res = exec_stmt(mut vm, f.body, fenv)
     vm.call_depth = vm.call_depth - 1u64
+    let _ = try { vm.active_ctor_fields.pop()? } catch { NotFound { .. } => Vec.new<ClassFieldAst>() }
+    let _ = try { vm.super_ctor_stack.pop()? } catch { NotFound { .. } => .None }
+    let _ = try { vm.super_proto_stack.pop()? } catch { NotFound { .. } => .None }
     let _ = try { vm.this_stack.pop()? } catch { NotFound { .. } => .Undefined }
     match res {
         .Return(v) => .Normal(move v),
