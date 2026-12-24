@@ -904,6 +904,410 @@ def test_phase4b():
 
 
 # ---------------------------------------------------------------------------
+# Phases 7–9 Lockstep: Wasm (+ upstream Ladybird wasm diff), DevTools, JIT, WebDriver/Sandbox
+# ---------------------------------------------------------------------------
+
+def _uleb128(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n == 0:
+            out.append(b)
+            return bytes(out)
+        out.append(b | 0x80)
+
+
+def _sleb128(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        sign = bool(b & 0x40)
+        if (n == 0 and not sign) or (n == -1 and sign):
+            out.append(b)
+            return bytes(out)
+        out.append(b | 0x80)
+
+
+def _wasm_sec(sec_id, payload):
+    return bytes([sec_id]) + _uleb128(len(payload)) + payload
+
+
+def _wasm_name(s):
+    b = s.encode("utf-8")
+    return _uleb128(len(b)) + b
+
+
+def _wasm_vec(items):
+    return _uleb128(len(items)) + b"".join(items)
+
+
+def _wasm_mod(types=(), funcs=(), tables=(), mems=(), globals_=(), exports=(), elems=(), codes=(), data=()):
+    hdr = b"\x00asm\x01\x00\x00\x00"
+    out = bytearray(hdr)
+    if types:
+        t_items = [b"\x60" + _wasm_vec([bytes([p]) for p in ps]) + _wasm_vec([bytes([r]) for r in rs]) for ps, rs in types]
+        out += _wasm_sec(1, _wasm_vec(t_items))
+    if funcs:
+        out += _wasm_sec(3, _wasm_vec([_uleb128(ti) for ti in funcs]))
+    if tables:
+        out += _wasm_sec(4, _wasm_vec(list(tables)))
+    if mems:
+        out += _wasm_sec(5, _wasm_vec(list(mems)))
+    if globals_:
+        out += _wasm_sec(6, _wasm_vec(list(globals_)))
+    if exports:
+        e_items = [_wasm_name(nm) + bytes([kind]) + _uleb128(idx) for nm, kind, idx in exports]
+        out += _wasm_sec(7, _wasm_vec(e_items))
+    if elems:
+        out += _wasm_sec(9, _wasm_vec(list(elems)))
+    if codes:
+        c_items = []
+        for locals_, body in codes:
+            loc_bytes = _wasm_vec([_uleb128(cnt) + bytes([vt]) for cnt, vt in locals_])
+            full = loc_bytes + body + b"\x0b"
+            c_items.append(_uleb128(len(full)) + full)
+        out += _wasm_sec(10, _wasm_vec(c_items))
+    if data:
+        out += _wasm_sec(11, _wasm_vec(list(data)))
+    return bytes(out)
+
+
+def _f64_le(v):
+    import struct
+    return struct.pack("<d", v)
+
+
+I32, I64, F32, F64 = 0x7F, 0x7E, 0x7D, 0x7C
+
+
+def build_wasm_vectors():
+    vectors = []
+    # 1. i32.add(19, 23) -> 42
+    vectors.append((
+        "wasm_i32_add",
+        _wasm_mod(
+            types=[([I32, I32], [I32])],
+            funcs=[0],
+            exports=[("add", 0, 0)],
+            codes=[([], bytes([0x20, 0x00, 0x20, 0x01, 0x6A]))],
+        ),
+        "add",
+        [(I32, "19"), (I32, "23")],
+        "42",
+    ))
+    # 2. (a * b - 7) / 3 with (10, 4) -> 11
+    vectors.append((
+        "wasm_i32_arith",
+        _wasm_mod(
+            types=[([I32, I32], [I32])],
+            funcs=[0],
+            exports=[("calc", 0, 0)],
+            codes=[([], bytes([0x20, 0x00, 0x20, 0x01, 0x6C, 0x41, 0x07, 0x6B, 0x41, 0x03, 0x6D]))],
+        ),
+        "calc",
+        [(I32, "10"), (I32, "4")],
+        "11",
+    ))
+    # 3. recursive fib(10) -> 55
+    fib_body = bytes([
+        0x20, 0x00, 0x41, 0x02, 0x48,  # local.get 0; i32.const 2; i32.lt_s
+        0x04, I32,                      # if (result i32)
+        0x20, 0x00,                     #   local.get 0
+        0x05,                           # else
+        0x20, 0x00, 0x41, 0x01, 0x6B, 0x10, 0x00,  # fib(n-1)
+        0x20, 0x00, 0x41, 0x02, 0x6B, 0x10, 0x00,  # fib(n-2)
+        0x6A,                           # i32.add
+        0x0B,                           # end
+    ])
+    vectors.append((
+        "wasm_fib_10",
+        _wasm_mod(
+            types=[([I32], [I32])],
+            funcs=[0],
+            exports=[("fib", 0, 0)],
+            codes=[([], fib_body)],
+        ),
+        "fib",
+        [(I32, "10")],
+        "55",
+    ))
+    # 4. loop sum(100) -> 5050
+    sum_body = bytes([
+        0x02, 0x40,                                # block (exit target for br_if 1)
+        0x03, 0x40,                                # loop
+        0x20, 0x00, 0x45, 0x0D, 0x01,              # if n == 0 br 1 (break block)
+        0x20, 0x01, 0x20, 0x00, 0x6A, 0x21, 0x01,  # acc += n
+        0x20, 0x00, 0x41, 0x01, 0x6B, 0x21, 0x00,  # n -= 1
+        0x0C, 0x00,                                # br 0 (continue loop)
+        0x0B,                                      # end loop
+        0x0B,                                      # end block
+        0x20, 0x01,                                # local.get acc
+    ])
+    vectors.append((
+        "wasm_loop_sum_100",
+        _wasm_mod(
+            types=[([I32], [I32])],
+            funcs=[0],
+            exports=[("sum", 0, 0)],
+            codes=[([(1, I32)], sum_body)],
+        ),
+        "sum",
+        [(I32, "100")],
+        "5050",
+    ))
+    # 5. i64 multiply + add (1000000, 1000000) -> 1000000000007
+    vectors.append((
+        "wasm_i64_mul_add",
+        _wasm_mod(
+            types=[([I64, I64], [I64])],
+            funcs=[0],
+            exports=[("muladd", 0, 0)],
+            codes=[([], bytes([0x20, 0x00, 0x20, 0x01, 0x7E, 0x42, 0x07, 0x7C]))],
+        ),
+        "muladd",
+        [(I64, "1000000"), (I64, "1000000")],
+        "1000000000007",
+    ))
+    # 6. br_table dispatch: case 0 -> 100, case 1 -> 200, default -> 300
+    br_body = (
+        bytes([0x02, 0x40, 0x02, 0x40, 0x02, 0x40, 0x20, 0x00, 0x0E, 0x02, 0x00, 0x01, 0x02, 0x0B, 0x41])
+        + _sleb128(100)
+        + bytes([0x0F, 0x0B, 0x41])
+        + _sleb128(200)
+        + bytes([0x0F, 0x0B, 0x41])
+        + _sleb128(300)
+    )
+    vectors.append((
+        "wasm_br_table_1",
+        _wasm_mod(
+            types=[([I32], [I32])],
+            funcs=[0],
+            exports=[("pick", 0, 0)],
+            codes=[([], br_body)],
+        ),
+        "pick",
+        [(I32, "1")],
+        "200",
+    ))
+    # 7. linear memory store + load
+    mem_body = bytes([
+        0x41, 0x10, 0x20, 0x00, 0x36, 0x02, 0x00,  # i32.store addr=16 val=arg0
+        0x41, 0x10, 0x28, 0x02, 0x00,              # i32.load addr=16
+        0x41, 0x05, 0x6A,                          # + 5
+    ])
+    vectors.append((
+        "wasm_memory_rw",
+        _wasm_mod(
+            types=[([I32], [I32])],
+            funcs=[0],
+            mems=[bytes([0x00, 0x01])],
+            exports=[("memrw", 0, 0)],
+            codes=[([], mem_body)],
+        ),
+        "memrw",
+        [(I32, "37")],
+        "42",
+    ))
+    # 8. mutable global get/set
+    glob_body = bytes([
+        0x23, 0x00, 0x20, 0x00, 0x6A, 0x24, 0x00,  # g = g + arg0
+        0x23, 0x00,                                # return g
+    ])
+    vectors.append((
+        "wasm_global_mut",
+        _wasm_mod(
+            types=[([I32], [I32])],
+            funcs=[0],
+            globals_=[bytes([I32, 0x01, 0x41, 0x0A, 0x0B])],  # mut i32 = 10
+            exports=[("inc", 0, 0)],
+            codes=[([], glob_body)],
+        ),
+        "inc",
+        [(I32, "32")],
+        "42",
+    ))
+    # 9. call_indirect via funcref table
+    # func 0: double(x) = x * 2; func 1: dispatch(x) = call_indirect(x, 0)
+    vectors.append((
+        "wasm_call_indirect",
+        _wasm_mod(
+            types=[([I32], [I32])],
+            funcs=[0, 0],
+            tables=[bytes([0x70, 0x00, 0x01])],
+            elems=[bytes([0x00, 0x41, 0x00, 0x0B, 0x01, 0x00])],
+            exports=[("run", 0, 1)],
+            codes=[
+                ([], bytes([0x20, 0x00, 0x41, 0x02, 0x6C])),
+                ([], bytes([0x20, 0x00, 0x41, 0x00, 0x11, 0x00, 0x00])),
+            ],
+        ),
+        "run",
+        [(I32, "21")],
+        "42",
+    ))
+    # 10. f64 arithmetic: (x * 2.5) + 1.5 with 4.0 -> 11.5
+    f64_body = (
+        bytes([0x20, 0x00, 0x44]) + _f64_le(2.5) + bytes([0xA2, 0x44]) + _f64_le(1.5) + bytes([0xA0])
+    )
+    vectors.append((
+        "wasm_f64_arith",
+        _wasm_mod(
+            types=[([F64], [F64])],
+            funcs=[0],
+            exports=[("fcalc", 0, 0)],
+            codes=[([], f64_body)],
+        ),
+        "fcalc",
+        [(F64, "4")],
+        "11.5",
+    ))
+    return vectors
+
+
+def discover_ladybird_wasm():
+    env_bin = os.environ.get("LADYBIRD_WASM_BIN")
+    if env_bin and os.path.isfile(env_bin):
+        return env_bin
+    p = shutil.which("wasm")
+    if p and "ladybird" in p:
+        return p
+    for cand in sorted(glob.glob("/nix/store/*-ladybird-*/bin/wasm")):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _wasm_arg_prefix(vt):
+    return {I32: "i32.const", I64: "i64.const", F32: "f32.const", F64: "f64.const"}[vt]
+
+
+def _clean_wasm_num(s):
+    s = s.strip()
+    if s.startswith("->"):
+        s = s[2:].strip()
+    if s.endswith(".0"):
+        return s[:-2]
+    return s
+
+
+def test_phase7(compare_ladybird=False, verbose=False):
+    import tempfile
+    passed = 0
+    failed = []
+    vectors = build_wasm_vectors()
+    lb_wasm = discover_ladybird_wasm() if compare_ladybird else None
+    lb_match = 0
+    lb_diffs = []
+
+    with tempfile.TemporaryDirectory(prefix="bb-wasm-") as td:
+        for name, mod_bytes, func, wargs, expected in vectors:
+            path = os.path.join(td, f"{name}.wasm")
+            with open(path, "wb") as f:
+                f.write(mod_bytes)
+            bb_args = ["--run-wasm", path, "--func", func]
+            for _, val in wargs:
+                bb_args.extend(["--arg", val])
+            res = run_lb(bb_args)
+            got = res.stdout.strip()
+            if res.returncode == 0 and _clean_wasm_num(got) == _clean_wasm_num(expected):
+                passed += 1
+            else:
+                failed.append((name, f"expected={expected!r} got={got!r} rc={res.returncode} err={res.stderr.strip()!r}"))
+
+            if lb_wasm:
+                lb_cmd = [lb_wasm, "--instantiate", "--execute", func]
+                for vt, val in wargs:
+                    lb_cmd.extend(["--arg", f"{_wasm_arg_prefix(vt)}:{val}"])
+                lb_cmd.append(path)
+                lb_env = os.environ.copy()
+                lb_env.pop("WAYLAND_DISPLAY", None)
+                lb_env.pop("DISPLAY", None)
+                lb_env["QT_QPA_PLATFORM"] = "offscreen"
+                r_lb = subprocess.run(
+                    lb_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=lb_env,
+                    timeout=15,
+                )
+                lb_out = r_lb.stdout.strip().splitlines()[-1].strip() if r_lb.stdout.strip() else ""
+                if r_lb.returncode == 0 and _clean_wasm_num(got) == _clean_wasm_num(lb_out):
+                    lb_match += 1
+                    if verbose:
+                        print(f"  WASM MATCH {name}: {got}")
+                else:
+                    lb_diffs.append((name, got, lb_out, r_lb.returncode, r_lb.stderr.strip()))
+
+        # DevTools CDP checks
+        html_path = os.path.join(td, "devtools.html")
+        with open(html_path, "w", encoding="utf-8") as f:
+            f.write("<!doctype html><html><head><title>CDP Test</title></head><body><h1>Hello CDP</h1></body></html>")
+
+        cdp_cases = [
+            ("cdp_dom_get_document", '{"id":1,"method":"DOM.getDocument","params":{}}', '"root"'),
+            ("cdp_runtime_eval", '{"id":2,"method":"Runtime.evaluate","params":{"expression":"21 * 2"}}', "42"),
+            ("cdp_page_frame_tree", '{"id":3,"method":"Page.getFrameTree","params":{}}', '"frameTree"'),
+        ]
+        for cname, payload, needle in cdp_cases:
+            res = run_lb(["--devtools-cdp", payload, "--html", html_path])
+            if res.returncode == 0 and needle in res.stdout and '"error"' not in res.stdout:
+                passed += 1
+            else:
+                failed.append((cname, f"missing={needle!r} rc={res.returncode} out={res.stdout.strip()!r} err={res.stderr.strip()!r}"))
+
+    if compare_ladybird:
+        print(f"[Ladybird Wasm diff] {lb_match}/{len(vectors)} exact matches (ref={lb_wasm or 'NOT FOUND'})")
+        for name, got, lb_out, rc, err in lb_diffs:
+            print(f"  DIFF {name}: bloodbird={got!r} ladybird={lb_out!r} (lb_rc={rc} err={err!r})")
+
+    return passed, len(vectors) + 3, failed
+
+
+def test_phase8():
+    res = run_lb(["--jit-bench"])
+    out = res.stdout.strip()
+    checks = [
+        ("jit_fib_20", "fib(20)=6765"),
+        ("jit_sum_1000", "sum(1000)=500500"),
+        ("jit_arith", "arith(17,25)=433"),
+    ]
+    passed = 0
+    failed = []
+    for name, needle in checks:
+        if res.returncode == 0 and needle in out:
+            passed += 1
+        else:
+            failed.append((name, f"missing={needle!r} rc={res.returncode} out={out!r} err={res.stderr.strip()!r}"))
+    return passed, len(checks), failed
+
+
+def test_phase9():
+    passed = 0
+    failed = []
+    r_wd = run_lb(["--webdriver-smoke"])
+    if r_wd.returncode == 0 and "WB" in r_wd.stdout and "42" in r_wd.stdout:
+        passed += 1
+    else:
+        failed.append(("webdriver_smoke", f"rc={r_wd.returncode} out={r_wd.stdout.strip()!r} err={r_wd.stderr.strip()!r}"))
+
+    r_sb = run_lb(["--sandbox-info"])
+    if (
+        r_sb.returncode == 0
+        and "WebContent" in r_sb.stdout
+        and "RequestServer" in r_sb.stdout
+        and "ImageDecoder" in r_sb.stdout
+    ):
+        passed += 1
+    else:
+        failed.append(("sandbox_info", f"rc={r_sb.returncode} out={r_sb.stdout.strip()!r} err={r_sb.stderr.strip()!r}"))
+    return passed, 2, failed
+
+
+# ---------------------------------------------------------------------------
 # Upstream Ladybird side-by-side comparison (--compare-ladybird)
 # ---------------------------------------------------------------------------
 
@@ -976,7 +1380,7 @@ def main():
     parser.add_argument("--baseline-only", action="store_true", help="Run Phase 1 baseline suites only")
     parser.add_argument("--phases-2-4", action="store_true", help="Run Phase 2-4 suites only")
     parser.add_argument("--wave2", action="store_true", help="Run Wave 2 suites (Phase 3B & 4B) only")
-    parser.add_argument("--phase", action="append", choices=["baseline", "2", "3", "4", "3b", "4b"], help="Select specific phase(s)")
+    parser.add_argument("--phase", action="append", choices=["baseline", "2", "3", "4", "3b", "4b", "7", "8", "9"], help="Select specific phase(s)")
     parser.add_argument("--upstream-html-count", type=int, default=55, help="Expanded Phase 2 upstream HTML fixture count (default: 55)")
     parser.add_argument("--compare-ladybird", action="store_true", help="Compare outputs side-by-side against upstream headless Ladybird")
     parser.add_argument("--verbose", action="store_true", help="Verbose comparison output")
@@ -995,7 +1399,7 @@ def main():
     elif args.wave2:
         selected = {"3b", "4b"}
     else:
-        selected = {"baseline", "2", "3", "4", "3b", "4b"}
+        selected = {"baseline", "2", "3", "4", "3b", "4b", "7", "8", "9"}
 
     summary = []
     total_fail = 0
@@ -1065,6 +1469,27 @@ def main():
         print_failures(p4b_fail)
         summary.append(("Phase 4B Wave2", p4b_ok, p4b_tot))
         total_fail += len(p4b_fail)
+
+    if "7" in selected:
+        p7_ok, p7_tot, p7_fail = test_phase7(compare_ladybird=args.compare_ladybird, verbose=args.verbose)
+        print(f"[Phase 7 Wasm/CDP]   {p7_ok}/{p7_tot} passed")
+        print_failures(p7_fail)
+        summary.append(("Phase 7 Wasm/CDP", p7_ok, p7_tot))
+        total_fail += len(p7_fail)
+
+    if "8" in selected:
+        p8_ok, p8_tot, p8_fail = test_phase8()
+        print(f"[Phase 8 x64 JIT]    {p8_ok}/{p8_tot} passed")
+        print_failures(p8_fail)
+        summary.append(("Phase 8 x64 JIT", p8_ok, p8_tot))
+        total_fail += len(p8_fail)
+
+    if "9" in selected:
+        p9_ok, p9_tot, p9_fail = test_phase9()
+        print(f"[Phase 9 WD/Sandbox] {p9_ok}/{p9_tot} passed")
+        print_failures(p9_fail)
+        summary.append(("Phase 9 WD/Sandbox", p9_ok, p9_tot))
+        total_fail += len(p9_fail)
 
     if args.compare_ladybird:
         if not js_vectors_for_cmp:

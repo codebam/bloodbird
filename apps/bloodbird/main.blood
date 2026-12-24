@@ -13,6 +13,7 @@ pub struct BrowserState {
     pub url_input: str
     pub vw: f64
     pub vh: f64
+    pub devtools_open: bool
 }
 
 pub enum Msg {
@@ -21,6 +22,7 @@ pub enum Msg {
     Reload,
     Go,
     NewTab,
+    ToggleDevTools,
     SelectTab { idx: u64 },
     SetUrl(str),
     ClickLink { node_id: u64 },
@@ -370,6 +372,11 @@ fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
                 v.text("new_tab_t", "+", txt_white)
                 v.on_click(Msg.NewTab)
             }
+            let dt_sid = if s.devtools_open { tab_active_sid } else { nav_btn_sid }
+            v.row("btn_devtools", ui.Box { style: dt_sid, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                v.text("devtools_t", "DevTools", txt_white)
+                v.on_click(Msg.ToggleDevTools)
+            }
         }
 
         // Address bar / nav controls
@@ -402,6 +409,33 @@ fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
         // Scrollable rendered web viewport
         v.scroll("viewport", ui.Box { style: viewport_sid, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
             render_layout_node(mut v, tab.page.layout, "n")
+        }
+
+        // Optional DevTools inspector drawer
+        if s.devtools_open {
+            let dt_bg = v.style(ui.Style {
+                bg: .Some(rgb_ui(0x090d12u32)),
+                border: .Some(rgb_ui(0x30363du32)),
+                border_w: 1.0,
+                pad: ui.Insets.xy(12.0, 8.0),
+            })
+            v.scroll("devtools_drawer", ui.Box { style: dt_bg, w: .Fill, h: .Fixed { pt: 190.0 }, gap: 4.0 }) { mut v =>
+                v.text("dt_hdr", "DevTools Inspector — HTTP ${tab.page.status}  ${tab.page.url}  (DOM nodes: ${tab.page.dom_node_count}, boxes: ${tab.page.layout_box_count})", txt_brand)
+                let dom_dump = tab.page.dump_dom()
+                let dom_lines = dom_dump.split("\n")
+                let max_dom = if dom_lines.len() < 10u64 { dom_lines.len() } else { 10u64 }
+                let di = 0u64
+                while di < max_dom {
+                    v.text("dt_dom_${di}", dom_lines[di], txt_muted)
+                    di = di + 1u64
+                }
+                v.text("dt_log_hdr", "Console (${tab.page.console_log.len()}):", txt_white)
+                let li = 0u64
+                while li < tab.page.console_log.len() && li < 6u64 {
+                    v.text("dt_log_${li}", tab.page.console_log[li], txt_muted)
+                    li = li + 1u64
+                }
+            }
         }
 
         // Status bar
@@ -451,6 +485,121 @@ fn write_stdout_line(s: str) needs { std.sys.Stdio } {
     } catch {
         std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed"),
     }
+}
+
+fn parse_wasm_arg(raw: str, vt: libwasm.ValType) -> libwasm.WasmVal {
+    match vt {
+        .I32 => {
+            let v = try { std.num.parse_i64(raw)? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+            .I32(v.to_i32())
+        },
+        .I64 => {
+            let v = try { std.num.parse_i64(raw)? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+            .I64(v)
+        },
+        .F32 => {
+            let v = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => 0.0f64 }
+            .F32(v.to_f32())
+        },
+        .F64 => {
+            let v = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => 0.0f64 }
+            .F64(v)
+        },
+    }
+}
+
+fn find_export_param_types(m: libwasm.Module, func_name: str) -> Vec<libwasm.ValType> {
+    let imported_funcs = 0u32
+    let ii = 0u64
+    while ii < m.imports.len() {
+        if m.imports[ii].desc is .Func(_) {
+            imported_funcs = imported_funcs + 1u32
+        }
+        ii = ii + 1u64
+    }
+    let ei = 0u64
+    while ei < m.exports.len() {
+        let ex = m.exports[ei]
+        if ex.kind == .Func && ex.name == func_name {
+            let tidx = 0u32
+            let found = false
+            if ex.index < imported_funcs {
+                let k = 0u32
+                let j = 0u64
+                while j < m.imports.len() {
+                    if m.imports[j].desc is .Func(ti) {
+                        if k == ex.index {
+                            tidx = ti
+                            found = true
+                        }
+                        k = k + 1u32
+                    }
+                    j = j + 1u64
+                }
+            } else {
+                let local_idx = (ex.index - imported_funcs).to_u64()
+                if local_idx < m.func_types.len() {
+                    tidx = m.func_types[local_idx]
+                    found = true
+                }
+            }
+            if found && tidx.to_u64() < m.types.len() {
+                let out: Vec<libwasm.ValType> = []
+                let pi = 0u64
+                while pi < m.types[tidx.to_u64()].params.len() {
+                    out.push(m.types[tidx.to_u64()].params[pi])
+                    pi = pi + 1u64
+                }
+                return out
+            }
+        }
+        ei = ei + 1u64
+    }
+    []
+}
+
+fn run_wasm_cli(path: str, func_name: str, raw_args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("wasm read error: $path")
+            return 1u8
+        },
+    }
+    let parsed = try {
+        libwasm.parse_module(bytes.view_of())?
+    } catch {
+        libwasm.WasmError { msg } => {
+            std.sys.Stdio.eprintln("wasm parse error: $msg")
+            return 1u8
+        },
+    }
+    let param_types = find_export_param_types(parsed, func_name)
+    let wargs: Vec<libwasm.WasmVal> = []
+    let ai = 0u64
+    while ai < raw_args.len {
+        let vt = if ai < param_types.len() { param_types[ai] } else { libwasm.ValType.I32 }
+        wargs.push(parse_wasm_arg(raw_args[ai], vt))
+        ai = ai + 1u64
+    }
+    let res = try {
+        libwasm.run_module_export_with_wasi(bytes.view_of(), func_name, wargs.view_of())?
+    } catch {
+        libwasm.WasmError { msg } => {
+            std.sys.Stdio.eprintln("wasm error: $msg")
+            return 1u8
+        },
+    }
+    if res.stdout.len() > 0u64 {
+        write_stdout_line(res.stdout)
+    }
+    let vi = 0u64
+    while vi < res.values.len() {
+        write_stdout_line(libwasm.format_val(res.values[vi]))
+        vi = vi + 1u64
+    }
+    0u8
 }
 
 priv fn run_headless(
@@ -515,6 +664,14 @@ pub fn main() -> u8 {
         let dump_text = false
         let eval_js: Option<str> = .None
         let screenshot: Option<str> = .None
+        let run_wasm_path: Option<str> = .None
+        let wasm_func = "_start"
+        let wasm_args: Vec<str> = []
+        let jit_bench = false
+        let devtools_cdp: Option<str> = .None
+        let html_file: Option<str> = .None
+        let webdriver_smoke = false
+        let sandbox_info = false
         let vw = 1280.0f64
         let vh = 800.0f64
         let target_url = "about:bloodbird"
@@ -541,6 +698,32 @@ pub fn main() -> u8 {
                 i = i + 1u64
                 screenshot = .Some(args[i].clone())
                 headless = true
+            } else if a == "--run-wasm" && i + 1u64 < args.len() {
+                i = i + 1u64
+                run_wasm_path = .Some(args[i].clone())
+                headless = true
+            } else if a == "--func" && i + 1u64 < args.len() {
+                i = i + 1u64
+                wasm_func = args[i].clone()
+            } else if a == "--arg" && i + 1u64 < args.len() {
+                i = i + 1u64
+                wasm_args.push(args[i].clone())
+            } else if a == "--jit-bench" {
+                jit_bench = true
+                headless = true
+            } else if a == "--devtools-cdp" && i + 1u64 < args.len() {
+                i = i + 1u64
+                devtools_cdp = .Some(args[i].clone())
+                headless = true
+            } else if a == "--html" && i + 1u64 < args.len() {
+                i = i + 1u64
+                html_file = .Some(args[i].clone())
+            } else if a == "--webdriver-smoke" {
+                webdriver_smoke = true
+                headless = true
+            } else if a == "--sandbox-info" {
+                sandbox_info = true
+                headless = true
             } else if a == "--window-size" && i + 1u64 < args.len() {
                 i = i + 1u64
                 let (w2, h2) = parse_window_size(args[i])
@@ -550,6 +733,31 @@ pub fn main() -> u8 {
                 target_url = a.clone()
             }
             i = i + 1u64
+        }
+
+        if run_wasm_path is .Some(wpath) {
+            return run_wasm_cli(wpath, wasm_func, wasm_args.view_of())
+        }
+        if jit_bench {
+            let out = provide { libjit.JitExec } { libjit.run_self_benchmark() }
+            write_stdout_line(out)
+            return 0u8
+        }
+        if sandbox_info {
+            let out = provide { libsandbox.SandboxSys } { libsandbox.info_summary() }
+            write_stdout_line(out)
+            return 0u8
+        }
+        if webdriver_smoke {
+            write_stdout_line(libwebdriver.run_smoke())
+            return 0u8
+        }
+        if devtools_cdp is .Some(cdp_json) {
+            let load_target = if html_file is .Some(hf) { "file://$hf" } else { target_url.clone() }
+            let page = libweb.Page.load_url(load_target, vw, vh)
+            let resp = libdevtools.dispatch_cdp(mut page, cdp_json)
+            write_stdout_line(resp)
+            return 0u8
         }
 
         if headless {
@@ -569,6 +777,7 @@ pub fn main() -> u8 {
             url_input: move init_url,
             vw,
             vh,
+            devtools_open: false,
         }
 
         provide { ui.WindowHost } {
@@ -618,6 +827,9 @@ pub fn main() -> u8 {
                             s.tabs.push(Tab { page: move page, history: [u.clone()], hist_idx: 0u64 })
                             s.active = s.tabs.len() - 1u64
                             s.url_input = move u
+                        },
+                        .ToggleDevTools => {
+                            s.devtools_open = !s.devtools_open
                         },
                         .SelectTab { idx } => {
                             if idx < s.tabs.len() {
