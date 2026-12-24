@@ -1,0 +1,77 @@
+/// Unit tests for `libxml`.
+namespace libxml;
+
+priv fn parse_fails(input: str) -> bool {
+    try {
+        let _ = parse(input)?
+        false
+    } catch {
+        XmlError { .. } => true,
+    }
+}
+
+test "parse declaration, pi, comment, cdata, entities, self-closing" {
+    let src = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><?style href=\"a.css\"?><!-- hi --><root id=\"1\" empty=\"\"><a b=\"&lt;&gt;&amp;&quot;&apos;\">Hi &#65;&#x42;</a><![CDATA[<raw>&text]]></root>"
+    let doc = parse(src)?
+    assert doc.xml_decl_version == Option.Some("1.0")
+    assert doc.xml_decl_encoding == Option.Some("UTF-8")
+    let .Some(el) = XmlDocument.document_element(doc) else {
+        assert false
+        return
+    }
+    assert doc.nodes[el].name == "root"
+    assert XmlDocument.get_attribute(doc, el, "id") == Option.Some("1")
+    assert XmlDocument.get_attribute(doc, el, "missing").is_none()
+    let a_id = doc.nodes[el].children[0u64]
+    assert XmlDocument.get_attribute(doc, a_id, "b") == Option.Some("<>&\"'")
+    assert XmlDocument.text_content(doc, a_id) == "Hi AB"
+    assert XmlDocument.text_content(doc, el) == "Hi AB<raw>&text"
+
+    let sc = parse("<item key=\"v\"/>")?
+    let .Some(sc_el) = XmlDocument.document_element(sc) else {
+        assert false
+        return
+    }
+    assert sc.nodes[sc_el].name == "item"
+    assert sc.nodes[sc_el].children.len() == 0u64
+}
+
+test "namespaces default and prefixed" {
+    let src = "<root xmlns=\"http://example.com/default\" xmlns:x=\"http://example.com/x\" a=\"1\" x:b=\"2\"><child/><x:other/></root>"
+    let doc = parse(src)?
+    let .Some(el) = XmlDocument.document_element(doc) else {
+        assert false
+        return
+    }
+    assert doc.nodes[el].ns == Option.Some("http://example.com/default")
+    assert doc.nodes[el].local_name == "root"
+    // Unprefixed attributes do not inherit default namespace
+    assert doc.nodes[el].attrs[2u64].name == "a"
+    assert doc.nodes[el].attrs[2u64].ns.is_none()
+    assert doc.nodes[el].attrs[3u64].name == "x:b"
+    assert doc.nodes[el].attrs[3u64].ns == Option.Some("http://example.com/x")
+    let child_id = doc.nodes[el].children[0u64]
+    assert doc.nodes[child_id].ns == Option.Some("http://example.com/default")
+    let other_id = doc.nodes[el].children[1u64]
+    assert doc.nodes[other_id].ns == Option.Some("http://example.com/x")
+    assert doc.nodes[other_id].prefix == Option.Some("x")
+    assert doc.nodes[other_id].local_name == "other"
+}
+
+test "strict well-formedness errors" {
+    assert parse_fails("")
+    assert parse_fails("   ")
+    assert parse_fails("just text")
+    assert parse_fails("<a></b>")
+    assert parse_fails("<a>")
+    assert parse_fails("<a x=\"1\" x=\"2\"/>")
+    assert parse_fails("<a/><b/>")
+    assert parse_fails("<!-- bad -- comment --><a/>")
+    assert parse_fails("<a>&unknown;</a>")
+    assert parse_fails("<a>&</a>")
+    assert parse_fails("<a>&#0;</a>")
+    assert parse_fails("<a>]]></a>")
+    assert parse_fails("<![CDATA[x]]><a/>")
+    assert parse_fails("<a x=\"<bad\"/>")
+    assert parse_fails("<?xml encoding=\"UTF-8\"?><a/>")
+}

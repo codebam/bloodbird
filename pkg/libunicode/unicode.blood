@@ -1,0 +1,586 @@
+/// Unicode case mapping, character properties, UTF-8/UTF-16 conversion, grapheme clustering, and BCP-47 locales.
+namespace libunicode;
+
+priv fn is_cont(b: u8) -> bool {
+    b >= 0x80u8 && b <= 0xBFu8
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+            out.push_byte(0xEFu8)
+            out.push_byte(0xBFu8)
+            out.push_byte(0xBDu8)
+        } else {
+            out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+            out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+            out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        }
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte(0xEFu8)
+        out.push_byte(0xBFu8)
+        out.push_byte(0xBDu8)
+    }
+}
+
+/// Decodes a UTF-8 `str` into Unicode scalar values (replacing ill-formed bytes with U+FFFD).
+pub fn utf8_to_codepoints(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b0 = s.byte(i)
+        if b0 <= 0x7Fu8 {
+            out.push(b0.to_u32())
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 && i + 1u64 < n && is_cont(s.byte(i + 1u64)) {
+            let cp = ((b0.to_u32() & 0x1Fu32) << 6u32) | (s.byte(i + 1u64).to_u32() & 0x3Fu32)
+            out.push(cp)
+            i += 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 && i + 2u64 < n && is_cont(s.byte(i + 1u64)) && is_cont(s.byte(i + 2u64)) {
+            let b1 = s.byte(i + 1u64)
+            let b2 = s.byte(i + 2u64)
+            let lo1 = if b0 == 0xE0u8 { 0xA0u8 } else { 0x80u8 }
+            let hi1 = if b0 == 0xEDu8 { 0x9Fu8 } else { 0xBFu8 }
+            if b1 >= lo1 && b1 <= hi1 {
+                let cp = ((b0.to_u32() & 0x0Fu32) << 12u32)
+                    | ((b1.to_u32() & 0x3Fu32) << 6u32)
+                    | (b2.to_u32() & 0x3Fu32)
+                out.push(cp)
+                i += 3u64
+            } else {
+                out.push(0xFFFDu32)
+                i += 1u64
+            }
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 && i + 3u64 < n && is_cont(s.byte(i + 1u64)) && is_cont(s.byte(i + 2u64)) && is_cont(s.byte(i + 3u64)) {
+            let b1 = s.byte(i + 1u64)
+            let b2 = s.byte(i + 2u64)
+            let b3 = s.byte(i + 3u64)
+            let lo1 = if b0 == 0xF0u8 { 0x90u8 } else { 0x80u8 }
+            let hi1 = if b0 == 0xF4u8 { 0x8Fu8 } else { 0xBFu8 }
+            if b1 >= lo1 && b1 <= hi1 {
+                let cp = ((b0.to_u32() & 0x07u32) << 18u32)
+                    | ((b1.to_u32() & 0x3Fu32) << 12u32)
+                    | ((b2.to_u32() & 0x3Fu32) << 6u32)
+                    | (b3.to_u32() & 0x3Fu32)
+                out.push(cp)
+                i += 4u64
+            } else {
+                out.push(0xFFFDu32)
+                i += 1u64
+            }
+        } else {
+            out.push(0xFFFDu32)
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Encodes Unicode code points as a UTF-8 `str` (replacing invalid values with U+FFFD).
+pub fn codepoints_to_utf8(cps: [u32]) -> str {
+    let out = std.bytes.Bytes.new()
+    for cp in cps {
+        push_utf8_cp(mut out, cp)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Converts a UTF-8 `str` into UTF-16 code units (encoding astral code points as surrogate pairs).
+pub fn utf8_to_utf16(s: str) -> Vec<u16> {
+    let cps = utf8_to_codepoints(s)
+    let out: Vec<u16> = Vec.new()
+    for cp in cps {
+        if cp <= 0xFFFFu32 {
+            out.push(cp.to_u16())
+        } else if cp <= 0x10FFFFu32 {
+            let v = cp - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        } else {
+            out.push(0xFFFDu16)
+        }
+    }
+    out
+}
+
+/// Converts UTF-16 code units into a UTF-8 `str` (decoding surrogate pairs, replacing lone surrogates with U+FFFD).
+pub fn utf16_to_utf8(units: [u16]) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = units.len()
+    let i = 0u64
+    while i < n {
+        let u = units[i].to_u32()
+        i += 1u64
+        if u >= 0xD800u32 && u <= 0xDBFFu32 {
+            if i < n {
+                let u2 = units[i].to_u32()
+                if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                    let cp = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (u2 - 0xDC00u32)
+                    push_utf8_cp(mut out, cp)
+                    i += 1u64
+                } else {
+                    push_utf8_cp(mut out, 0xFFFDu32)
+                }
+            } else {
+                push_utf8_cp(mut out, 0xFFFDu32)
+            }
+        } else if u >= 0xDC00u32 && u <= 0xDFFFu32 {
+            push_utf8_cp(mut out, 0xFFFDu32)
+        } else {
+            push_utf8_cp(mut out, u)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn lower_cp(cp: u32) -> u32 {
+    // ASCII
+    if cp >= 0x0041u32 && cp <= 0x005Au32 {
+        return cp + 32u32
+    }
+    // Latin-1 Supplement
+    if (cp >= 0x00C0u32 && cp <= 0x00D6u32) || (cp >= 0x00D8u32 && cp <= 0x00DEu32) {
+        return cp + 32u32
+    }
+    // Latin Extended-A
+    if cp >= 0x0100u32 && cp <= 0x012Eu32 && (cp & 1u32) == 0u32 {
+        return cp + 1u32
+    }
+    if cp == 0x0130u32 {
+        return 0x0069u32
+    }
+    if cp >= 0x0132u32 && cp <= 0x0136u32 && (cp & 1u32) == 0u32 {
+        return cp + 1u32
+    }
+    if cp >= 0x0139u32 && cp <= 0x0147u32 && (cp & 1u32) == 1u32 {
+        return cp + 1u32
+    }
+    if cp >= 0x014Au32 && cp <= 0x0176u32 && (cp & 1u32) == 0u32 {
+        return cp + 1u32
+    }
+    if cp == 0x0178u32 {
+        return 0x00FFu32
+    }
+    if cp >= 0x0179u32 && cp <= 0x017Du32 && (cp & 1u32) == 1u32 {
+        return cp + 1u32
+    }
+    // Greek
+    if cp == 0x0386u32 { return 0x03ACu32 }
+    if cp >= 0x0388u32 && cp <= 0x038Au32 { return cp + 37u32 }
+    if cp == 0x038Cu32 { return 0x03CCu32 }
+    if cp == 0x038Eu32 { return 0x03CDu32 }
+    if cp == 0x038Fu32 { return 0x03CEu32 }
+    if (cp >= 0x0391u32 && cp <= 0x03A1u32) || (cp >= 0x03A3u32 && cp <= 0x03ABu32) {
+        return cp + 32u32
+    }
+    // Cyrillic
+    if cp >= 0x0400u32 && cp <= 0x040Fu32 {
+        return cp + 80u32
+    }
+    if cp >= 0x0410u32 && cp <= 0x042Fu32 {
+        return cp + 32u32
+    }
+    cp
+}
+
+priv fn upper_cp(cp: u32) -> u32 {
+    // ASCII
+    if cp >= 0x0061u32 && cp <= 0x007Au32 {
+        return cp - 32u32
+    }
+    // Latin-1 Supplement
+    if (cp >= 0x00E0u32 && cp <= 0x00F6u32) || (cp >= 0x00F8u32 && cp <= 0x00FEu32) {
+        return cp - 32u32
+    }
+    if cp == 0x00FFu32 {
+        return 0x0178u32
+    }
+    // Latin Extended-A
+    if cp >= 0x0101u32 && cp <= 0x012Fu32 && (cp & 1u32) == 1u32 {
+        return cp - 1u32
+    }
+    if cp == 0x0131u32 {
+        return 0x0049u32
+    }
+    if cp >= 0x0133u32 && cp <= 0x0137u32 && (cp & 1u32) == 1u32 {
+        return cp - 1u32
+    }
+    if cp >= 0x013Au32 && cp <= 0x0148u32 && (cp & 1u32) == 0u32 {
+        return cp - 1u32
+    }
+    if cp >= 0x014Bu32 && cp <= 0x0177u32 && (cp & 1u32) == 1u32 {
+        return cp - 1u32
+    }
+    if cp >= 0x017Au32 && cp <= 0x017Eu32 && (cp & 1u32) == 0u32 {
+        return cp - 1u32
+    }
+    // Greek
+    if cp == 0x03ACu32 { return 0x0386u32 }
+    if cp >= 0x03ADu32 && cp <= 0x03AFu32 { return cp - 37u32 }
+    if cp == 0x03CCu32 { return 0x038Cu32 }
+    if cp == 0x03CDu32 { return 0x038Eu32 }
+    if cp == 0x03CEu32 { return 0x038Fu32 }
+    if cp == 0x03C2u32 { return 0x03A3u32 }
+    if (cp >= 0x03B1u32 && cp <= 0x03C1u32) || (cp >= 0x03C3u32 && cp <= 0x03CBu32) {
+        return cp - 32u32
+    }
+    // Cyrillic
+    if cp >= 0x0450u32 && cp <= 0x045Fu32 {
+        return cp - 80u32
+    }
+    if cp >= 0x0430u32 && cp <= 0x044Fu32 {
+        return cp - 32u32
+    }
+    cp
+}
+
+/// Converts `s` to lowercase (ASCII, Latin-1, Latin Extended-A, Greek, Cyrillic).
+pub fn to_lowercase(s: str) -> str {
+    let cps = utf8_to_codepoints(s)
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..cps.len() {
+        let cp = cps[i]
+        // Greek final sigma: U+03A3 -> U+03C2 when preceded by a cased letter and not followed by one
+        if cp == 0x03A3u32 {
+            let prev_cased = i > 0u64 && is_cased(cps[i - 1u64])
+            let next_cased = i + 1u64 < cps.len() && is_cased(cps[i + 1u64])
+            if prev_cased && !next_cased {
+                push_utf8_cp(mut out, 0x03C2u32)
+                continue
+            }
+        }
+        push_utf8_cp(mut out, lower_cp(cp))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Converts `s` to uppercase (ASCII, Latin-1, Latin Extended-A, Greek, Cyrillic, ß -> SS).
+pub fn to_uppercase(s: str) -> str {
+    let cps = utf8_to_codepoints(s)
+    let out = std.bytes.Bytes.new()
+    for cp in cps {
+        if cp == 0x00DFu32 {
+            out.push_byte(83u8)
+            out.push_byte(83u8)
+        } else {
+            push_utf8_cp(mut out, upper_cp(cp))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Full Unicode case folding (covers ASCII, Latin-1, Latin Extended-A, Greek incl. final sigma, Cyrillic, ß -> ss).
+pub fn case_fold(s: str) -> str {
+    let cps = utf8_to_codepoints(s)
+    let out = std.bytes.Bytes.new()
+    for cp in cps {
+        if cp == 0x00DFu32 {
+            out.push_byte(115u8)
+            out.push_byte(115u8)
+        } else if cp == 0x03C2u32 {
+            push_utf8_cp(mut out, 0x03C3u32)
+        } else {
+            push_utf8_cp(mut out, lower_cp(cp))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_cased(cp: u32) -> bool {
+    lower_cp(cp) != cp || upper_cp(cp) != cp || cp == 0x00DFu32 || cp == 0x03C2u32
+}
+
+/// Returns whether `cp` is ECMAScript/Unicode WhiteSpace or LineTerminator.
+pub fn is_whitespace(cp: u32) -> bool {
+    cp == 0x0009u32
+        || cp == 0x000Au32
+        || cp == 0x000Bu32
+        || cp == 0x000Cu32
+        || cp == 0x000Du32
+        || cp == 0x0020u32
+        || cp == 0x00A0u32
+        || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x2028u32
+        || cp == 0x2029u32
+        || cp == 0x202Fu32
+        || cp == 0x205Fu32
+        || cp == 0x3000u32
+        || cp == 0xFEFFu32
+}
+
+/// Returns whether `cp` is a Unicode ID_Start (or ASCII `_`/`$`) code point.
+pub fn is_id_start(cp: u32) -> bool {
+    (cp >= 0x0041u32 && cp <= 0x005Au32)
+        || (cp >= 0x0061u32 && cp <= 0x007Au32)
+        || cp == 0x0024u32
+        || cp == 0x005Fu32
+        || (cp >= 0x00C0u32 && cp <= 0x00D6u32)
+        || (cp >= 0x00D8u32 && cp <= 0x00F6u32)
+        || (cp >= 0x00F8u32 && cp <= 0x02FFu32)
+        || (cp >= 0x0370u32 && cp <= 0x037Du32)
+        || (cp >= 0x037Fu32 && cp <= 0x1FFFu32)
+        || (cp >= 0x2C00u32 && cp <= 0x2FEFu32)
+        || (cp >= 0x3040u32 && cp <= 0x309Fu32)
+        || (cp >= 0x30A0u32 && cp <= 0x30FFu32)
+        || (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+}
+
+/// Returns whether `cp` is a Unicode ID_Continue (or ASCII `$`) code point.
+pub fn is_id_continue(cp: u32) -> bool {
+    is_id_start(cp)
+        || (cp >= 0x0030u32 && cp <= 0x0039u32)
+        || (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || cp == 0x200Cu32
+        || cp == 0x200Du32
+        || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+}
+
+priv fn is_combining_or_extend(cp: u32) -> bool {
+    (cp >= 0x0300u32 && cp <= 0x036Fu32)
+        || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32)
+        || (cp >= 0x1DC0u32 && cp <= 0x1DFFu32)
+        || (cp >= 0x20D0u32 && cp <= 0x20FFu32)
+        || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32)
+        || (cp >= 0xFE20u32 && cp <= 0xFE2Fu32)
+        || (cp >= 0xE0100u32 && cp <= 0xE01EFu32)
+}
+
+priv fn is_regional_indicator(cp: u32) -> bool {
+    cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32
+}
+
+/// Splits `s` into extended grapheme clusters (handles CRLF, combining marks, variation selectors, ZWJ, and regional indicators).
+pub fn grapheme_clusters(s: str) -> Vec<str> {
+    let cps = utf8_to_codepoints(s)
+    let out: Vec<str> = Vec.new()
+    let n = cps.len()
+    let i = 0u64
+    while i < n {
+        let cur = std.bytes.Bytes.new()
+        let first = cps[i]
+        push_utf8_cp(mut cur, first)
+        i += 1u64
+        // CRLF stays one cluster
+        if first == 0x000Du32 && i < n && cps[i] == 0x000Au32 {
+            push_utf8_cp(mut cur, 0x000Au32)
+            i += 1u64
+            out.push(std.text.from_utf8_lossy(cur.view_of()))
+            continue
+        }
+        // Regional indicator pair
+        if is_regional_indicator(first) && i < n && is_regional_indicator(cps[i]) {
+            push_utf8_cp(mut cur, cps[i])
+            i += 1u64
+        }
+        // Combining marks, variation selectors, and ZWJ sequences
+        let done = false
+        while !done && i < n {
+            let next = cps[i]
+            if is_combining_or_extend(next) {
+                push_utf8_cp(mut cur, next)
+                i += 1u64
+            } else if next == 0x200Du32 {
+                push_utf8_cp(mut cur, next)
+                i += 1u64
+                if i < n {
+                    push_utf8_cp(mut cur, cps[i])
+                    i += 1u64
+                }
+            } else {
+                done = true
+            }
+        }
+        out.push(std.text.from_utf8_lossy(cur.view_of()))
+    }
+    out
+}
+
+/// Parsed BCP-47 language tag.
+@derive(std.Eq)
+pub struct Locale {
+    pub language: str,
+    pub script: Option<str>,
+    pub region_tag: Option<str>,
+    pub variants: Vec<str>,
+}
+
+priv fn is_ascii_alpha_b(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit_b(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_alnum_b(b: u8) -> bool {
+    is_ascii_alpha_b(b) || is_ascii_digit_b(b)
+}
+
+priv fn all_alpha(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0u64..s.len() {
+        if !is_ascii_alpha_b(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn all_digit(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0u64..s.len() {
+        if !is_ascii_digit_b(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn all_alnum(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    for i in 0u64..s.len() {
+        if !is_ascii_alnum_b(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            out.push_byte(b - 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ascii_title_str(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if i == 0u64 {
+            if b >= 97u8 && b <= 122u8 {
+                out.push_byte(b - 32u8)
+            } else {
+                out.push_byte(b)
+            }
+        } else {
+            if b >= 65u8 && b <= 90u8 {
+                out.push_byte(b + 32u8)
+            } else {
+                out.push_byte(b)
+            }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn split_subtags(tag: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let cur = std.bytes.Bytes.new()
+    for i in 0u64..tag.len() {
+        let b = tag.byte(i)
+        if b == 45u8 || b == 95u8 {
+            out.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur = std.bytes.Bytes.new()
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    out.push(std.text.from_utf8_lossy(cur.view_of()))
+    out
+}
+
+/// Parses a BCP-47 locale tag (accepts `-` or `_` separators).
+pub fn Locale.parse(tag: str) -> Option<Locale> {
+    if tag.len() == 0u64 {
+        return Option.None
+    }
+    let parts = split_subtags(tag)
+    if parts.len() == 0u64 {
+        return Option.None
+    }
+    let lang = parts[0u64]
+    if !all_alpha(lang) || lang.len() < 2u64 || lang.len() > 8u64 {
+        return Option.None
+    }
+    let language = ascii_lower_str(lang)
+    let script: Option<str> = Option.None
+    let region_tag: Option<str> = Option.None
+    let variants: Vec<str> = Vec.new()
+    let idx = 1u64
+    if idx < parts.len() {
+        let p = parts[idx]
+        if p.len() == 4u64 && all_alpha(p) {
+            script = Option.Some(ascii_title_str(p))
+            idx += 1u64
+        }
+    }
+    if idx < parts.len() {
+        let p = parts[idx]
+        if (p.len() == 2u64 && all_alpha(p)) || (p.len() == 3u64 && all_digit(p)) {
+            region_tag = Option.Some(ascii_upper_str(p))
+            idx += 1u64
+        }
+    }
+    while idx < parts.len() {
+        let p = parts[idx]
+        let is_var = (p.len() >= 5u64 && p.len() <= 8u64 && all_alnum(p))
+            || (p.len() == 4u64 && is_ascii_digit_b(p.byte(0u64)) && all_alnum(p))
+        if !is_var {
+            return Option.None
+        }
+        variants.push(ascii_lower_str(p))
+        idx += 1u64
+    }
+    Option.Some(Locale {
+        language,
+        script,
+        region_tag,
+        variants,
+    })
+}
+
+/// Formats `loc` in canonical BCP-47 casing (`ll-Ssss-RR-variant`).
+pub fn Locale.canonicalize(loc: Locale) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(ascii_lower_str(loc.language))
+    if loc.script is .Some(sc) {
+        out.push_byte(45u8)
+        out.push_str(ascii_title_str(sc))
+    }
+    if loc.region_tag is .Some(rg) {
+        out.push_byte(45u8)
+        out.push_str(ascii_upper_str(rg))
+    }
+    for v in loc.variants {
+        out.push_byte(45u8)
+        out.push_str(ascii_lower_str(v))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

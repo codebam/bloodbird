@@ -1,0 +1,113 @@
+/// Unit tests for `libunicode`.
+namespace libunicode;
+
+test "case mapping ascii latin greek cyrillic" {
+    assert to_lowercase("HeLLo WORLD") == "hello world"
+    assert to_uppercase("HeLLo world") == "HELLO WORLD"
+    assert to_lowercase("CAFÉ NAÏVE ÜBER") == "café naïve über"
+    assert to_uppercase("café naïve über") == "CAFÉ NAÏVE ÜBER"
+    assert to_uppercase("straße") == "STRASSE"
+    assert case_fold("Straße") == "strasse"
+    assert to_lowercase("ΑΒΓΔ ΣΩΣ") == "αβγδ σως"
+    assert to_uppercase("αβγδ σως") == "ΑΒΓΔ ΣΩΣ"
+    assert case_fold("ΣΩΣ") == "σωσ"
+    assert case_fold("ς") == "σ"
+    assert to_lowercase("ПРИВЕТ МИР") == "привет мир"
+    assert to_uppercase("привет мир") == "ПРИВЕТ МИР"
+    assert to_lowercase("ŁÓDŹ ŚWIAT") == "łódź świat"
+    assert to_uppercase("łódź świat") == "ŁÓDŹ ŚWIAT"
+}
+
+test "whitespace and identifier properties" {
+    assert is_whitespace(0x0020u32)
+    assert is_whitespace(0x0009u32)
+    assert is_whitespace(0x00A0u32)
+    assert is_whitespace(0x2000u32)
+    assert is_whitespace(0x200Au32)
+    assert is_whitespace(0x2028u32)
+    assert is_whitespace(0x2029u32)
+    assert is_whitespace(0x202Fu32)
+    assert is_whitespace(0x205Fu32)
+    assert is_whitespace(0x3000u32)
+    assert is_whitespace(0xFEFFu32)
+    assert !is_whitespace(0x0041u32)
+
+    assert is_id_start(0x0041u32)
+    assert is_id_start(0x005Fu32)
+    assert is_id_start(0x0024u32)
+    assert is_id_start(0x00E9u32)
+    assert is_id_start(0x03B1u32)
+    assert is_id_start(0x4E2Du32)
+    assert !is_id_start(0x0030u32)
+    assert !is_id_start(0x0020u32)
+
+    assert is_id_continue(0x0030u32)
+    assert is_id_continue(0x0301u32)
+    assert is_id_continue(0x200Du32)
+    assert !is_id_continue(0x002Du32)
+}
+
+test "utf8 codepoints and utf16 roundtrip" {
+    let s = "Aé✓😀"
+    let cps = utf8_to_codepoints(s)
+    assert cps.len() == 4u64
+    assert cps[0u64] == 0x0041u32
+    assert cps[1u64] == 0x00E9u32
+    assert cps[2u64] == 0x2713u32
+    assert cps[3u64] == 0x1F600u32
+    assert codepoints_to_utf8(cps.view_of()) == s
+
+    let u16s = utf8_to_utf16(s)
+    assert u16s.len() == 5u64
+    assert u16s[3u64] == 0xD83Du16
+    assert u16s[4u64] == 0xDE00u16
+    assert utf16_to_utf8(u16s.view_of()) == s
+
+    let bad: [u16] = [0xD800u16, 0x0041u16, 0xDC00u16]
+    assert utf16_to_utf8(bad) == "\u{FFFD}A\u{FFFD}"
+}
+
+test "grapheme clusters" {
+    let g1 = grapheme_clusters("a\r\nb")
+    assert g1.len() == 3u64
+    assert g1[0u64] == "a"
+    assert g1[1u64] == "\r\n"
+    assert g1[2u64] == "b"
+
+    let g2 = grapheme_clusters("e\u{0301}x")
+    assert g2.len() == 2u64
+    assert g2[0u64] == "e\u{0301}"
+    assert g2[1u64] == "x"
+
+    let g3 = grapheme_clusters("👨‍👩‍👧!")
+    assert g3.len() == 2u64
+    assert g3[1u64] == "!"
+
+    let g4 = grapheme_clusters("🇺🇸A")
+    assert g4.len() == 2u64
+    assert g4[0u64] == "🇺🇸"
+    assert g4[1u64] == "A"
+}
+
+test "bcp47 locale parse and canonicalize" {
+    let .Some(l1) = Locale.parse("EN_latn_us_rozaj") else {
+        assert false
+        return
+    }
+    assert l1.language == "en"
+    assert l1.script == Option.Some("Latn")
+    assert l1.region_tag == Option.Some("US")
+    assert l1.variants.len() == 1u64
+    assert l1.variants[0u64] == "rozaj"
+    assert Locale.canonicalize(l1) == "en-Latn-US-rozaj"
+
+    let .Some(l2) = Locale.parse("sr-cyrl-419") else {
+        assert false
+        return
+    }
+    assert Locale.canonicalize(l2) == "sr-Cyrl-419"
+
+    assert Locale.parse("").is_none()
+    assert Locale.parse("123").is_none()
+    assert Locale.parse("en-bad!").is_none()
+}

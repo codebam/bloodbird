@@ -1,0 +1,6 @@
+/// WHATWG Encoding Standard decoders/encoders (port of Ladybird LibTextCodec).
+Package {
+    name: "libtextcodec"
+    src: "."
+    caps: []
+}

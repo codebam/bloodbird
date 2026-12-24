@@ -1,0 +1,6 @@
+/// Unicode case mapping, identifier tables, UTF-16/graphemes, BCP-47 locale (port of Ladybird LibUnicode).
+Package {
+    name: "libunicode"
+    src: "."
+    caps: []
+}

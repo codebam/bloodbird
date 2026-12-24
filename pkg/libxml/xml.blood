@@ -1,0 +1,751 @@
+/// Strict XML 1.0 parser and DOM representation (port of Ladybird Libraries/LibXML).
+namespace libxml;
+
+/// Parse error produced by the strict XML 1.0 parser.
+@derive(std.Eq, std.Show)
+pub struct XmlError {
+    pub message: str,
+    pub pos: u64,
+}
+
+/// Kind of node in an `XmlDocument`.
+@derive(Copy, Eq)
+pub enum XmlNodeKind {
+    Document,
+    Element,
+    Text,
+    CData,
+    Comment,
+    ProcessingInstruction,
+}
+
+/// Attribute on an XML element node.
+@derive(std.Eq)
+pub struct XmlAttr {
+    pub name: str,
+    pub value: str,
+    pub ns: Option<str>,
+}
+
+/// Single node inside an `XmlDocument` arena.
+pub struct XmlNode {
+    pub id: u64,
+    pub kind: XmlNodeKind,
+    pub name: str,
+    pub local_name: str,
+    pub prefix: Option<str>,
+    pub ns: Option<str>,
+    pub text: str,
+    pub attrs: Vec<XmlAttr>,
+    pub parent: Option<u64>,
+    pub children: Vec<u64>,
+}
+
+/// Parsed XML 1.0 document arena.
+pub struct XmlDocument {
+    pub nodes: Vec<XmlNode>,
+    pub root: u64,
+    pub xml_decl_version: Option<str>,
+    pub xml_decl_encoding: Option<str>,
+}
+
+priv struct NsBinding {
+    prefix: str,
+    uri: str,
+}
+
+priv struct NsScope {
+    bindings: Vec<NsBinding>,
+}
+
+priv struct Parser {
+    src: str,
+    len: u64,
+    pos: u64,
+    nodes: Vec<XmlNode>,
+    scopes: Vec<NsScope>,
+    decl_version: Option<str>,
+    decl_encoding: Option<str>,
+}
+
+priv fn is_xml_ws(b: u8) -> bool {
+    b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8
+}
+
+priv fn is_name_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8
+        || b == 58u8
+        || b >= 0x80u8
+}
+
+priv fn is_name_char(b: u8) -> bool {
+    is_name_start(b)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 45u8
+        || b == 46u8
+}
+
+priv fn str_slice_bytes(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in start..end {
+        out.push_byte(s.byte(i))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) -> bool {
+    if cp == 0u32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) || cp > 0x10FFFFu32 {
+        return false
+    }
+    let valid_xml10 = cp == 0x09u32
+        || cp == 0x0Au32
+        || cp == 0x0Du32
+        || (cp >= 0x20u32 && cp <= 0xD7FFu32)
+        || (cp >= 0xE000u32 && cp <= 0xFFFDu32)
+        || (cp >= 0x10000u32 && cp <= 0x10FFFFu32)
+    if !valid_xml10 {
+        return false
+    }
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    true
+}
+
+priv fn split_qname(qname: str) -> (Option<str>, str) {
+    let n = qname.len()
+    for i in 0u64..n {
+        if qname.byte(i) == 58u8 {
+            let pfx = str_slice_bytes(qname, 0u64, i)
+            let local = str_slice_bytes(qname, i + 1u64, n)
+            return (Option.Some(pfx), local)
+        }
+    }
+    (Option.None, qname.clone())
+}
+
+priv fn lookup_ns(scopes: [NsScope], prefix: str) -> Option<str> {
+    if prefix == "xml" {
+        return Option.Some("http://www.w3.org/XML/1998/namespace")
+    }
+    if prefix == "xmlns" {
+        return Option.Some("http://www.w3.org/2000/xmlns/")
+    }
+    let idx = scopes.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let sc = scopes[idx]
+        let bi = sc.bindings.len()
+        while bi > 0u64 {
+            bi -= 1u64
+            let b = sc.bindings[bi]
+            if b.prefix == prefix {
+                if b.uri.len() == 0u64 {
+                    return Option.None
+                }
+                return Option.Some(b.uri.clone())
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn starts_with(p: Parser, pat: str) -> bool {
+    let plen = pat.len()
+    if p.pos + plen > p.len {
+        return false
+    }
+    for i in 0u64..plen {
+        if p.src.byte(p.pos + i) != pat.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn skip_ws(mut p: Parser) {
+    while p.pos < p.len && is_xml_ws(p.src.byte(p.pos)) {
+        p.pos += 1u64
+    }
+}
+
+priv fn parse_name(mut p: Parser) -> str fails { XmlError } {
+    if p.pos >= p.len || !is_name_start(p.src.byte(p.pos)) {
+        fail XmlError { message: "expected XML name", pos: p.pos }
+    }
+    let start = p.pos
+    p.pos += 1u64
+    while p.pos < p.len && is_name_char(p.src.byte(p.pos)) {
+        p.pos += 1u64
+    }
+    str_slice_bytes(p.src, start, p.pos)
+}
+
+priv fn add_node(
+    mut p: Parser,
+    kind: XmlNodeKind,
+    name: str,
+    local_name: str,
+    prefix: Option<str>,
+    ns: Option<str>,
+    text: str,
+    attrs: Vec<XmlAttr>,
+    parent: Option<u64>,
+) -> u64 {
+    let id = p.nodes.len()
+    let node = XmlNode {
+        id,
+        kind,
+        name: name.clone(),
+        local_name: local_name.clone(),
+        prefix: prefix.clone(),
+        ns: ns.clone(),
+        text: text.clone(),
+        attrs: attrs.clone(),
+        parent,
+        children: Vec.new(),
+    }
+    p.nodes.push(move node)
+    if parent is .Some(pid) {
+        p.nodes[pid].children.push(id)
+    }
+    id
+}
+
+priv fn parse_entity(mut p: Parser, mut out: std.bytes.Bytes) fails { XmlError } {
+    let start_pos = p.pos
+    // Consume '&'
+    p.pos += 1u64
+    let semi = p.pos
+    while semi < p.len && p.src.byte(semi) != 59u8 {
+        if p.src.byte(semi) == 60u8 || p.src.byte(semi) == 38u8 || is_xml_ws(p.src.byte(semi)) {
+            fail XmlError { message: "unterminated entity reference", pos: start_pos }
+        }
+        semi += 1u64
+    }
+    if semi >= p.len {
+        fail XmlError { message: "unterminated entity reference", pos: start_pos }
+    }
+    let ent = str_slice_bytes(p.src, p.pos, semi)
+    p.pos = semi + 1u64
+    if ent == "lt" {
+        out.push_byte(60u8)
+    } else if ent == "gt" {
+        out.push_byte(62u8)
+    } else if ent == "amp" {
+        out.push_byte(38u8)
+    } else if ent == "quot" {
+        out.push_byte(34u8)
+    } else if ent == "apos" {
+        out.push_byte(39u8)
+    } else if ent.len() >= 2u64 && ent.byte(0u64) == 35u8 {
+        let is_hex = ent.byte(1u64) == 120u8
+        let idx = if is_hex { 2u64 } else { 1u64 }
+        if idx >= ent.len() {
+            fail XmlError { message: "empty character reference", pos: start_pos }
+        }
+        let val = 0u64
+        for i in idx..ent.len() {
+            let b = ent.byte(i)
+            let d = if b >= 48u8 && b <= 57u8 {
+                (b - 48u8).to_u64()
+            } else if is_hex && b >= 65u8 && b <= 70u8 {
+                (b - 55u8).to_u64()
+            } else if is_hex && b >= 97u8 && b <= 102u8 {
+                (b - 87u8).to_u64()
+            } else {
+                fail XmlError { message: "invalid character reference", pos: start_pos }
+            }
+            let base = if is_hex { 16u64 } else { 10u64 }
+            val = val * base + d
+            if val > 0x10FFFFu64 {
+                fail XmlError { message: "character reference out of range", pos: start_pos }
+            }
+        }
+        if !push_utf8_cp(mut out, val.to_u32()) {
+            fail XmlError { message: "invalid XML 1.0 character reference", pos: start_pos }
+        }
+    } else {
+        fail XmlError { message: "unknown entity reference: &$ent;", pos: start_pos }
+    }
+}
+
+priv fn parse_attr_value(mut p: Parser) -> str fails { XmlError } {
+    if p.pos >= p.len {
+        fail XmlError { message: "expected attribute quote", pos: p.pos }
+    }
+    let quote = p.src.byte(p.pos)
+    if quote != 34u8 && quote != 39u8 {
+        fail XmlError { message: "expected quoted attribute value", pos: p.pos }
+    }
+    p.pos += 1u64
+    let out = std.bytes.Bytes.new()
+    while p.pos < p.len {
+        let b = p.src.byte(p.pos)
+        if b == quote {
+            p.pos += 1u64
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+        if b == 60u8 {
+            fail XmlError { message: "'<' forbidden inside attribute value", pos: p.pos }
+        }
+        if b == 38u8 {
+            parse_entity(mut p, mut out)?
+        } else {
+            out.push_byte(b)
+            p.pos += 1u64
+        }
+    }
+    fail XmlError { message: "unterminated attribute value", pos: p.pos }
+}
+
+priv fn parse_comment(mut p: Parser, parent: u64) fails { XmlError } {
+    let start_pos = p.pos
+    // consume "<!--"
+    p.pos += 4u64
+    let body_start = p.pos
+    while p.pos + 2u64 < p.len {
+        if p.src.byte(p.pos) == 45u8 && p.src.byte(p.pos + 1u64) == 45u8 {
+            if p.src.byte(p.pos + 2u64) == 62u8 {
+                let text = str_slice_bytes(p.src, body_start, p.pos)
+                p.pos += 3u64
+                let _ = add_node(
+                    mut p,
+                    XmlNodeKind.Comment,
+                    "#comment",
+                    "#comment",
+                    Option.None,
+                    Option.None,
+                    text,
+                    Vec.new(),
+                    Option.Some(parent),
+                )
+                return
+            }
+            fail XmlError { message: "'--' forbidden inside XML comment", pos: p.pos }
+        }
+        p.pos += 1u64
+    }
+    fail XmlError { message: "unterminated XML comment", pos: start_pos }
+}
+
+priv fn parse_cdata(mut p: Parser, parent: u64) fails { XmlError } {
+    let start_pos = p.pos
+    // consume "<![CDATA["
+    p.pos += 9u64
+    let body_start = p.pos
+    while p.pos + 2u64 < p.len {
+        if p.src.byte(p.pos) == 93u8 && p.src.byte(p.pos + 1u64) == 93u8 && p.src.byte(p.pos + 2u64) == 62u8 {
+            let text = str_slice_bytes(p.src, body_start, p.pos)
+            p.pos += 3u64
+            let _ = add_node(
+                mut p,
+                XmlNodeKind.CData,
+                "#cdata-section",
+                "#cdata-section",
+                Option.None,
+                Option.None,
+                text,
+                Vec.new(),
+                Option.Some(parent),
+            )
+            return
+        }
+        p.pos += 1u64
+    }
+    fail XmlError { message: "unterminated CDATA section", pos: start_pos }
+}
+
+priv fn parse_xml_decl(mut p: Parser) fails { XmlError } {
+    let start_pos = p.pos
+    // consume "<?xml"
+    p.pos += 5u64
+    let has_version = false
+    while p.pos < p.len {
+        let ws_before = p.pos
+        skip_ws(mut p)
+        if starts_with(p, "?>") {
+            p.pos += 2u64
+            if !has_version {
+                fail XmlError { message: "XML declaration missing version", pos: start_pos }
+            }
+            return
+        }
+        if p.pos == ws_before {
+            fail XmlError { message: "expected whitespace in XML declaration", pos: p.pos }
+        }
+        let attr_name = parse_name(mut p)?
+        skip_ws(mut p)
+        if p.pos >= p.len || p.src.byte(p.pos) != 61u8 {
+            fail XmlError { message: "expected '=' in XML declaration", pos: p.pos }
+        }
+        p.pos += 1u64
+        skip_ws(mut p)
+        let val = parse_attr_value(mut p)?
+        if attr_name == "version" {
+            p.decl_version = Option.Some(val)
+            has_version = true
+        } else if attr_name == "encoding" {
+            p.decl_encoding = Option.Some(val)
+        } else if attr_name == "standalone" {
+            if val != "yes" && val != "no" {
+                fail XmlError { message: "invalid standalone value in XML declaration", pos: p.pos }
+            }
+        } else {
+            fail XmlError { message: "unexpected attribute in XML declaration", pos: p.pos }
+        }
+    }
+    fail XmlError { message: "unterminated XML declaration", pos: start_pos }
+}
+
+priv fn parse_pi(mut p: Parser, parent: u64) fails { XmlError } {
+    let start_pos = p.pos
+    // consume "<?"
+    p.pos += 2u64
+    let target = parse_name(mut p)?
+    if ascii_lower(target) == "xml" {
+        fail XmlError { message: "reserved processing instruction target 'xml'", pos: start_pos }
+    }
+    let data = ""
+    if starts_with(p, "?>") {
+        p.pos += 2u64
+    } else if p.pos < p.len && is_xml_ws(p.src.byte(p.pos)) {
+        skip_ws(mut p)
+        let dstart = p.pos
+        let closed = false
+        while p.pos + 1u64 < p.len {
+            if p.src.byte(p.pos) == 63u8 && p.src.byte(p.pos + 1u64) == 62u8 {
+                data = str_slice_bytes(p.src, dstart, p.pos)
+                p.pos += 2u64
+                closed = true
+                break
+            }
+            p.pos += 1u64
+        }
+        if !closed {
+            fail XmlError { message: "unterminated processing instruction", pos: start_pos }
+        }
+    } else {
+        fail XmlError { message: "malformed processing instruction", pos: start_pos }
+    }
+    let _ = add_node(
+        mut p,
+        XmlNodeKind.ProcessingInstruction,
+        target,
+        target,
+        Option.None,
+        Option.None,
+        data,
+        Vec.new(),
+        Option.Some(parent),
+    )
+}
+
+priv fn parse_element(mut p: Parser, parent: u64) fails { XmlError } {
+    let start_pos = p.pos
+    // consume '<'
+    p.pos += 1u64
+    let qname = parse_name(mut p)?
+    let raw_names: Vec<str> = Vec.new()
+    let raw_vals: Vec<str> = Vec.new()
+    let self_closing = false
+    while true {
+        let ws_before = p.pos
+        skip_ws(mut p)
+        if p.pos >= p.len {
+            fail XmlError { message: "unterminated start tag", pos: start_pos }
+        }
+        if starts_with(p, "/>") {
+            p.pos += 2u64
+            self_closing = true
+            break
+        }
+        if p.src.byte(p.pos) == 62u8 {
+            p.pos += 1u64
+            break
+        }
+        if p.pos == ws_before {
+            fail XmlError { message: "expected whitespace before attribute", pos: p.pos }
+        }
+        let aname = parse_name(mut p)?
+        for prev in raw_names {
+            if prev == aname {
+                fail XmlError { message: "duplicate attribute: $aname", pos: p.pos }
+            }
+        }
+        skip_ws(mut p)
+        if p.pos >= p.len || p.src.byte(p.pos) != 61u8 {
+            fail XmlError { message: "expected '=' after attribute name", pos: p.pos }
+        }
+        p.pos += 1u64
+        skip_ws(mut p)
+        let aval = parse_attr_value(mut p)?
+        raw_names.push(move aname)
+        raw_vals.push(move aval)
+    }
+
+    // Collect namespace bindings in this element's scope
+    let bindings: Vec<NsBinding> = Vec.new()
+    for i in 0u64..raw_names.len() {
+        let an = raw_names[i]
+        let av = raw_vals[i]
+        if an == "xmlns" {
+            bindings.push(NsBinding { prefix: "", uri: av.clone() })
+        } else if an.len() > 6u64 && str_slice_bytes(an, 0u64, 6u64) == "xmlns:" {
+            let pfx = str_slice_bytes(an, 6u64, an.len())
+            bindings.push(NsBinding { prefix: pfx, uri: av.clone() })
+        }
+    }
+    p.scopes.push(NsScope { bindings })
+
+    // Resolve element namespace
+    let (el_prefix, el_local) = split_qname(qname)
+    let el_ns = match el_prefix {
+        .Some(pfx) => lookup_ns(p.scopes.view_of(), pfx),
+        .None => lookup_ns(p.scopes.view_of(), ""),
+    }
+
+    // Resolve attribute namespaces (unprefixed attributes do not inherit default namespace)
+    let attrs: Vec<XmlAttr> = Vec.new()
+    for i in 0u64..raw_names.len() {
+        let an = raw_names[i]
+        let av = raw_vals[i]
+        let ans: Option<str> = if an == "xmlns" || (an.len() > 6u64 && str_slice_bytes(an, 0u64, 6u64) == "xmlns:") {
+            Option.Some("http://www.w3.org/2000/xmlns/")
+        } else {
+            let (apfx, _) = split_qname(an)
+            match apfx {
+                .Some(pfx) => lookup_ns(p.scopes.view_of(), pfx),
+                .None => Option.None,
+            }
+        }
+        attrs.push(XmlAttr { name: an.clone(), value: av.clone(), ns: ans })
+    }
+
+    let eid = add_node(
+        mut p,
+        XmlNodeKind.Element,
+        qname,
+        el_local,
+        el_prefix,
+        el_ns,
+        "",
+        attrs,
+        Option.Some(parent),
+    )
+
+    if self_closing {
+        try {
+            let _ = p.scopes.pop()?
+        } catch {
+            std.NotFound { .. } => fail XmlError { message: "namespace scope stack underflow", pos: start_pos },
+        }
+        return
+    }
+
+    // Parse children until matching close tag
+    let closed = false
+    while p.pos < p.len {
+        if starts_with(p, "</") {
+            let cpos = p.pos
+            p.pos += 2u64
+            let cname = parse_name(mut p)?
+            skip_ws(mut p)
+            if p.pos >= p.len || p.src.byte(p.pos) != 62u8 {
+                fail XmlError { message: "expected '>' in close tag", pos: p.pos }
+            }
+            p.pos += 1u64
+            if cname != qname {
+                fail XmlError { message: "mismatched close tag: expected </$qname>, got </$cname>", pos: cpos }
+            }
+            closed = true
+            break
+        } else if starts_with(p, "<!--") {
+            parse_comment(mut p, eid)?
+        } else if starts_with(p, "<![CDATA[") {
+            parse_cdata(mut p, eid)?
+        } else if starts_with(p, "<?") {
+            parse_pi(mut p, eid)?
+        } else if p.src.byte(p.pos) == 60u8 {
+            parse_element(mut p, eid)?
+        } else {
+            let out = std.bytes.Bytes.new()
+            while p.pos < p.len && p.src.byte(p.pos) != 60u8 {
+                if starts_with(p, "]]>") {
+                    fail XmlError { message: "']]>' forbidden in element text", pos: p.pos }
+                }
+                if p.src.byte(p.pos) == 38u8 {
+                    parse_entity(mut p, mut out)?
+                } else {
+                    out.push_byte(p.src.byte(p.pos))
+                    p.pos += 1u64
+                }
+            }
+            if out.len() > 0u64 {
+                let text = std.text.from_utf8_lossy(out.view_of())
+                let _ = add_node(
+                    mut p,
+                    XmlNodeKind.Text,
+                    "#text",
+                    "#text",
+                    Option.None,
+                    Option.None,
+                    text,
+                    Vec.new(),
+                    Option.Some(eid),
+                )
+            }
+        }
+    }
+    if !closed {
+        fail XmlError { message: "unclosed element <$qname>", pos: start_pos }
+    }
+    try {
+        let _ = p.scopes.pop()?
+    } catch {
+        std.NotFound { .. } => fail XmlError { message: "namespace scope stack underflow", pos: start_pos },
+    }
+}
+
+/// Strictly parses an XML 1.0 document string into an `XmlDocument`.
+pub fn parse(input: str) -> XmlDocument fails { XmlError } {
+    let p = Parser {
+        src: input.clone(),
+        len: input.len(),
+        pos: 0u64,
+        nodes: Vec.new(),
+        scopes: Vec.new(),
+        decl_version: Option.None,
+        decl_encoding: Option.None,
+    }
+    // Optional UTF-8 BOM
+    if p.len >= 3u64 && p.src.byte(0u64) == 0xEFu8 && p.src.byte(1u64) == 0xBBu8 && p.src.byte(2u64) == 0xBFu8 {
+        p.pos = 3u64
+    }
+    let root = add_node(
+        mut p,
+        XmlNodeKind.Document,
+        "#document",
+        "#document",
+        Option.None,
+        Option.None,
+        "",
+        Vec.new(),
+        Option.None,
+    )
+    // Optional XML declaration at very start
+    if starts_with(p, "<?xml") {
+        let next_b = if p.pos + 5u64 < p.len { p.src.byte(p.pos + 5u64) } else { 0u8 }
+        if is_xml_ws(next_b) || next_b == 63u8 {
+            parse_xml_decl(mut p)?
+        }
+    }
+    let seen_root = false
+    while p.pos < p.len {
+        skip_ws(mut p)
+        if p.pos >= p.len {
+            break
+        }
+        if starts_with(p, "<!--") {
+            parse_comment(mut p, root)?
+        } else if starts_with(p, "<?") {
+            parse_pi(mut p, root)?
+        } else if starts_with(p, "</") {
+            fail XmlError { message: "unexpected close tag at document root", pos: p.pos }
+        } else if starts_with(p, "<![CDATA[") {
+            fail XmlError { message: "CDATA forbidden outside root element", pos: p.pos }
+        } else if p.src.byte(p.pos) == 60u8 {
+            if seen_root {
+                fail XmlError { message: "multiple root elements", pos: p.pos }
+            }
+            parse_element(mut p, root)?
+            seen_root = true
+        } else {
+            fail XmlError { message: "unexpected text outside root element", pos: p.pos }
+        }
+    }
+    if !seen_root {
+        fail XmlError { message: "missing root element", pos: p.pos }
+    }
+    XmlDocument {
+        nodes: p.nodes,
+        root,
+        xml_decl_version: p.decl_version,
+        xml_decl_encoding: p.decl_encoding,
+    }
+}
+
+/// Returns the node ID of the document's root element, if present.
+pub fn XmlDocument.document_element(doc: XmlDocument) -> Option<u64> {
+    let root_node = doc.nodes[doc.root]
+    for cid in root_node.children {
+        if doc.nodes[cid].kind == XmlNodeKind.Element {
+            return Option.Some(cid)
+        }
+    }
+    Option.None
+}
+
+priv fn collect_text(doc: XmlDocument, id: u64, mut out: std.bytes.Bytes) {
+    let node = doc.nodes[id]
+    match node.kind {
+        .Text => out.push_str(node.text),
+        .CData => out.push_str(node.text),
+        .Element => {
+            for cid in node.children {
+                collect_text(doc, cid, mut out)
+            }
+        },
+        .Document => {
+            for cid in node.children {
+                collect_text(doc, cid, mut out)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Returns the concatenated text content of node `id` and its descendants.
+pub fn XmlDocument.text_content(doc: XmlDocument, id: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    collect_text(doc, id, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Looks up an attribute by exact name on element node `id`.
+pub fn XmlDocument.get_attribute(doc: XmlDocument, id: u64, name: str) -> Option<str> {
+    let node = doc.nodes[id]
+    for a in node.attrs {
+        if a.name == name {
+            return Option.Some(a.value.clone())
+        }
+    }
+    Option.None
+}

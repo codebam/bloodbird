@@ -1,0 +1,6 @@
+/// XML 1.0 strict parser and DOM (port of Ladybird LibXML).
+Package {
+    name: "libxml"
+    src: "."
+    caps: []
+}

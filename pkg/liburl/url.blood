@@ -1920,3 +1920,241 @@ pub fn UrlPattern.match_url(pat: UrlPattern, input: str) -> Option<UrlPatternMat
         groups,
     })
 }
+
+priv fn is_ip_or_invalid_psl_host(s: str) -> bool {
+    let n = s.len()
+    if n == 0u64 {
+        return true
+    }
+    if s.byte(0u64) == 91u8 && s.byte(n - 1u64) == 93u8 {
+        return true
+    }
+    for i in 0u64..n {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 47u8 || b == 63u8 || b == 35u8 || b == 58u8 {
+            return true
+        }
+    }
+    let lowered = ascii_lower_str(s)
+    // Reject IPv4 literals using existing parser helper
+    if parse_ipv4_parts(split_on_byte(lowered, 46u8)) is .Some(_) {
+        return true
+    }
+    false
+}
+
+priv fn split_psl_labels(host: str) -> Option<(Vec<str>, bool)> {
+    if is_ip_or_invalid_psl_host(host) {
+        return Option.None
+    }
+    let lower = ascii_lower_str(host)
+    let n = lower.len()
+    let has_trailing_dot = lower.byte(n - 1u64) == 46u8
+    let start = 0u64
+    while start < n && lower.byte(start) == 46u8 {
+        start += 1u64
+    }
+    let end = n
+    while end > start && lower.byte(end - 1u64) == 46u8 {
+        end -= 1u64
+    }
+    if start >= end {
+        return Option.None
+    }
+    let trimmed = bytes_slice(lower, start, end)
+    let parts = split_on_byte(trimmed, 46u8)
+    let labels: Vec<str> = Vec.new()
+    for p in parts {
+        if p.len() > 0u64 {
+            labels.push(p.clone())
+        }
+    }
+    if labels.len() == 0u64 {
+        return Option.None
+    }
+    Option.Some((labels, has_trailing_dot))
+}
+
+priv fn join_tail_labels(labels: [str], count: u64, trailing_dot: bool) -> str {
+    let n = labels.len()
+    let start = n - count
+    let out = std.bytes.Bytes.new()
+    for i in start..n {
+        if i > start {
+            out.push_byte(46u8)
+        }
+        out.push_str(labels[i])
+    }
+    if trailing_dot {
+        out.push_byte(46u8)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_psl_exception(tail: str) -> bool {
+    tail == "city.kawasaki.jp"
+        || tail == "city.kobe.jp"
+        || tail == "city.nagoya.jp"
+        || tail == "city.osaka.jp"
+        || tail == "city.sapporo.jp"
+        || tail == "city.sendai.jp"
+        || tail == "city.yokohama.jp"
+        || tail == "www.ck"
+}
+
+priv fn is_psl_wildcard_base(tail: str) -> bool {
+    tail == "bd"
+        || tail == "ck"
+        || tail == "er"
+        || tail == "fk"
+        || tail == "jm"
+        || tail == "kh"
+        || tail == "kw"
+        || tail == "mm"
+        || tail == "np"
+        || tail == "pg"
+        || tail == "ye"
+        || tail == "kawasaki.jp"
+        || tail == "kobe.jp"
+        || tail == "nagoya.jp"
+        || tail == "osaka.jp"
+        || tail == "sapporo.jp"
+        || tail == "sendai.jp"
+        || tail == "yokohama.jp"
+        || tail == "compute.amazonaws.com"
+}
+
+priv fn is_psl_exact_1(l: str) -> bool {
+    l == "com" || l == "org" || l == "net" || l == "edu" || l == "gov"
+        || l == "mil" || l == "int" || l == "info" || l == "biz" || l == "name"
+        || l == "pro" || l == "io" || l == "dev" || l == "app" || l == "ai"
+        || l == "co" || l == "me" || l == "tv" || l == "cc" || l == "xyz"
+        || l == "site" || l == "online" || l == "tech" || l == "cloud" || l == "store"
+        || l == "blog" || l == "news" || l == "media" || l == "studio" || l == "design"
+        || l == "shop" || l == "club" || l == "page" || l == "link" || l == "live"
+        || l == "work" || l == "world" || l == "space" || l == "fun" || l == "art"
+        || l == "zone" || l == "systems" || l == "network" || l == "email" || l == "games"
+        || l == "video" || l == "music" || l == "wiki" || l == "pub" || l == "run"
+        || l == "sh" || l == "gg" || l == "fm" || l == "ly" || l == "to"
+        || l == "so" || l == "vc" || l == "ws"
+        || l == "ac" || l == "ad" || l == "ae" || l == "af" || l == "ag"
+        || l == "ar" || l == "at" || l == "au" || l == "be" || l == "bg"
+        || l == "br" || l == "ca" || l == "ch" || l == "cl" || l == "cn"
+        || l == "cz" || l == "de" || l == "dk" || l == "ee" || l == "eg"
+        || l == "es" || l == "eu" || l == "fi" || l == "fr" || l == "gr"
+        || l == "hk" || l == "hr" || l == "hu" || l == "id" || l == "ie"
+        || l == "il" || l == "in" || l == "ir" || l == "is" || l == "it"
+        || l == "jp" || l == "kr" || l == "lt" || l == "lu" || l == "lv"
+        || l == "mx" || l == "my" || l == "nl" || l == "no" || l == "nz"
+        || l == "pe" || l == "ph" || l == "pk" || l == "pl" || l == "pt"
+        || l == "ro" || l == "rs" || l == "ru" || l == "sa" || l == "se"
+        || l == "sg" || l == "si" || l == "sk" || l == "th" || l == "tr"
+        || l == "tw" || l == "ua" || l == "uk" || l == "us" || l == "vn"
+        || l == "za"
+}
+
+priv fn is_psl_exact_2(tail: str) -> bool {
+    tail == "co.uk" || tail == "org.uk" || tail == "gov.uk" || tail == "ac.uk"
+        || tail == "net.uk" || tail == "me.uk" || tail == "ltd.uk" || tail == "plc.uk"
+        || tail == "sch.uk" || tail == "nhs.uk" || tail == "police.uk" || tail == "mod.uk"
+        || tail == "co.jp" || tail == "or.jp" || tail == "ne.jp" || tail == "ac.jp"
+        || tail == "ad.jp" || tail == "ed.jp" || tail == "go.jp" || tail == "gr.jp" || tail == "lg.jp"
+        || tail == "com.au" || tail == "net.au" || tail == "org.au" || tail == "edu.au"
+        || tail == "gov.au" || tail == "id.au" || tail == "asn.au"
+        || tail == "co.nz" || tail == "net.nz" || tail == "org.nz" || tail == "govt.nz"
+        || tail == "ac.nz" || tail == "edu.nz"
+        || tail == "com.br" || tail == "net.br" || tail == "org.br" || tail == "gov.br" || tail == "edu.br"
+        || tail == "co.za" || tail == "org.za" || tail == "gov.za" || tail == "net.za" || tail == "ac.za"
+        || tail == "com.cn" || tail == "net.cn" || tail == "org.cn" || tail == "gov.cn"
+        || tail == "edu.cn" || tail == "xn--55qx5d.cn"
+        || tail == "co.in" || tail == "net.in" || tail == "org.in" || tail == "gov.in" || tail == "ac.in" || tail == "edu.in"
+        || tail == "co.kr" || tail == "ne.kr" || tail == "or.kr" || tail == "go.kr" || tail == "ac.kr"
+        || tail == "com.mx" || tail == "org.mx" || tail == "gov.mx" || tail == "edu.mx"
+        || tail == "com.sg" || tail == "org.sg" || tail == "gov.sg" || tail == "edu.sg"
+        || tail == "com.hk" || tail == "org.hk" || tail == "gov.hk" || tail == "edu.hk"
+        || tail == "com.tw" || tail == "org.tw" || tail == "gov.tw" || tail == "edu.tw"
+        || tail == "com.tr" || tail == "org.tr" || tail == "gov.tr" || tail == "edu.tr"
+        || tail == "co.il" || tail == "org.il" || tail == "gov.il" || tail == "ac.il"
+        || tail == "co.id" || tail == "or.id" || tail == "go.id" || tail == "ac.id"
+        || tail == "com.ar" || tail == "org.ar" || tail == "gov.ar" || tail == "edu.ar"
+        || tail == "com.pl" || tail == "org.pl" || tail == "gov.pl" || tail == "edu.pl"
+        || tail == "com.ru" || tail == "org.ru" || tail == "net.ru" || tail == "gov.ru"
+        || tail == "com.ua" || tail == "org.ua" || tail == "gov.ua" || tail == "edu.ua"
+        || tail == "co.at" || tail == "or.at" || tail == "gv.at" || tail == "ac.at"
+        || tail == "gc.ca" || tail == "ab.ca" || tail == "bc.ca" || tail == "on.ca" || tail == "qc.ca"
+        || tail == "co.th" || tail == "or.th" || tail == "go.th" || tail == "ac.th"
+        || tail == "com.vn" || tail == "org.vn" || tail == "gov.vn" || tail == "edu.vn"
+        || tail == "com.my" || tail == "org.my" || tail == "gov.my" || tail == "edu.my"
+        || tail == "com.ph" || tail == "org.ph" || tail == "gov.ph" || tail == "edu.ph"
+        || tail == "com.pk" || tail == "org.pk" || tail == "gov.pk" || tail == "edu.pk"
+        || tail == "github.io" || tail == "gitlab.io" || tail == "pages.dev" || tail == "workers.dev"
+        || tail == "netlify.app" || tail == "vercel.app" || tail == "herokuapp.com"
+        || tail == "appspot.com" || tail == "cloudfront.net" || tail == "amazonaws.com"
+        || tail == "azurewebsites.net" || tail == "firebaseapp.com" || tail == "web.app"
+        || tail == "fly.dev" || tail == "onrender.com" || tail == "glitch.me"
+        || tail == "codepen.io" || tail == "blogspot.com" || tail == "wordpress.com"
+        || tail == "tumblr.com" || tail == "myshopify.com" || tail == "r2.dev" || tail == "deno.dev"
+}
+
+priv fn match_psl_suffix_len(labels: [str]) -> Option<u64> {
+    let n = labels.len()
+    // 1. Check exception rules first (highest precedence)
+    for k in 2u64..(n + 1u64) {
+        if k > 4u64 { break }
+        let tail = join_tail_labels(labels, k, false)
+        if is_psl_exception(tail) {
+            return Option.Some(k - 1u64)
+        }
+    }
+    // 2. Check wildcard rules (longest match)
+    let best: Option<u64> = Option.None
+    for k in 1u64..n {
+        if k > 3u64 { break }
+        let base = join_tail_labels(labels, k, false)
+        if is_psl_wildcard_base(base) {
+            best = Option.Some(k + 1u64)
+        }
+    }
+    // 3. Check exact 2-label rules
+    if n >= 2u64 {
+        let t2 = join_tail_labels(labels, 2u64, false)
+        if is_psl_exact_2(t2) {
+            let cur_best = match best {
+                .Some(b) => b,
+                .None => 0u64,
+            }
+            if 2u64 > cur_best {
+                best = Option.Some(2u64)
+            }
+        }
+    }
+    // 4. Check exact 1-label rules
+    if best.is_none() && n >= 1u64 {
+        if is_psl_exact_1(labels[n - 1u64]) {
+            best = Option.Some(1u64)
+        }
+    }
+    best
+}
+
+/// Returns whether `host` exactly matches an entry in the embedded Public Suffix List subset.
+pub fn is_public_suffix(host: str) -> bool {
+    let .Some((labels, _)) = split_psl_labels(host) else { return false }
+    let .Some(slen) = match_psl_suffix_len(labels.view_of()) else { return false }
+    labels.len() == slen
+}
+
+/// Returns the registrable domain (eTLD+1) of `host` according to the embedded PSL subset, or `None`.
+pub fn registrable_domain(host: str) -> Option<str> {
+    let .Some((labels, trailing_dot)) = split_psl_labels(host) else { return Option.None }
+    let .Some(slen) = match_psl_suffix_len(labels.view_of()) else { return Option.None }
+    if labels.len() <= slen {
+        return Option.None
+    }
+    Option.Some(join_tail_labels(labels.view_of(), slen + 1u64, trailing_dot))
+}
+
+/// Alias for `registrable_domain` (eTLD+1).
+pub fn effective_tld_plus_one(host: str) -> Option<str> {
+    registrable_domain(host)
+}

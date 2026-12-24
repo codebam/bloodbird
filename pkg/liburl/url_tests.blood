@@ -601,3 +601,79 @@ test "non-special hierarchical and opaque urls" {
     assert serialize_path(c) == "opaque/path"
     assert serialize(c) == "custom:opaque/path?q=1#f"
 }
+
+test "public suffix list matching" {
+    assert is_public_suffix("com")
+    assert is_public_suffix("COM")
+    assert is_public_suffix(".com")
+    assert is_public_suffix("com.")
+    assert is_public_suffix("..com.")
+    assert registrable_domain("com").is_none()
+
+    assert !is_public_suffix("example.com")
+    assert registrable_domain("example.com") == Option.Some("example.com")
+    assert registrable_domain("EXAMPLE.COM") == Option.Some("example.com")
+    assert registrable_domain(".example.com") == Option.Some("example.com")
+    assert registrable_domain("www.example.com") == Option.Some("example.com")
+    assert registrable_domain("sub.www.example.com") == Option.Some("example.com")
+    assert registrable_domain("www.example.com.") == Option.Some("example.com.")
+    assert effective_tld_plus_one("sub.example.com") == Option.Some("example.com")
+
+    assert is_public_suffix("co.uk")
+    assert is_public_suffix("org.uk")
+    assert is_public_suffix("gov.uk")
+    assert is_public_suffix("ac.uk")
+    assert is_public_suffix("co.jp")
+    assert is_public_suffix("com.au")
+    assert is_public_suffix("net.au")
+    assert is_public_suffix("co.nz")
+    assert is_public_suffix("com.br")
+    assert is_public_suffix("co.za")
+    assert !is_public_suffix("bbc.co.uk")
+    assert registrable_domain("www.bbc.co.uk") == Option.Some("bbc.co.uk")
+    assert registrable_domain("not-a-public-suffix.com.br") == Option.Some("not-a-public-suffix.com.br")
+
+    assert is_public_suffix("github.io")
+    assert is_public_suffix("pages.dev")
+    assert is_public_suffix("netlify.app")
+    assert is_public_suffix("vercel.app")
+    assert registrable_domain("ladybird.github.io") == Option.Some("ladybird.github.io")
+    assert registrable_domain("a.b.vercel.app") == Option.Some("b.vercel.app")
+
+    // Wildcard and exception rules
+    assert is_public_suffix("foo.bd")
+    assert registrable_domain("foo.bd").is_none()
+    assert !is_public_suffix("bar.foo.bd")
+    assert registrable_domain("bar.foo.bd") == Option.Some("bar.foo.bd")
+
+    assert !is_public_suffix("city.kawasaki.jp")
+    assert registrable_domain("city.kawasaki.jp") == Option.Some("city.kawasaki.jp")
+    assert registrable_domain("sub.city.kawasaki.jp") == Option.Some("city.kawasaki.jp")
+    assert is_public_suffix("other.kawasaki.jp")
+    assert registrable_domain("x.other.kawasaki.jp") == Option.Some("x.other.kawasaki.jp")
+
+    // Punycode and non-PSL/invalid/IP hosts
+    assert is_public_suffix("xn--55qx5d.cn")
+    assert registrable_domain("www.xn--55qx5d.cn") == Option.Some("www.xn--55qx5d.cn")
+    assert !is_public_suffix("foobar")
+    assert registrable_domain("a.example").is_none()
+    assert !is_public_suffix(" ")
+    assert !is_public_suffix("com/")
+    assert !is_public_suffix("127.0.0.1")
+    assert !is_public_suffix("[2001:0db8:85a3:0000:0000:8a2e:0370:7334]")
+    assert registrable_domain("127.0.0.1").is_none()
+}
+
+test "google street view and remaining TestURL edge cases" {
+    let sv = "https://www.google.co.uk/maps/@53.3354159,-1.9573545,3a,75y,121.1h,75.67t/data=!3m7!1e1!3m5!1sSY8xCv17jAX4S7SRdV38hg!2e0!6shttps:%2F%2Fstreetviewpixels-pa.googleapis.com%2Fv1%2Fthumbnail%3Fpanoid%3DSY8xCv17jAX4S7SRdV38hg%26cb_client%3Dmaps_sv.tactile.gps%26w%3D203%26h%3D100%26yaw%3D188.13148%26pitch%3D0%26thumbfov%3D100!7i13312!8i6656"
+    assert serialize(parse(sv)?) == sv
+
+    assert !parses_ok("http://thing\u{0007}y/'")
+    assert is_loopback_or_localhost(parse("http://localhost")?)
+    assert is_loopback_or_localhost(parse("http://foo.localhost")?)
+    assert is_loopback_or_localhost(parse("http://127.0.0.1")?)
+    assert is_loopback_or_localhost(parse("http://[::1]")?)
+    assert !is_loopback_or_localhost(parse("http://localhost.example")?)
+    assert !is_loopback_or_localhost(parse("http://128.0.0.1")?)
+    assert !is_loopback_or_localhost(parse("http://example.com")?)
+}
