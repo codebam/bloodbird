@@ -424,10 +424,7 @@ priv fn ends_in_number(parts: Vec<str>) -> bool {
         return false
     }
     let last_idx = parts.len() - 1u64
-    if parts[last_idx].len() == 0u64 {
-        if parts.len() == 1u64 {
-            return false
-        }
+    while last_idx > 0u64 && parts[last_idx].len() == 0u64 {
         last_idx -= 1u64
     }
     let last = parts[last_idx]
@@ -707,7 +704,7 @@ priv fn parse_host(raw: str, is_opaque: bool) -> Result<str, UrlError> {
             return Result.Err(UrlError { message: "forbidden domain code point" })
         }
     }
-    let lowered = ascii_lower_str(decoded)
+    let lowered = domain_to_ascii(decoded)
     let parts = split_on_byte(lowered, 46u8)
     if ends_in_number(parts) {
         match parse_ipv4_parts(parts) {
@@ -716,6 +713,177 @@ priv fn parse_host(raw: str, is_opaque: bool) -> Result<str, UrlError> {
         }
     }
     Result.Ok(lowered)
+}
+
+// Decodes UTF-8 codepoints from `s`, replacing malformed sequences with U+FFFD.
+priv fn decode_utf8_codepoints(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b0 = s.byte(i)
+        if b0 < 0x80u8 {
+            out.push(b0.to_u32())
+            i += 1u64
+        } else if (b0 & 0xe0u8) == 0xc0u8 && i + 1u64 < n {
+            let b1 = s.byte(i + 1u64)
+            if (b1 & 0xc0u8) == 0x80u8 {
+                let cp = ((b0 & 0x1fu8).to_u32() << 6u32) | (b1 & 0x3fu8).to_u32()
+                out.push(if cp >= 0x80u32 { cp } else { 0xfffdu32 })
+                i += 2u64
+            } else {
+                out.push(0xfffdu32)
+                i += 1u64
+            }
+        } else if (b0 & 0xf0u8) == 0xe0u8 && i + 2u64 < n {
+            let b1 = s.byte(i + 1u64)
+            let b2 = s.byte(i + 2u64)
+            if (b1 & 0xc0u8) == 0x80u8 && (b2 & 0xc0u8) == 0x80u8 {
+                let cp = ((b0 & 0x0fu8).to_u32() << 12u32)
+                    | ((b1 & 0x3fu8).to_u32() << 6u32)
+                    | (b2 & 0x3fu8).to_u32()
+                let valid = cp >= 0x800u32 && !(cp >= 0xd800u32 && cp <= 0xdfffu32)
+                out.push(if valid { cp } else { 0xfffdu32 })
+                i += 3u64
+            } else {
+                out.push(0xfffdu32)
+                i += 1u64
+            }
+        } else if (b0 & 0xf8u8) == 0xf0u8 && i + 3u64 < n {
+            let b1 = s.byte(i + 1u64)
+            let b2 = s.byte(i + 2u64)
+            let b3 = s.byte(i + 3u64)
+            if (b1 & 0xc0u8) == 0x80u8 && (b2 & 0xc0u8) == 0x80u8 && (b3 & 0xc0u8) == 0x80u8 {
+                let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+                    | ((b1 & 0x3fu8).to_u32() << 12u32)
+                    | ((b2 & 0x3fu8).to_u32() << 6u32)
+                    | (b3 & 0x3fu8).to_u32()
+                let valid = cp >= 0x10000u32 && cp <= 0x10ffffu32
+                out.push(if valid { cp } else { 0xfffdu32 })
+                i += 4u64
+            } else {
+                out.push(0xfffdu32)
+                i += 1u64
+            }
+        } else {
+            out.push(0xfffdu32)
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn punycode_digit(d: u32) -> u8 {
+    if d < 26u32 {
+        (97u32 + d).to_u8()
+    } else {
+        (48u32 + (d - 26u32)).to_u8()
+    }
+}
+
+priv fn punycode_adapt(delta_in: u32, numpoints: u32, first_time: bool) -> u32 {
+    let delta = if first_time { delta_in / 700u32 } else { delta_in / 2u32 }
+    delta += delta / numpoints
+    let k = 0u32
+    while delta > 455u32 {
+        delta = delta / 35u32
+        k += 36u32
+    }
+    k + (36u32 * delta) / (delta + 38u32)
+}
+
+// RFC 3492 Punycode encoder for a single domain label containing non-ASCII codepoints.
+priv fn encode_punycode_label(label: str) -> str {
+    let cps = decode_utf8_codepoints(label)
+    let has_non_ascii = for cp in cps {
+        if cp >= 128u32 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_non_ascii {
+        return ascii_lower_str(label)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("xn--")
+    let basic_count = 0u64
+    let lowered_cps: Vec<u32> = []
+    for cp in cps {
+        if cp < 128u32 {
+            let lb = to_ascii_lower(cp.to_u8())
+            out.push_byte(lb)
+            lowered_cps.push(lb.to_u32())
+            basic_count += 1u64
+        } else {
+            lowered_cps.push(cp)
+        }
+    }
+    if basic_count > 0u64 {
+        out.push_byte(45u8)
+    }
+    let h = basic_count
+    let total = lowered_cps.len()
+    let n = 128u32
+    let delta = 0u32
+    let bias = 72u32
+    while h < total {
+        let m = 0x110000u32
+        for cp in lowered_cps {
+            if cp >= n && cp < m {
+                m = cp
+            }
+        }
+        let step = (m - n) * (h + 1u64).to_u32()
+        delta += step
+        n = m
+        for cp in lowered_cps {
+            if cp < n {
+                delta += 1u32
+            } else if cp == n {
+                let q = delta
+                let k = 36u32
+                while true {
+                    let t = if k <= bias {
+                        1u32
+                    } else if k >= bias + 26u32 {
+                        26u32
+                    } else {
+                        k - bias
+                    }
+                    if q < t {
+                        break
+                    }
+                    let qmt = q - t
+                    let d = 36u32 - t
+                    out.push_byte(punycode_digit(t + (qmt % d)))
+                    q = qmt / d
+                    k += 36u32
+                }
+                out.push_byte(punycode_digit(q))
+                bias = punycode_adapt(delta, (h + 1u64).to_u32(), h == basic_count)
+                delta = 0u32
+                h += 1u64
+            }
+        }
+        delta += 1u32
+        n += 1u32
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Converts a domain to ASCII using lowercasing and RFC 3492 punycode (`xn--` passthrough).
+priv fn domain_to_ascii(domain: str) -> str {
+    let labels = split_on_byte(domain, 46u8)
+    let out = std.bytes.Bytes.new()
+    for idx in 0u64..labels.len() {
+        if idx > 0u64 {
+            out.push_byte(46u8)
+        }
+        let enc = encode_punycode_label(labels[idx])
+        out.push_str(enc)
+    }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn parse_port(raw: str, scheme: str) -> Result<Option<u16>, UrlError> {
@@ -852,7 +1020,22 @@ priv fn is_double_dot(seg: str) -> bool {
     l == ".%2e" || l == "%2e." || l == "%2e%2e"
 }
 
-priv fn push_path_segments(mut paths: Vec<str>, raw_path: str, special: bool) {
+priv fn is_windows_drive_letter(s: str) -> bool {
+    s.len() == 2u64 && is_ascii_alpha(s.byte(0u64)) && (s.byte(1u64) == 58u8 || s.byte(1u64) == 124u8)
+}
+
+priv fn is_normalized_windows_drive_letter(s: str) -> bool {
+    s.len() == 2u64 && is_ascii_alpha(s.byte(0u64)) && s.byte(1u64) == 58u8
+}
+
+priv fn normalize_windows_drive(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(s.byte(0u64))
+    out.push_byte(58u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn push_path_segments(mut paths: Vec<str>, raw_path: str, special: bool, is_file: bool) {
     let n = raw_path.len()
     let i = 0u64
     while i <= n {
@@ -870,7 +1053,10 @@ priv fn push_path_segments(mut paths: Vec<str>, raw_path: str, special: bool) {
         let seg = encode_bytes_range(raw_seg, 0u64, raw_seg.len(), 4u8)
         if is_double_dot(seg) {
             if paths.len() > 0u64 {
-                let _ = paths.pop() ?? ""
+                let keep_drive = is_file && paths.len() == 1u64 && is_normalized_windows_drive_letter(paths[0u64])
+                if !keep_drive {
+                    let _ = paths.pop() ?? ""
+                }
             }
             if is_last {
                 paths.push("")
@@ -880,7 +1066,11 @@ priv fn push_path_segments(mut paths: Vec<str>, raw_path: str, special: bool) {
                 paths.push("")
             }
         } else {
-            paths.push(move seg)
+            if is_file && paths.len() == 0u64 && is_windows_drive_letter(seg) {
+                paths.push(normalize_windows_drive(seg))
+            } else {
+                paths.push(move seg)
+            }
         }
         if is_last {
             break
@@ -947,13 +1137,14 @@ priv fn is_slash(b: u8, special: bool) -> bool {
 
 priv fn parse_after_authority(scheme: str, s: str, start: u64) -> (Vec<str>, Option<str>, Option<str>) {
     let special = is_special(scheme)
+    let is_file = scheme == "file"
     let rest = bytes_slice(s, start, s.len())
     let (raw_path, query, fragment) = split_path_query_fragment(rest, special)
     let paths: Vec<str> = []
     if raw_path.len() > 0u64 {
         let p_start = if is_slash(raw_path.byte(0u64), special) { 1u64 } else { 0u64 }
         let p_body = bytes_slice(raw_path, p_start, raw_path.len())
-        push_path_segments(mut paths, p_body, special)
+        push_path_segments(mut paths, p_body, special, is_file)
     } else if special {
         paths.push("")
     }
@@ -971,6 +1162,20 @@ priv fn parse_with_scheme(scheme: str, rest: str) -> Result<Url, UrlError> {
         if i == 2u64 {
             let auth_end = find_authority_end(rest, i, true)
             let auth = bytes_slice(rest, i, auth_end)
+            if is_windows_drive_letter(auth) {
+                let (paths, query, fragment) = parse_after_authority(scheme, rest, i)
+                return Result.Ok(Url {
+                    scheme: scheme.clone(),
+                    username: "",
+                    password: "",
+                    host: "",
+                    port: Option.None,
+                    paths,
+                    query,
+                    fragment,
+                    cannot_be_a_base: false,
+                })
+            }
             let (username, password, host, port) = match parse_authority(auth, scheme) {
                 .Ok(a) => a,
                 .Err(e) => return Result.Err(e),
@@ -1120,13 +1325,23 @@ priv fn parse_relative(s: str, base: Url) -> Result<Url, UrlError> {
     }
     if is_slash(first, special) {
         let (paths, query, fragment) = parse_after_authority(base.scheme, s, 0u64)
+        let final_paths = paths
+        if base.scheme == "file" && base.paths.len() > 0u64 && is_normalized_windows_drive_letter(base.paths[0u64]) {
+            if !(final_paths.len() > 0u64 && is_normalized_windows_drive_letter(final_paths[0u64])) {
+                let prefixed: Vec<str> = [base.paths[0u64].clone()]
+                for seg in final_paths {
+                    prefixed.push(seg.clone())
+                }
+                final_paths = prefixed
+            }
+        }
         return Result.Ok(Url {
             scheme: base.scheme.clone(),
             username: base.username.clone(),
             password: base.password.clone(),
             host: base.host.clone(),
             port: base.port,
-            paths,
+            paths: final_paths,
             query,
             fragment,
             cannot_be_a_base: false,
@@ -1134,11 +1349,15 @@ priv fn parse_relative(s: str, base: Url) -> Result<Url, UrlError> {
     }
     // Relative path: shorten base's path by popping the last segment.
     let (raw_path, query, fragment) = split_path_query_fragment(s, special)
+    let is_file = base.scheme == "file"
     let paths: Vec<str> = base.paths.clone()
     if paths.len() > 0u64 {
-        let _ = paths.pop() ?? ""
+        let keep_drive = is_file && paths.len() == 1u64 && is_normalized_windows_drive_letter(paths[0u64])
+        if !keep_drive {
+            let _ = paths.pop() ?? ""
+        }
     }
-    push_path_segments(mut paths, raw_path, special)
+    push_path_segments(mut paths, raw_path, special, is_file)
     if paths.len() == 0u64 && special {
         paths.push("")
     }
@@ -1191,4 +1410,513 @@ pub fn parse_with_base(input: str, base: Url) -> Url fails { UrlError } {
         .Ok(u) => u,
         .Err(e) => fail e,
     }
+}
+
+/// Returns whether two parsed URLs are equal, optionally ignoring their fragment.
+pub fn equals(a: Url, b: Url, exclude_fragment: bool) -> bool {
+    if a.scheme != b.scheme || a.username != b.username || a.password != b.password {
+        return false
+    }
+    if a.host != b.host || a.port != b.port || a.cannot_be_a_base != b.cannot_be_a_base {
+        return false
+    }
+    if a.paths != b.paths || a.query != b.query {
+        return false
+    }
+    if exclude_fragment {
+        true
+    } else {
+        a.fragment == b.fragment
+    }
+}
+
+priv fn ends_with_bytes(s: str, suffix: str) -> bool {
+    if suffix.len() > s.len() {
+        return false
+    }
+    let off = s.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if s.byte(off + i) != suffix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns whether `u`'s host names the loopback interface (`127.0.0.0/8`, `[::1]`, or `*.localhost[.]`).
+pub fn is_loopback_or_localhost(u: Url) -> bool {
+    let h = u.host
+    if h.len() == 0u64 {
+        return false
+    }
+    if h == "[::1]" {
+        return true
+    }
+    if h == "localhost" || h == "localhost." {
+        return true
+    }
+    if ends_with_bytes(h, ".localhost") || ends_with_bytes(h, ".localhost.") {
+        return true
+    }
+    let parts = split_on_byte(h, 46u8)
+    if parts.len() == 4u64 {
+        if parts[0u64] == "127" {
+            let valid_ipv4 = true
+            for p in parts {
+                if p.len() == 0u64 {
+                    valid_ipv4 = false
+                    break
+                }
+                for i in 0u64..p.len() {
+                    if !is_ascii_digit(p.byte(i)) {
+                        valid_ipv4 = false
+                        break
+                    }
+                }
+            }
+            return valid_ipv4
+        }
+    }
+    false
+}
+
+/// Sets or clears `u`'s explicit port, stripping scheme default ports per WHATWG rules.
+pub fn set_port(mut u: Url, port: Option<u16>) {
+    if u.cannot_be_a_base || u.scheme == "file" || u.host.len() == 0u64 {
+        return
+    }
+    match port {
+        .None => { u.port = Option.None },
+        .Some(p) => {
+            match default_port(u.scheme) {
+                .Some(d) => {
+                    u.port = if p == d { Option.None } else { Option.Some(p) }
+                },
+                .None => { u.port = Option.Some(p) },
+            }
+        },
+    }
+}
+
+/// Sets `u`'s host (and optional `:port` if present).
+pub fn set_host(mut u: Url, raw: str) fails { UrlError } {
+    if u.cannot_be_a_base {
+        return
+    }
+    let s = preprocess_input(raw)
+    if is_special_non_file(u.scheme) && s.len() == 0u64 {
+        fail UrlError { message: "empty host for special scheme" }
+    }
+    let host_raw = s.clone()
+    let port_raw: Option<str> = Option.None
+    let n = s.len()
+    if n > 0u64 && s.byte(0u64) == 91u8 {
+        let close_pos: Option<u64> = Option.None
+        for i in 0u64..n {
+            if s.byte(i) == 93u8 {
+                close_pos = Option.Some(i)
+                break
+            }
+        }
+        let .Some(cl) = close_pos else {
+            fail UrlError { message: "unclosed IPv6 bracket" }
+        }
+        host_raw = bytes_slice(s, 0u64, cl + 1u64)
+        if cl + 1u64 < n {
+            if s.byte(cl + 1u64) != 58u8 {
+                fail UrlError { message: "unexpected char after IPv6 literal" }
+            }
+            port_raw = Option.Some(bytes_slice(s, cl + 2u64, n))
+        }
+    } else {
+        for i in 0u64..n {
+            if s.byte(i) == 58u8 {
+                host_raw = bytes_slice(s, 0u64, i)
+                port_raw = Option.Some(bytes_slice(s, i + 1u64, n))
+                break
+            }
+        }
+    }
+    let parsed_host = match parse_host(host_raw, !is_special(u.scheme)) {
+        .Ok(h) => h,
+        .Err(e) => fail e,
+    }
+    if u.scheme == "file" {
+        u.host = if parsed_host == "localhost" { "" } else { parsed_host }
+        u.port = Option.None
+        return
+    }
+    if port_raw is .Some(pr) {
+        let parsed_port = match parse_port(pr, u.scheme) {
+            .Ok(p) => p,
+            .Err(e) => fail e,
+        }
+        u.port = parsed_port
+    }
+    u.host = parsed_host
+}
+
+/// Sets `u`'s pathname, normalizing slashes and dot segments for hierarchical URLs.
+pub fn set_pathname(mut u: Url, raw: str) {
+    if u.cannot_be_a_base {
+        return
+    }
+    let special = is_special(u.scheme)
+    let is_file = u.scheme == "file"
+    let paths: Vec<str> = []
+    if raw.len() == 0u64 {
+        if special {
+            paths.push("")
+        }
+        u.paths = paths
+        return
+    }
+    let start = if is_slash(raw.byte(0u64), special) { 1u64 } else { 0u64 }
+    let body = bytes_slice(raw, start, raw.len())
+    push_path_segments(mut paths, body, special, is_file)
+    u.paths = paths
+}
+
+/// Sets or clears `u`'s query string (leading `?` stripped if present).
+pub fn set_query(mut u: Url, raw: Option<str>) {
+    match raw {
+        .None => { u.query = Option.None },
+        .Some(q) => {
+            let start = if q.len() > 0u64 && q.byte(0u64) == 63u8 { 1u64 } else { 0u64 }
+            let mode = if is_special(u.scheme) { 3u8 } else { 2u8 }
+            u.query = Option.Some(encode_bytes_range(q, start, q.len(), mode))
+        },
+    }
+}
+
+/// Sets or clears `u`'s fragment (leading `#` stripped if present).
+pub fn set_fragment(mut u: Url, raw: Option<str>) {
+    match raw {
+        .None => { u.fragment = Option.None },
+        .Some(f) => {
+            let start = if f.len() > 0u64 && f.byte(0u64) == 35u8 { 1u64 } else { 0u64 }
+            u.fragment = Option.Some(encode_bytes_range(f, start, f.len(), 1u8))
+        },
+    }
+}
+
+/// Sets `u`'s username (percent-encoded with userinfo set).
+pub fn set_username(mut u: Url, raw: str) {
+    if u.cannot_be_a_base || u.scheme == "file" || u.host.len() == 0u64 {
+        return
+    }
+    u.username = encode_bytes_range(raw, 0u64, raw.len(), 5u8)
+}
+
+/// Sets `u`'s password (percent-encoded with userinfo set).
+pub fn set_password(mut u: Url, raw: str) {
+    if u.cannot_be_a_base || u.scheme == "file" || u.host.len() == 0u64 {
+        return
+    }
+    u.password = encode_bytes_range(raw, 0u64, raw.len(), 5u8)
+}
+
+// --- URLSearchParams (application/x-www-form-urlencoded) ---
+
+/// A single name/value pair in `URLSearchParams`.
+@derive(std.Eq)
+pub struct SearchParam {
+    pub name: str,
+    pub value: str,
+}
+
+/// Parsed query string key/value list preserving insertion order and duplicates.
+@derive(std.Eq)
+pub struct URLSearchParams {
+    pub entries: Vec<SearchParam>,
+}
+
+priv fn form_decode(s: str) -> str {
+    let replaced = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 43u8 {
+            replaced.push_byte(32u8)
+        } else {
+            replaced.push_byte(b)
+        }
+    }
+    percent_decode(std.text.from_utf8_lossy(replaced.view_of()))
+}
+
+priv fn form_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 32u8 {
+            out.push_byte(43u8)
+        } else if is_ascii_alnum(b) || b == 42u8 || b == 45u8 || b == 46u8 || b == 95u8 {
+            out.push_byte(b)
+        } else {
+            push_pct(mut out, b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Parses a URL query string (with optional leading `?`) into `URLSearchParams`.
+pub fn parse_query(raw: str) -> URLSearchParams {
+    let entries: Vec<SearchParam> = []
+    let start = if raw.len() > 0u64 && raw.byte(0u64) == 63u8 { 1u64 } else { 0u64 }
+    let body = bytes_slice(raw, start, raw.len())
+    if body.len() == 0u64 {
+        return URLSearchParams { entries }
+    }
+    let pairs = split_on_byte(body, 38u8)
+    for pair in pairs {
+        if pair.len() == 0u64 {
+            continue
+        }
+        let eq_pos: Option<u64> = Option.None
+        for i in 0u64..pair.len() {
+            if pair.byte(i) == 61u8 {
+                eq_pos = Option.Some(i)
+                break
+            }
+        }
+        match eq_pos {
+            .Some(eq) => {
+                let k = form_decode(bytes_slice(pair, 0u64, eq))
+                let v = form_decode(bytes_slice(pair, eq + 1u64, pair.len()))
+                entries.push(SearchParam { name: k, value: v })
+            },
+            .None => {
+                entries.push(SearchParam { name: form_decode(pair), value: "" })
+            },
+        }
+    }
+    URLSearchParams { entries }
+}
+
+/// Serializes `sp` as `application/x-www-form-urlencoded` (without leading `?`).
+pub fn serialize_query(sp: URLSearchParams) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..sp.entries.len() {
+        if i > 0u64 {
+            out.push_byte(38u8)
+        }
+        out.push_str(form_encode(sp.entries[i].name))
+        out.push_byte(61u8)
+        out.push_str(form_encode(sp.entries[i].value))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Returns the first value associated with `name`, or `None`.
+pub fn URLSearchParams.get(sp: URLSearchParams, name: str) -> Option<str> {
+    for e in sp.entries {
+        if e.name == name {
+            return Option.Some(e.value.clone())
+        }
+    }
+    Option.None
+}
+
+/// Returns all values associated with `name` in insertion order.
+pub fn URLSearchParams.get_all(sp: URLSearchParams, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in sp.entries {
+        if e.name == name {
+            out.push(e.value.clone())
+        }
+    }
+    out
+}
+
+/// Returns whether `sp` contains at least one entry named `name`.
+pub fn URLSearchParams.has(sp: URLSearchParams, name: str) -> bool {
+    sp.get(name).is_some()
+}
+
+/// Appends a new `(name, value)` pair to `sp`.
+pub fn URLSearchParams.append(mut sp: URLSearchParams, name: str, value: str) {
+    sp.entries.push(SearchParam { name: name.clone(), value: value.clone() })
+}
+
+/// Sets `name` to `value`, updating the first matching entry and removing duplicates.
+pub fn URLSearchParams.set(mut sp: URLSearchParams, name: str, value: str) {
+    let next: Vec<SearchParam> = []
+    let updated = false
+    for e in sp.entries {
+        if e.name == name {
+            if !updated {
+                next.push(SearchParam { name: name.clone(), value: value.clone() })
+                updated = true
+            }
+        } else {
+            next.push(e.clone())
+        }
+    }
+    if !updated {
+        next.push(SearchParam { name: name.clone(), value: value.clone() })
+    }
+    sp.entries = next
+}
+
+/// Deletes all entries named `name` from `sp`.
+pub fn URLSearchParams.delete(mut sp: URLSearchParams, name: str) {
+    let next: Vec<SearchParam> = []
+    for e in sp.entries {
+        if e.name != name {
+            next.push(e.clone())
+        }
+    }
+    sp.entries = next
+}
+
+// --- URLPattern (basic pathname wildcards `*` and named groups `:name`) ---
+
+/// Successful match result produced by `UrlPattern.match_url`.
+pub struct UrlPatternMatch {
+    pub protocol: str,
+    pub hostname: str,
+    pub pathname: str,
+    pub groups: Map<str, str>,
+}
+
+/// Basic WHATWG-style URL pattern supporting pathname wildcards (`*`) and named groups (`:name`).
+pub struct UrlPattern {
+    pub protocol: Option<str>,
+    pub hostname: Option<str>,
+    pub pathname: str,
+    pub ignore_case: bool,
+}
+
+priv fn str_eq_opt_case(a: str, b: str, ignore_case: bool) -> bool {
+    if ignore_case {
+        ascii_lower_str(a) == ascii_lower_str(b)
+    } else {
+        a == b
+    }
+}
+
+/// Compiles a URL pattern string (e.g. `"https://example.com/:category/:id"` or `"/files/*"`).
+pub fn UrlPattern.new(pattern: str) -> UrlPattern fails { UrlError } {
+    UrlPattern.new_with_options(pattern, false)?
+}
+
+/// Compiles a URL pattern string with optional case-insensitive matching.
+pub fn UrlPattern.new_with_options(pattern: str, ignore_case: bool) -> UrlPattern fails { UrlError } {
+    let s = preprocess_input(pattern)
+    if s.len() == 0u64 {
+        fail UrlError { message: "empty URL pattern" }
+    }
+    if parse_scheme_prefix(s) is .Some((scheme, colon)) {
+        let rest = bytes_slice(s, colon + 1u64, s.len())
+        let n = rest.len()
+        if n >= 2u64 && rest.byte(0u64) == 47u8 && rest.byte(1u64) == 47u8 {
+            let path_start = find_authority_end(rest, 2u64, false)
+            let host_raw = bytes_slice(rest, 2u64, path_start)
+            let pathname = if path_start < n {
+                bytes_slice(rest, path_start, n)
+            } else {
+                "/"
+            }
+            let host_opt: Option<str> = if host_raw.len() == 0u64 || host_raw == "*" {
+                Option.None
+            } else {
+                Option.Some(ascii_lower_str(host_raw))
+            }
+            return UrlPattern {
+                protocol: Option.Some(scheme),
+                hostname: host_opt,
+                pathname,
+                ignore_case,
+            }
+        }
+        return UrlPattern {
+            protocol: Option.Some(scheme),
+            hostname: Option.None,
+            pathname: rest,
+            ignore_case,
+        }
+    }
+    UrlPattern {
+        protocol: Option.None,
+        hostname: Option.None,
+        pathname: s,
+        ignore_case,
+    }
+}
+
+priv fn match_pathname_segments(pat_path: str, actual_path: str, ignore_case: bool, mut groups: Map<str, str>) -> bool {
+    let p_segs = split_on_byte(pat_path, 47u8)
+    let a_segs = split_on_byte(actual_path, 47u8)
+    let pi = 0u64
+    let ai = 0u64
+    while pi < p_segs.len() {
+        let ps = p_segs[pi]
+        if ps == "*" {
+            if pi + 1u64 == p_segs.len() {
+                let tail = std.bytes.Bytes.new()
+                for k in ai..a_segs.len() {
+                    if k > ai {
+                        tail.push_byte(47u8)
+                    }
+                    tail.push_str(a_segs[k])
+                }
+                groups.insert("0", std.text.from_utf8_lossy(tail.view_of()))
+                return true
+            }
+            if ai >= a_segs.len() {
+                return false
+            }
+            groups.insert("0", a_segs[ai].clone())
+            pi += 1u64
+            ai += 1u64
+            continue
+        }
+        if ai >= a_segs.len() {
+            return false
+        }
+        let act = a_segs[ai]
+        if ps.len() > 1u64 && ps.byte(0u64) == 58u8 {
+            if act.len() == 0u64 {
+                return false
+            }
+            let gname = bytes_slice(ps, 1u64, ps.len())
+            groups.insert(move gname, act.clone())
+        } else if !str_eq_opt_case(ps, act, ignore_case) {
+            return false
+        }
+        pi += 1u64
+        ai += 1u64
+    }
+    ai == a_segs.len()
+}
+
+/// Matches `input` against `pat`, returning captured groups on success.
+pub fn UrlPattern.match_url(pat: UrlPattern, input: str) -> Option<UrlPatternMatch> {
+    let parsed_opt: Option<Url> = try {
+        Option.Some(parse(input)?)
+    } catch {
+        UrlError { .. } => Option.None,
+    }
+    let .Some(u) = parsed_opt else { return Option.None }
+    if pat.protocol is .Some(expected_proto) {
+        if !str_eq_opt_case(u.scheme, expected_proto, pat.ignore_case) {
+            return Option.None
+        }
+    }
+    if pat.hostname is .Some(expected_host) {
+        if !str_eq_opt_case(u.host, expected_host, pat.ignore_case) {
+            return Option.None
+        }
+    }
+    let pathname = serialize_path(u)
+    let groups: Map<str, str> = Map.new()
+    if !match_pathname_segments(pat.pathname, pathname, pat.ignore_case, mut groups) {
+        return Option.None
+    }
+    Option.Some(UrlPatternMatch {
+        protocol: u.scheme.clone(),
+        hostname: u.host.clone(),
+        pathname,
+        groups,
+    })
 }

@@ -261,8 +261,11 @@ test "dump_dom format" {
 
 test "graceful recovery on mismatched and unclosed tags" {
     let doc = parse("<!DOCTYPE html><div><span><b>hi</span></i><p>end")
+    // Per HTML5 active formatting elements, <b> survives </span> and is reconstructed inside <p>.
     let bs = doc.get_elements_by_tag_name("b")
-    assert bs.len() == 1u64
+    assert bs.len() == 2u64
+    assert doc.text_content(bs[0u64]) == "hi"
+    assert doc.text_content(bs[1u64]) == "end"
     let ps = doc.get_elements_by_tag_name("p")
     assert ps.len() == 1u64
     assert doc.text_content(ps[0u64]) == "end"
@@ -296,4 +299,237 @@ test "decode_entities handles surrogate and whitespace boundary" {
     assert decode_entities("&#xD800;") == "\u{FFFD}"
     assert decode_entities("a & b &amp; c") == "a & b & c"
     assert decode_entities("&foo&amp;") == "&foo&"
+}
+
+test "adoption agency misnested formatting b and i" {
+    let doc = parse("<!DOCTYPE html><b><i>1</b>2</i>")
+    let .Some(body) = doc.body() else {
+        assert false
+        return
+    }
+    assert doc.nodes[body].children.len() == 2u64
+    let b_node = doc.nodes[body].children[0u64]
+    let i2_node = doc.nodes[body].children[1u64]
+    assert doc.nodes[b_node].tag == "b"
+    assert doc.nodes[i2_node].tag == "i"
+    assert doc.text_content(b_node) == "1"
+    assert doc.text_content(i2_node) == "2"
+    assert doc.nodes[b_node].children.len() == 1u64
+    let i1_node = doc.nodes[b_node].children[0u64]
+    assert doc.nodes[i1_node].tag == "i"
+    assert doc.text_content(i1_node) == "1"
+}
+
+test "adoption agency with special block element and nested anchors" {
+    let doc = parse("<!DOCTYPE html><b><div>1</b>2</div>")
+    let .Some(body) = doc.body() else {
+        assert false
+        return
+    }
+    assert doc.nodes[body].children.len() == 2u64
+    let b_empty = doc.nodes[body].children[0u64]
+    let div_node = doc.nodes[body].children[1u64]
+    assert doc.nodes[b_empty].tag == "b"
+    assert doc.nodes[div_node].tag == "div"
+    assert doc.nodes[div_node].children.len() == 2u64
+    let b_inner = doc.nodes[div_node].children[0u64]
+    let tail_text = doc.nodes[div_node].children[1u64]
+    assert doc.nodes[b_inner].tag == "b"
+    assert doc.text_content(b_inner) == "1"
+    assert doc.nodes[tail_text].kind == .Text
+    assert doc.nodes[tail_text].text == "2"
+
+    // Nested <a> implicitly closes the prior <a> via adoption agency.
+    let doc_a = parse("<!DOCTYPE html><a id=\"a1\">one<a id=\"a2\">two</a>")
+    let as_ = doc_a.get_elements_by_tag_name("a")
+    assert as_.len() == 2u64
+    assert doc_a.text_content(as_[0u64]) == "one"
+    assert doc_a.text_content(as_[1u64]) == "two"
+    assert doc_a.nodes[as_[1u64]].parent == doc_a.body()
+}
+
+test "table foster parenting for elements and text" {
+    let doc = parse("<!DOCTYPE html><table><div>fostered</div><tr><td>cell</td></tr></table>")
+    let .Some(body) = doc.body() else {
+        assert false
+        return
+    }
+    assert doc.nodes[body].children.len() == 2u64
+    let first = doc.nodes[body].children[0u64]
+    let second = doc.nodes[body].children[1u64]
+    assert doc.nodes[first].tag == "div"
+    assert doc.text_content(first) == "fostered"
+    assert doc.nodes[second].tag == "table"
+
+    let doc2 = parse("<!DOCTYPE html><table><tr>hi<td>ok</td></tr></table>")
+    let .Some(b2) = doc2.body() else {
+        assert false
+        return
+    }
+    assert doc2.nodes[b2].children.len() == 2u64
+    assert doc2.nodes[doc2.nodes[b2].children[0u64]].kind == .Text
+    assert doc2.nodes[doc2.nodes[b2].children[0u64]].text == "hi"
+    assert doc2.nodes[doc2.nodes[b2].children[1u64]].tag == "table"
+
+    // Foster parenting inside <tbody>.
+    let doc3 = parse("<!DOCTYPE html><table><tbody><span>s</span><tr><td>1</td></tr></tbody></table>")
+    let .Some(b3) = doc3.body() else {
+        assert false
+        return
+    }
+    assert doc3.nodes[b3].children.len() == 2u64
+    assert doc3.nodes[doc3.nodes[b3].children[0u64]].tag == "span"
+    assert doc3.nodes[doc3.nodes[b3].children[1u64]].tag == "table"
+
+    // Whitespace inside table is not foster-parented.
+    let doc4 = parse("<!DOCTYPE html><table>  <tr><td>1</td></tr></table>")
+    let .Some(b4) = doc4.body() else {
+        assert false
+        return
+    }
+    assert doc4.nodes[b4].children.len() == 1u64
+    assert doc4.nodes[doc4.nodes[b4].children[0u64]].tag == "table"
+}
+
+test "svg foreign content case fixups self-closing and integration points" {
+    let html = "<!DOCTYPE html><svg viewbox=\"0 0 100 100\" preserveaspectratio=\"xMidYMid\"><defs><lineargradient id=\"g\" gradientunits=\"userSpaceOnUse\"/><radialgradient id=\"r\"/><clippath id=\"c\"/><filter><fegaussianblur stddeviation=\"2\"/></filter><pattern patternunits=\"userSpaceOnUse\"/></defs><rect x=\"0\"/><circle r=\"5\"/><textpath>hi</textpath><foreignobject><p>html inside svg</p></foreignobject><desc><b>desc html</b></desc></svg>"
+    let doc = parse(html)
+    let svgs = doc.get_elements_by_tag_name("svg")
+    assert svgs.len() == 1u64
+    let svg = svgs[0u64]
+    assert doc.nodes[svg].ns == .Svg
+    assert doc.nodes[svg].attrs[0u64].name == "viewBox"
+    assert doc.nodes[svg].attrs[1u64].name == "preserveAspectRatio"
+
+    // Self-closing <rect/> and <circle/> must be siblings under <svg>, not nested.
+    let rects = doc.get_elements_by_tag_name("rect")
+    let circles = doc.get_elements_by_tag_name("circle")
+    assert rects.len() == 1u64
+    assert circles.len() == 1u64
+    assert doc.nodes[rects[0u64]].ns == .Svg
+    assert doc.nodes[circles[0u64]].ns == .Svg
+    assert doc.nodes[rects[0u64]].parent == .Some(svg)
+    assert doc.nodes[circles[0u64]].parent == .Some(svg)
+
+    // SVG tag & attribute case fixups.
+    let lg = doc.get_element_by_id("g")
+    assert lg.is_some()
+    let .Some(lg_id) = lg else { return }
+    assert doc.nodes[lg_id].tag == "linearGradient"
+    assert doc.nodes[lg_id].attrs[1u64].name == "gradientUnits"
+
+    let rg = doc.get_elements_by_tag_name("radialGradient")
+    assert rg.len() == 1u64
+    assert doc.nodes[rg[0u64]].tag == "radialGradient"
+
+    let cp = doc.get_elements_by_tag_name("clipPath")
+    assert cp.len() == 1u64
+    assert doc.nodes[cp[0u64]].tag == "clipPath"
+
+    let blur = doc.get_elements_by_tag_name("feGaussianBlur")
+    assert blur.len() == 1u64
+    assert doc.nodes[blur[0u64]].tag == "feGaussianBlur"
+    assert doc.nodes[blur[0u64]].attrs[0u64].name == "stdDeviation"
+
+    let pat = doc.get_elements_by_tag_name("pattern")
+    assert pat.len() == 1u64
+    assert doc.nodes[pat[0u64]].attrs[0u64].name == "patternUnits"
+
+    let tp = doc.get_elements_by_tag_name("textPath")
+    assert tp.len() == 1u64
+    assert doc.nodes[tp[0u64]].tag == "textPath"
+
+    // <foreignObject> and <desc> exit back to HTML namespace for children.
+    let fo = doc.get_elements_by_tag_name("foreignObject")
+    assert fo.len() == 1u64
+    assert doc.nodes[fo[0u64]].tag == "foreignObject"
+    assert doc.nodes[fo[0u64]].ns == .Svg
+    let ps = doc.get_elements_by_tag_name("p")
+    assert ps.len() == 1u64
+    assert doc.nodes[ps[0u64]].ns == .Html
+    assert doc.nodes[ps[0u64]].parent == .Some(fo[0u64])
+
+    let bs = doc.get_elements_by_tag_name("b")
+    assert bs.len() == 1u64
+    assert doc.nodes[bs[0u64]].ns == .Html
+}
+
+test "mathml foreign content and breakout tags" {
+    let doc = parse("<!DOCTYPE html><math definitionurl=\"http://example.com\"><mi>x</mi><mo>+</mo><mn>1</mn><annotation-xml encoding=\"text/html\"><b>hi</b></annotation-xml></math>")
+    let maths = doc.get_elements_by_tag_name("math")
+    assert maths.len() == 1u64
+    assert doc.nodes[maths[0u64]].ns == .MathMl
+    assert doc.nodes[maths[0u64]].attrs[0u64].name == "definitionURL"
+    let mis = doc.get_elements_by_tag_name("mi")
+    assert mis.len() == 1u64
+    assert doc.nodes[mis[0u64]].ns == .MathMl
+    let bs = doc.get_elements_by_tag_name("b")
+    assert bs.len() == 1u64
+    assert doc.nodes[bs[0u64]].ns == .Html
+
+    // HTML breakout tag exits SVG cleanly.
+    let doc2 = parse("<!DOCTYPE html><svg><div>escaped</div></svg>")
+    let divs = doc2.get_elements_by_tag_name("div")
+    assert divs.len() == 1u64
+    assert doc2.nodes[divs[0u64]].ns == .Html
+    assert doc2.nodes[divs[0u64]].parent == doc2.body()
+}
+
+test "template element and scope isolation" {
+    let doc = parse("<!DOCTYPE html><head><template id=\"t1\"><p>in head</p></template></head><body><table><template id=\"t2\"><tr><td>tcell</td></tr></template><tr><td>real</td></tr></table><b><template id=\"t3\"><i>inside</i></template>after</b></body>")
+    let .Some(t1) = doc.get_element_by_id("t1") else {
+        assert false
+        return
+    }
+    assert doc.nodes[t1].parent == doc.head()
+    let .Some(t2) = doc.get_element_by_id("t2") else {
+        assert false
+        return
+    }
+    let tables = doc.get_elements_by_tag_name("table")
+    assert tables.len() == 1u64
+    assert doc.nodes[t2].parent == .Some(tables[0u64])
+    // <i> inside <template> must not leak into active formatting elements outside </template>.
+    let is_ = doc.get_elements_by_tag_name("i")
+    assert is_.len() == 1u64
+    assert doc.text_content(is_[0u64]) == "inside"
+}
+
+test "query_selector simple selectors" {
+    let doc = parse("<!DOCTYPE html><div id=\"main\" class=\"wrap\"><p class=\"lead\">first</p><p class=\"lead active\">second</p><span id=\"tag1\" class=\"badge\">ok</span></div>")
+    let .Some(m) = doc.query_selector("#main") else {
+        assert false
+        return
+    }
+    assert doc.nodes[m].tag == "div"
+    let .Some(lead) = doc.query_selector(".lead") else {
+        assert false
+        return
+    }
+    assert doc.text_content(lead) == "first"
+    let .Some(both) = doc.query_selector("p.active") else {
+        assert false
+        return
+    }
+    assert doc.text_content(both) == "second"
+    let .Some(sp) = doc.query_selector("span#tag1.badge") else {
+        assert false
+        return
+    }
+    assert doc.text_content(sp) == "ok"
+    assert doc.query_selector(".missing").is_none()
+    assert doc.query_selector("h1").is_none()
+}
+
+test "domnode struct literal default ns backwards compat" {
+    let node = DomNode {
+        id: 0u64
+        kind: .Element
+        tag: "div"
+        text: ""
+        attrs: Vec.new()
+        parent: .None
+        children: Vec.new()
+    }
+    assert node.ns == .Html
 }

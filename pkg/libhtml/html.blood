@@ -8,6 +8,13 @@ pub struct Attr {
 }
 
 @derive(Copy, Eq)
+pub enum Namespace {
+    Html,
+    Svg,
+    MathMl,
+}
+
+@derive(Copy, Eq)
 pub enum NodeKind {
     Document,
     Doctype,
@@ -24,6 +31,7 @@ pub struct DomNode {
     pub attrs: Vec<Attr>,
     pub parent: Option<u64>,
     pub children: Vec<u64>,
+    pub ns: Namespace = .Html,
 }
 
 pub struct Document {
@@ -54,15 +62,24 @@ pub fn Document.new() -> Document {
 }
 
 pub fn Document.create_element(mut doc: Document, tag: str) -> u64 {
+    doc.create_element_ns(tag, .Html)
+}
+
+pub fn Document.create_element_ns(mut doc: Document, tag: str, ns: Namespace) -> u64 {
     let id = doc.nodes.len()
+    let stored_tag = match ns {
+        .Svg => tag.clone(),
+        _ => ascii_to_lower(tag),
+    }
     let node = DomNode {
         id,
         kind: .Element,
-        tag: ascii_to_lower(tag),
+        tag: stored_tag,
         text: "",
         attrs: Vec.new(),
         parent: .None,
         children: Vec.new(),
+        ns,
     }
     doc.nodes.push(move node)
     id
@@ -143,6 +160,49 @@ pub fn Document.append_child(mut doc: Document, parent: u64, child: u64) {
     }
     doc.nodes[child].parent = .Some(parent)
     doc.nodes[parent].children.push(child)
+}
+
+pub fn Document.insert_before(mut doc: Document, parent: u64, child: u64, ref_child: u64) {
+    if parent >= doc.nodes.len() || child >= doc.nodes.len() || parent == child {
+        return
+    }
+    if child == ref_child {
+        return
+    }
+    let old_parent = doc.nodes[child].parent
+    if old_parent is .Some(op) {
+        doc.remove_child(op, child)
+    }
+    doc.nodes[child].parent = .Some(parent)
+    let next: Vec<u64> = Vec.new()
+    let inserted = false
+    for cid in doc.nodes[parent].children {
+        if cid == ref_child && !inserted {
+            next.push(child)
+            inserted = true
+        }
+        next.push(cid)
+    }
+    if !inserted {
+        next.push(child)
+    }
+    doc.nodes[parent].children = next
+}
+
+fn set_attribute_exact(mut doc: Document, id: u64, name: str, value: str) {
+    if id >= doc.nodes.len() {
+        return
+    }
+    for attr in mut doc.nodes[id].attrs {
+        if ascii_eq_ignore_case(attr.name, name) {
+            attr.value = value.clone()
+            return
+        }
+    }
+    doc.nodes[id].attrs.push(Attr {
+        name: name.clone(),
+        value: value.clone(),
+    })
 }
 
 pub fn Document.get_attribute(doc: Document, id: u64, name: str) -> Option<str> {
@@ -309,6 +369,83 @@ pub fn Document.get_elements_by_class_name(doc: Document, cls: str) -> Vec<u64> 
     matched
 }
 
+fn element_has_class(doc: Document, id: u64, cls: str) -> bool {
+    if cls.len() == 0u64 {
+        return false
+    }
+    if doc.get_attribute(id, "class") is .Some(raw) {
+        let classes = split_ascii_ws(raw)
+        for c in classes {
+            if c == cls {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns the first element matching a simple selector (`#id`, `.cls`, `tag`, `tag.cls`, `tag#id`, `*`).
+pub fn Document.query_selector(doc: Document, sel: str) -> Option<u64> {
+    let trimmed = ascii_trim(sel)
+    let len = trimmed.len()
+    if len == 0u64 {
+        return .None
+    }
+    let want_tag = ""
+    let want_id = ""
+    let want_classes: Vec<str> = Vec.new()
+    let mode = 0u8
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..=len {
+        let at_end = i == len
+        let b = if at_end { 0u8 } else { trimmed.byte(i) }
+        if at_end || b == B_HASH || b == 46u8 {
+            if buf.len() > 0u64 {
+                let part = bytes_to_str(buf)
+                buf.clear()
+                if mode == 0u8 {
+                    want_tag = part
+                } else if mode == 1u8 {
+                    want_id = part
+                } else {
+                    want_classes.push(part)
+                }
+            }
+            if b == B_HASH {
+                mode = 1u8
+            } else if b == 46u8 {
+                mode = 2u8
+            }
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    let elems = collect_elements_preorder(doc, doc.root)
+    for id in elems {
+        if want_tag.len() > 0u64 && want_tag != "*" {
+            if !ascii_eq_ignore_case(doc.nodes[id].tag, want_tag) {
+                continue
+            }
+        }
+        if want_id.len() > 0u64 {
+            if doc.get_attribute(id, "id") != .Some(want_id.clone()) {
+                continue
+            }
+        }
+        let all_cls = for cls in want_classes {
+            if !element_has_class(doc, id, cls) {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_cls {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
 pub fn Document.document_element(doc: Document) -> Option<u64> {
     if doc.root >= doc.nodes.len() {
         return .None
@@ -422,7 +559,211 @@ fn is_void_element(tag: str) -> bool {
 
 fn is_head_element(tag: str) -> bool {
     tag == "title" || tag == "meta" || tag == "link" || tag == "style"
-        || tag == "base" || tag == "script"
+        || tag == "base" || tag == "script" || tag == "template"
+}
+
+fn is_formatting_tag(tag: str) -> bool {
+    tag == "a" || tag == "b" || tag == "big" || tag == "code" || tag == "em"
+        || tag == "font" || tag == "i" || tag == "nobr" || tag == "s"
+        || tag == "small" || tag == "strike" || tag == "strong" || tag == "tt"
+        || tag == "u"
+}
+
+fn is_marker_tag(tag: str) -> bool {
+    tag == "applet" || tag == "caption" || tag == "html" || tag == "marquee"
+        || tag == "object" || tag == "table" || tag == "td" || tag == "template"
+        || tag == "th"
+}
+
+fn is_special_html_tag(tag: str) -> bool {
+    tag == "address" || tag == "applet" || tag == "area" || tag == "article"
+        || tag == "aside" || tag == "base" || tag == "basefont" || tag == "bgsound"
+        || tag == "blockquote" || tag == "body" || tag == "br" || tag == "button"
+        || tag == "caption" || tag == "center" || tag == "col" || tag == "colgroup"
+        || tag == "dd" || tag == "details" || tag == "dir" || tag == "div"
+        || tag == "dl" || tag == "dt" || tag == "embed" || tag == "fieldset"
+        || tag == "figcaption" || tag == "figure" || tag == "footer" || tag == "form"
+        || tag == "frame" || tag == "frameset" || tag == "h1" || tag == "h2"
+        || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6"
+        || tag == "head" || tag == "header" || tag == "hgroup" || tag == "hr"
+        || tag == "html" || tag == "iframe" || tag == "img" || tag == "input"
+        || tag == "li" || tag == "link" || tag == "listing" || tag == "main"
+        || tag == "marquee" || tag == "menu" || tag == "meta" || tag == "nav"
+        || tag == "noembed" || tag == "noframes" || tag == "noscript" || tag == "object"
+        || tag == "ol" || tag == "p" || tag == "param" || tag == "plaintext"
+        || tag == "pre" || tag == "script" || tag == "section" || tag == "select"
+        || tag == "source" || tag == "style" || tag == "summary" || tag == "table"
+        || tag == "tbody" || tag == "td" || tag == "template" || tag == "textarea"
+        || tag == "tfoot" || tag == "th" || tag == "thead" || tag == "title"
+        || tag == "tr" || tag == "track" || tag == "ul" || tag == "wbr" || tag == "xmp"
+}
+
+fn is_table_foster_parent(tag: str) -> bool {
+    tag == "table" || tag == "tbody" || tag == "tfoot" || tag == "thead" || tag == "tr"
+}
+
+fn is_table_allowed_child(tag: str) -> bool {
+    tag == "caption" || tag == "colgroup" || tag == "col" || tag == "tbody"
+        || tag == "thead" || tag == "tfoot" || tag == "tr" || tag == "td"
+        || tag == "th" || tag == "script" || tag == "style" || tag == "template"
+        || tag == "form" || tag == "input"
+}
+
+// SVG tag name case adjustments (WHATWG HTML5 §13.2.6.5 / Ladybird parser.rs).
+fn adjust_svg_tag_name(lower: str) -> str {
+    if lower == "altglyph" { return "altGlyph" }
+    if lower == "altglyphdef" { return "altGlyphDef" }
+    if lower == "altglyphitem" { return "altGlyphItem" }
+    if lower == "animatecolor" { return "animateColor" }
+    if lower == "animatemotion" { return "animateMotion" }
+    if lower == "animatetransform" { return "animateTransform" }
+    if lower == "clippath" { return "clipPath" }
+    if lower == "feblend" { return "feBlend" }
+    if lower == "fecolormatrix" { return "feColorMatrix" }
+    if lower == "fecomponenttransfer" { return "feComponentTransfer" }
+    if lower == "fecomposite" { return "feComposite" }
+    if lower == "feconvolvematrix" { return "feConvolveMatrix" }
+    if lower == "fediffuselighting" { return "feDiffuseLighting" }
+    if lower == "fedisplacementmap" { return "feDisplacementMap" }
+    if lower == "fedistantlight" { return "feDistantLight" }
+    if lower == "fedropshadow" { return "feDropShadow" }
+    if lower == "feflood" { return "feFlood" }
+    if lower == "fefunca" { return "feFuncA" }
+    if lower == "fefuncb" { return "feFuncB" }
+    if lower == "fefuncg" { return "feFuncG" }
+    if lower == "fefuncr" { return "feFuncR" }
+    if lower == "fegaussianblur" { return "feGaussianBlur" }
+    if lower == "feimage" { return "feImage" }
+    if lower == "femerge" { return "feMerge" }
+    if lower == "femergenode" { return "feMergeNode" }
+    if lower == "femorphology" { return "feMorphology" }
+    if lower == "feoffset" { return "feOffset" }
+    if lower == "fepointlight" { return "fePointLight" }
+    if lower == "fespecularlighting" { return "feSpecularLighting" }
+    if lower == "fespotlight" { return "feSpotLight" }
+    if lower == "fetile" { return "feTile" }
+    if lower == "feturbulence" { return "feTurbulence" }
+    if lower == "foreignobject" { return "foreignObject" }
+    if lower == "glyphref" { return "glyphRef" }
+    if lower == "lineargradient" { return "linearGradient" }
+    if lower == "radialgradient" { return "radialGradient" }
+    if lower == "textpath" { return "textPath" }
+    lower.clone()
+}
+
+// SVG attribute name case adjustments (WHATWG HTML5 §13.2.6.5 / Ladybird parser.rs).
+fn adjust_svg_attr_name(lower: str) -> str {
+    if lower == "attributename" { return "attributeName" }
+    if lower == "attributetype" { return "attributeType" }
+    if lower == "basefrequency" { return "baseFrequency" }
+    if lower == "baseprofile" { return "baseProfile" }
+    if lower == "calcmode" { return "calcMode" }
+    if lower == "clippathunits" { return "clipPathUnits" }
+    if lower == "diffuseconstant" { return "diffuseConstant" }
+    if lower == "edgemode" { return "edgeMode" }
+    if lower == "filterunits" { return "filterUnits" }
+    if lower == "glyphref" { return "glyphRef" }
+    if lower == "gradienttransform" { return "gradientTransform" }
+    if lower == "gradientunits" { return "gradientUnits" }
+    if lower == "kernelmatrix" { return "kernelMatrix" }
+    if lower == "kernelunitlength" { return "kernelUnitLength" }
+    if lower == "keypoints" { return "keyPoints" }
+    if lower == "keysplines" { return "keySplines" }
+    if lower == "keytimes" { return "keyTimes" }
+    if lower == "lengthadjust" { return "lengthAdjust" }
+    if lower == "limitingconeangle" { return "limitingConeAngle" }
+    if lower == "markerheight" { return "markerHeight" }
+    if lower == "markerunits" { return "markerUnits" }
+    if lower == "markerwidth" { return "markerWidth" }
+    if lower == "maskcontentunits" { return "maskContentUnits" }
+    if lower == "maskunits" { return "maskUnits" }
+    if lower == "numoctaves" { return "numOctaves" }
+    if lower == "pathlength" { return "pathLength" }
+    if lower == "patterncontentunits" { return "patternContentUnits" }
+    if lower == "patterntransform" { return "patternTransform" }
+    if lower == "patternunits" { return "patternUnits" }
+    if lower == "pointsatx" { return "pointsAtX" }
+    if lower == "pointsaty" { return "pointsAtY" }
+    if lower == "pointsatz" { return "pointsAtZ" }
+    if lower == "preservealpha" { return "preserveAlpha" }
+    if lower == "preserveaspectratio" { return "preserveAspectRatio" }
+    if lower == "primitiveunits" { return "primitiveUnits" }
+    if lower == "refx" { return "refX" }
+    if lower == "refy" { return "refY" }
+    if lower == "repeatcount" { return "repeatCount" }
+    if lower == "repeatdur" { return "repeatDur" }
+    if lower == "requiredextensions" { return "requiredExtensions" }
+    if lower == "requiredfeatures" { return "requiredFeatures" }
+    if lower == "specularconstant" { return "specularConstant" }
+    if lower == "specularexponent" { return "specularExponent" }
+    if lower == "spreadmethod" { return "spreadMethod" }
+    if lower == "startoffset" { return "startOffset" }
+    if lower == "stddeviation" { return "stdDeviation" }
+    if lower == "stitchtiles" { return "stitchTiles" }
+    if lower == "surfacescale" { return "surfaceScale" }
+    if lower == "systemlanguage" { return "systemLanguage" }
+    if lower == "tablevalues" { return "tableValues" }
+    if lower == "targetx" { return "targetX" }
+    if lower == "targety" { return "targetY" }
+    if lower == "textlength" { return "textLength" }
+    if lower == "viewbox" { return "viewBox" }
+    if lower == "viewtarget" { return "viewTarget" }
+    if lower == "xchannelselector" { return "xChannelSelector" }
+    if lower == "ychannelselector" { return "yChannelSelector" }
+    if lower == "zoomandpan" { return "zoomAndPan" }
+    lower.clone()
+}
+
+fn adjust_mathml_attr_name(lower: str) -> str {
+    if lower == "definitionurl" {
+        return "definitionURL"
+    }
+    lower.clone()
+}
+
+fn is_html_integration_point(doc: Document, id: u64) -> bool {
+    if id >= doc.nodes.len() {
+        return false
+    }
+    let node_ns = doc.nodes[id].ns
+    let tag = doc.nodes[id].tag
+    if node_ns == .Svg {
+        return tag == "foreignObject" || tag == "desc" || tag == "title"
+    }
+    if node_ns == .MathMl {
+        if tag == "annotation-xml" {
+            if doc.get_attribute(id, "encoding") is .Some(enc) {
+                return ascii_eq_ignore_case(enc, "text/html")
+                    || ascii_eq_ignore_case(enc, "application/xhtml+xml")
+            }
+        }
+    }
+    false
+}
+
+fn is_mathml_text_integration_point(doc: Document, id: u64) -> bool {
+    if id >= doc.nodes.len() {
+        return false
+    }
+    if doc.nodes[id].ns != .MathMl {
+        return false
+    }
+    let t = doc.nodes[id].tag
+    t == "mi" || t == "mo" || t == "mn" || t == "ms" || t == "mtext"
+}
+
+fn is_foreign_breakout_tag(name: str) -> bool {
+    name == "b" || name == "big" || name == "blockquote" || name == "body"
+        || name == "br" || name == "center" || name == "code" || name == "dd"
+        || name == "div" || name == "dl" || name == "dt" || name == "em"
+        || name == "embed" || name == "h1" || name == "h2" || name == "h3"
+        || name == "h4" || name == "h5" || name == "h6" || name == "head"
+        || name == "hr" || name == "i" || name == "img" || name == "li"
+        || name == "listing" || name == "menu" || name == "meta" || name == "nobr"
+        || name == "ol" || name == "p" || name == "pre" || name == "ruby"
+        || name == "s" || name == "small" || name == "span" || name == "strong"
+        || name == "strike" || name == "sub" || name == "sup" || name == "table"
+        || name == "tt" || name == "u" || name == "ul" || name == "var"
 }
 
 fn is_p_closing_tag(tag: str) -> bool {
@@ -441,9 +782,16 @@ fn is_heading_tag(tag: str) -> bool {
         || tag == "h4" || tag == "h5" || tag == "h6"
 }
 
+@derive(Copy, Eq)
+struct FmtEntry {
+    is_marker: bool,
+    node_id: u64,
+}
+
 struct TreeBuilder {
     doc: Document,
     open: Vec<u64>,
+    active_fmt: Vec<FmtEntry>,
     saw_doctype: bool,
     html_id: Option<u64>,
     head_id: Option<u64>,
@@ -464,6 +812,199 @@ fn is_open_id(b: TreeBuilder, target: u64) -> bool {
         }
     }
     false
+}
+
+fn find_open_index_of_id(b: TreeBuilder, target: u64) -> Option<u64> {
+    loop (i: u64 = b.open.len()) {
+        if i == 0u64 {
+            break .None
+        }
+        let idx = i - 1u64
+        if b.open[idx] == target {
+            break .Some(idx)
+        }
+        continue(idx)
+    }
+}
+
+fn remove_open_id(mut b: TreeBuilder, target: u64) {
+    let next: Vec<u64> = Vec.new()
+    for id in b.open {
+        if id != target {
+            next.push(id)
+        }
+    }
+    b.open = next
+}
+
+fn insert_open_after(mut b: TreeBuilder, after_id: u64, new_id: u64) {
+    let next: Vec<u64> = Vec.new()
+    let inserted = false
+    for id in b.open {
+        next.push(id)
+        if id == after_id && !inserted {
+            next.push(new_id)
+            inserted = true
+        }
+    }
+    if !inserted {
+        next.push(new_id)
+    }
+    b.open = next
+}
+
+fn attrs_equal(a: Vec<Attr>, b: Vec<Attr>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for attr in a {
+        let found = for other in b {
+            if other.name == attr.name && other.value == attr.value {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+fn push_fmt_marker(mut b: TreeBuilder) {
+    b.active_fmt.push(FmtEntry { is_marker: true, node_id: 0u64 })
+}
+
+fn clear_active_fmt_to_marker(mut b: TreeBuilder) {
+    loop {
+        if b.active_fmt.len() == 0u64 {
+            break
+        }
+        let last = b.active_fmt.len() - 1u64
+        let entry = b.active_fmt[last]
+        b.active_fmt.truncate(last)
+        if entry.is_marker {
+            break
+        }
+    }
+}
+
+fn remove_active_fmt_at(mut b: TreeBuilder, idx: u64) {
+    let next: Vec<FmtEntry> = Vec.new()
+    for i in 0u64..b.active_fmt.len() {
+        if i != idx {
+            next.push(b.active_fmt[i])
+        }
+    }
+    b.active_fmt = next
+}
+
+fn remove_active_fmt_id(mut b: TreeBuilder, target: u64) {
+    let next: Vec<FmtEntry> = Vec.new()
+    for e in b.active_fmt {
+        if e.is_marker || e.node_id != target {
+            next.push(e)
+        }
+    }
+    b.active_fmt = next
+}
+
+fn insert_active_fmt_at(mut b: TreeBuilder, pos: u64, entry: FmtEntry) {
+    let next: Vec<FmtEntry> = Vec.new()
+    let clamped = std.num.min(pos, b.active_fmt.len())
+    for i in 0u64..b.active_fmt.len() {
+        if i == clamped {
+            next.push(entry)
+        }
+        next.push(b.active_fmt[i])
+    }
+    if clamped >= b.active_fmt.len() {
+        next.push(entry)
+    }
+    b.active_fmt = next
+}
+
+fn find_active_fmt_index_of_id(b: TreeBuilder, target: u64) -> Option<u64> {
+    loop (i: u64 = b.active_fmt.len()) {
+        if i == 0u64 {
+            break .None
+        }
+        let idx = i - 1u64
+        let e = b.active_fmt[idx]
+        if !e.is_marker && e.node_id == target {
+            break .Some(idx)
+        }
+        continue(idx)
+    }
+}
+
+fn find_active_fmt_by_tag(b: TreeBuilder, tag: str) -> Option<(u64, u64)> {
+    loop (i: u64 = b.active_fmt.len()) {
+        if i == 0u64 {
+            break .None
+        }
+        let idx = i - 1u64
+        let e = b.active_fmt[idx]
+        if e.is_marker {
+            break .None
+        }
+        if b.doc.nodes[e.node_id].tag == tag && b.doc.nodes[e.node_id].ns == .Html {
+            break .Some((idx, e.node_id))
+        }
+        continue(idx)
+    }
+}
+
+fn push_active_fmt(mut b: TreeBuilder, node_id: u64) {
+    let tag = b.doc.nodes[node_id].tag.clone()
+    let attrs = b.doc.nodes[node_id].attrs.clone()
+    // Noah's Ark clause: at most 3 identical formatting elements since last marker.
+    let matches = 0u64
+    let earliest: Option<u64> = .None
+    loop (i: u64 = b.active_fmt.len()) {
+        if i == 0u64 {
+            break
+        }
+        let idx = i - 1u64
+        let e = b.active_fmt[idx]
+        if e.is_marker {
+            break
+        }
+        if b.doc.nodes[e.node_id].tag == tag && attrs_equal(b.doc.nodes[e.node_id].attrs, attrs) {
+            matches += 1u64
+            earliest = .Some(idx)
+        }
+        continue(idx)
+    }
+    if matches >= 3u64 {
+        if earliest is .Some(ei) {
+            remove_active_fmt_at(mut b, ei)
+        }
+    }
+    b.active_fmt.push(FmtEntry { is_marker: false, node_id })
+}
+
+fn clone_element(mut doc: Document, src_id: u64) -> u64 {
+    let src_tag = doc.nodes[src_id].tag.clone()
+    let src_ns = doc.nodes[src_id].ns
+    let src_attrs = doc.nodes[src_id].attrs.clone()
+    let new_id = doc.create_element_ns(src_tag, src_ns)
+    for attr in src_attrs {
+        doc.nodes[new_id].attrs.push(Attr { name: attr.name.clone(), value: attr.value.clone() })
+    }
+    new_id
+}
+
+fn in_foreign_content(b: TreeBuilder) -> bool {
+    let .Some(top) = top_open(b) else { return false }
+    if b.doc.nodes[top].ns == .Html {
+        return false
+    }
+    if is_html_integration_point(b.doc, top) {
+        return false
+    }
+    true
 }
 
 fn ensure_html(mut b: TreeBuilder) -> u64 {
@@ -522,14 +1063,14 @@ fn ensure_body(mut b: TreeBuilder) -> u64 {
 }
 
 fn find_open_tag_scoped(b: TreeBuilder, tag: str, stop_kind: u8) -> Option<u64> {
-    // stop_kind: 0 = general (stop at html/body/table/td/th),
-    //            1 = list (stop at ul/ol/table/td/th/body/html),
-    //            2 = dl (stop at dl/table/td/th/body/html),
-    //            3 = table_cell (stop at tr/thead/tbody/tfoot/table/body/html),
-    //            4 = table_row (stop at thead/tbody/tfoot/table/body/html),
-    //            5 = table_section (stop at table/body/html),
-    //            6 = end_tag_general (stop at html/body),
-    //            7 = end_tag_table (stop at table/body/html),
+    // stop_kind: 0 = general (stop at html/body/table/td/th/template),
+    //            1 = list (stop at ul/ol/table/td/th/body/html/template),
+    //            2 = dl (stop at dl/table/td/th/body/html/template),
+    //            3 = table_cell (stop at tr/thead/tbody/tfoot/table/body/html/template),
+    //            4 = table_row (stop at thead/tbody/tfoot/table/body/html/template),
+    //            5 = table_section (stop at table/body/html/template),
+    //            6 = end_tag_general (stop at html/body/template),
+    //            7 = end_tag_table (stop at table/body/html/template),
     //            8 = any (no stop)
     loop (i: u64 = b.open.len()) {
         if i == 0u64 {
@@ -538,19 +1079,23 @@ fn find_open_tag_scoped(b: TreeBuilder, tag: str, stop_kind: u8) -> Option<u64> 
         let idx = i - 1u64
         let id = b.open[idx]
         let t = b.doc.nodes[id].tag
-        if t == tag {
+        if b.doc.nodes[id].ns == .Html && t == tag {
             break .Some(id)
         }
-        let stop = match stop_kind {
-            0u8 => t == "html" || t == "body" || t == "table" || t == "td" || t == "th",
-            1u8 => t == "ul" || t == "ol" || t == "table" || t == "td" || t == "th" || t == "body" || t == "html",
-            2u8 => t == "dl" || t == "table" || t == "td" || t == "th" || t == "body" || t == "html",
-            3u8 => t == "tr" || t == "thead" || t == "tbody" || t == "tfoot" || t == "table" || t == "body" || t == "html",
-            4u8 => t == "thead" || t == "tbody" || t == "tfoot" || t == "table" || t == "body" || t == "html",
-            5u8 => t == "table" || t == "body" || t == "html",
-            6u8 => t == "html" || t == "body",
-            7u8 => t == "table" || t == "body" || t == "html",
-            _ => false,
+        let stop = if b.doc.nodes[id].ns != .Html {
+            false
+        } else {
+            match stop_kind {
+                0u8 => t == "html" || t == "body" || t == "table" || t == "td" || t == "th" || t == "template",
+                1u8 => t == "ul" || t == "ol" || t == "table" || t == "td" || t == "th" || t == "body" || t == "html" || t == "template",
+                2u8 => t == "dl" || t == "table" || t == "td" || t == "th" || t == "body" || t == "html" || t == "template",
+                3u8 => t == "tr" || t == "thead" || t == "tbody" || t == "tfoot" || t == "table" || t == "body" || t == "html" || t == "template",
+                4u8 => t == "thead" || t == "tbody" || t == "tfoot" || t == "table" || t == "body" || t == "html" || t == "template",
+                5u8 => t == "table" || t == "body" || t == "html" || t == "template",
+                6u8 => t == "html" || t == "body" || t == "template",
+                7u8 => t == "table" || t == "body" || t == "html" || t == "template",
+                _ => false,
+            }
         }
         if stop {
             break .None
@@ -565,13 +1110,276 @@ fn close_if_open_scoped(mut b: TreeBuilder, tag: str, stop_kind: u8) {
     }
 }
 
+fn find_last_open_table(b: TreeBuilder) -> Option<(u64, u64)> {
+    loop (i: u64 = b.open.len()) {
+        if i == 0u64 {
+            break .None
+        }
+        let idx = i - 1u64
+        let id = b.open[idx]
+        if b.doc.nodes[id].ns == .Html && b.doc.nodes[id].tag == "table" {
+            break .Some((idx, id))
+        }
+        continue(idx)
+    }
+}
+
+fn top_is_foster_parent(b: TreeBuilder) -> bool {
+    let .Some(top) = top_open(b) else { return false }
+    b.doc.nodes[top].ns == .Html && is_table_foster_parent(b.doc.nodes[top].tag)
+}
+
+fn insert_foster_parented(mut b: TreeBuilder, node_id: u64) {
+    if find_last_open_table(b) is .Some((tidx, table_id)) {
+        if b.doc.nodes[table_id].parent is .Some(tp) {
+            b.doc.insert_before(tp, node_id, table_id)
+            return
+        }
+        if tidx > 0u64 {
+            b.doc.append_child(b.open[tidx - 1u64], node_id)
+            return
+        }
+    }
+    let fallback = match top_open(b) {
+        .Some(t) => t,
+        .None => ensure_body(mut b),
+    }
+    b.doc.append_child(fallback, node_id)
+}
+
+fn insert_text_foster_parented(mut b: TreeBuilder, data: str) {
+    if find_last_open_table(b) is .Some((tidx, table_id)) {
+        if b.doc.nodes[table_id].parent is .Some(tp) {
+            let children = b.doc.nodes[tp].children
+            for ci in 0u64..children.len() {
+                if children[ci] == table_id {
+                    if ci > 0u64 {
+                        let prev = children[ci - 1u64]
+                        if b.doc.nodes[prev].kind == .Text {
+                            b.doc.nodes[prev].text.push(data)
+                            return
+                        }
+                    }
+                    break
+                }
+            }
+            let tn = b.doc.create_text(data)
+            b.doc.insert_before(tp, tn, table_id)
+            return
+        }
+        if tidx > 0u64 {
+            append_text_merged(mut b, b.open[tidx - 1u64], data)
+            return
+        }
+    }
+    let fallback = match top_open(b) {
+        .Some(t) => t,
+        .None => ensure_body(mut b),
+    }
+    append_text_merged(mut b, fallback, data)
+}
+
+fn insert_appropriately(mut b: TreeBuilder, node_id: u64) {
+    if top_is_foster_parent(b) {
+        insert_foster_parented(mut b, node_id)
+    } else {
+        let parent = match top_open(b) {
+            .Some(p) => p,
+            .None => ensure_body(mut b),
+        }
+        b.doc.append_child(parent, node_id)
+    }
+}
+
+fn reconstruct_active_fmt(mut b: TreeBuilder) {
+    let flen = b.active_fmt.len()
+    if flen == 0u64 {
+        return
+    }
+    let last_e = b.active_fmt[flen - 1u64]
+    if last_e.is_marker || is_open_id(b, last_e.node_id) {
+        return
+    }
+    let entry_idx = flen - 1u64
+    loop {
+        if entry_idx == 0u64 {
+            break
+        }
+        let prev = b.active_fmt[entry_idx - 1u64]
+        if prev.is_marker || is_open_id(b, prev.node_id) {
+            break
+        }
+        entry_idx -= 1u64
+    }
+    loop {
+        if entry_idx >= b.active_fmt.len() {
+            break
+        }
+        let old_id = b.active_fmt[entry_idx].node_id
+        let new_id = clone_element(mut b.doc, old_id)
+        insert_appropriately(mut b, new_id)
+        b.open.push(new_id)
+        b.active_fmt[entry_idx] = FmtEntry { is_marker: false, node_id: new_id }
+        entry_idx += 1u64
+    }
+}
+
+// WHATWG HTML5 §13.2.6.4.7 Adoption Agency Algorithm.
+fn run_adoption_agency(mut b: TreeBuilder, subject: str) {
+    if top_open(b) is .Some(top) {
+        if b.doc.nodes[top].ns == .Html && b.doc.nodes[top].tag == subject {
+            if find_active_fmt_index_of_id(b, top).is_none() {
+                pop_through_id(mut b, top)
+                return
+            }
+        }
+    }
+    let outer = 0u64
+    while outer < 8u64 {
+        outer += 1u64
+        let .Some((fmt_afmt_idx, fmt_id)) = find_active_fmt_by_tag(b, subject) else {
+            close_if_open_scoped(mut b, subject, 6u8)
+            return
+        }
+        let .Some(fmt_open_idx) = find_open_index_of_id(b, fmt_id) else {
+            remove_active_fmt_at(mut b, fmt_afmt_idx)
+            return
+        }
+        if find_open_tag_scoped(b, subject, 0u8) is .None {
+            return
+        }
+        // Find furthest block strictly after fmt_open_idx in b.open.
+        let furthest_opt: Option<(u64, u64)> = .None
+        for oi in (fmt_open_idx + 1u64)..b.open.len() {
+            let cid = b.open[oi]
+            if b.doc.nodes[cid].ns == .Html && is_special_html_tag(b.doc.nodes[cid].tag) {
+                furthest_opt = .Some((oi, cid))
+                break
+            }
+        }
+        let .Some((fb_idx, furthest_block)) = furthest_opt else {
+            pop_through_id(mut b, fmt_id)
+            remove_active_fmt_id(mut b, fmt_id)
+            return
+        }
+        let common_ancestor = if fmt_open_idx > 0u64 {
+            b.open[fmt_open_idx - 1u64]
+        } else {
+            b.doc.root
+        }
+        let bookmark = fmt_afmt_idx
+        let node = furthest_block
+        let node_idx = fb_idx
+        let last_node = furthest_block
+        let inner = 0u64
+        loop {
+            inner += 1u64
+            if node_idx == 0u64 {
+                break
+            }
+            node_idx -= 1u64
+            node = b.open[node_idx]
+            if node == fmt_id {
+                break
+            }
+            let in_afmt = find_active_fmt_index_of_id(b, node)
+            if inner > 3u64 {
+                if in_afmt is .Some(ai) {
+                    remove_active_fmt_at(mut b, ai)
+                    in_afmt = .None
+                }
+            }
+            let .Some(node_afmt_idx) = in_afmt else {
+                remove_open_id(mut b, node)
+                continue
+            }
+            let cloned = clone_element(mut b.doc, node)
+            b.active_fmt[node_afmt_idx] = FmtEntry { is_marker: false, node_id: cloned }
+            b.open[node_idx] = cloned
+            node = cloned
+            if last_node == furthest_block {
+                bookmark = node_afmt_idx + 1u64
+            }
+            b.doc.append_child(node, last_node)
+            last_node = node
+        }
+        if b.doc.nodes[common_ancestor].ns == .Html && is_table_foster_parent(b.doc.nodes[common_ancestor].tag) {
+            insert_foster_parented(mut b, last_node)
+        } else {
+            b.doc.append_child(common_ancestor, last_node)
+        }
+        let new_fmt = clone_element(mut b.doc, fmt_id)
+        let fb_children = b.doc.nodes[furthest_block].children.clone()
+        for cid in fb_children {
+            b.doc.append_child(new_fmt, cid)
+        }
+        b.doc.append_child(furthest_block, new_fmt)
+        remove_active_fmt_id(mut b, fmt_id)
+        let adj_bookmark = if fmt_afmt_idx < bookmark && bookmark > 0u64 {
+            bookmark - 1u64
+        } else {
+            bookmark
+        }
+        insert_active_fmt_at(mut b, adj_bookmark, FmtEntry { is_marker: false, node_id: new_fmt })
+        remove_open_id(mut b, fmt_id)
+        insert_open_after(mut b, furthest_block, new_fmt)
+    }
+}
+
 fn apply_attrs(mut b: TreeBuilder, id: u64, attrs: Vec<Attr>) {
     for attr in attrs {
         b.doc.set_attribute(id, attr.name, attr.value)
     }
 }
 
+fn apply_attrs_ns(mut b: TreeBuilder, id: u64, attrs: Vec<Attr>, ns: Namespace) {
+    for attr in attrs {
+        let aname = match ns {
+            .Svg => adjust_svg_attr_name(attr.name),
+            .MathMl => adjust_mathml_attr_name(attr.name),
+            .Html => ascii_to_lower(attr.name),
+        }
+        set_attribute_exact(mut b.doc, id, aname, attr.value)
+    }
+}
+
+fn pop_out_of_foreign(mut b: TreeBuilder) {
+    loop {
+        let .Some(top) = top_open(b) else { break }
+        if b.doc.nodes[top].ns == .Html || is_html_integration_point(b.doc, top) || is_mathml_text_integration_point(b.doc, top) {
+            break
+        }
+        let last = b.open.len() - 1u64
+        b.open.truncate(last)
+    }
+}
+
 fn handle_start_tag(mut b: TreeBuilder, name: str, attrs: Vec<Attr>, self_closing: bool) {
+    // Foreign content insertion mode (SVG / MathML).
+    if in_foreign_content(b) {
+        let .Some(top) = top_open(b) else { return }
+        if is_mathml_text_integration_point(b.doc, top) && name != "mglyph" && name != "malignmark" {
+            // Fall through to HTML parsing inside MathML text integration point.
+        } else if is_foreign_breakout_tag(name) {
+            pop_out_of_foreign(mut b)
+            // Fall through to HTML parsing.
+        } else {
+            let cur_ns = b.doc.nodes[top].ns
+            let adj_tag = match cur_ns {
+                .Svg => adjust_svg_tag_name(name),
+                .MathMl => name.clone(),
+                .Html => name.clone(),
+            }
+            let id = b.doc.create_element_ns(adj_tag, cur_ns)
+            apply_attrs_ns(mut b, id, attrs, cur_ns)
+            b.doc.append_child(top, id)
+            if !self_closing {
+                b.open.push(id)
+            }
+            return
+        }
+    }
+
     if name == "html" {
         let id = ensure_html(mut b)
         for attr in attrs {
@@ -600,7 +1408,7 @@ fn handle_start_tag(mut b: TreeBuilder, name: str, attrs: Vec<Attr>, self_closin
         return
     }
 
-    // Route head metadata elements into <head> when seen before <body>.
+    // Route head metadata elements (and <template>) into <head> when seen before <body>.
     if b.body_id.is_none() && is_head_element(name) {
         let hid = ensure_head(mut b)
         let html_root = b.html_id ?? 0u64
@@ -612,6 +1420,9 @@ fn handle_start_tag(mut b: TreeBuilder, name: str, attrs: Vec<Attr>, self_closin
         let id = b.doc.create_element(name)
         apply_attrs(mut b, id, attrs)
         b.doc.append_child(parent, id)
+        if name == "template" {
+            push_fmt_marker(mut b)
+        }
         if !is_void_element(name) && !self_closing {
             b.open.push(id)
         }
@@ -623,13 +1434,35 @@ fn handle_start_tag(mut b: TreeBuilder, name: str, attrs: Vec<Attr>, self_closin
         let _body = ensure_body(mut b)
     }
 
+    // Entering SVG or MathML foreign content from HTML.
+    if name == "svg" {
+        reconstruct_active_fmt(mut b)
+        let id = b.doc.create_element_ns("svg", .Svg)
+        apply_attrs_ns(mut b, id, attrs, .Svg)
+        insert_appropriately(mut b, id)
+        if !self_closing {
+            b.open.push(id)
+        }
+        return
+    }
+    if name == "math" {
+        reconstruct_active_fmt(mut b)
+        let id = b.doc.create_element_ns("math", .MathMl)
+        apply_attrs_ns(mut b, id, attrs, .MathMl)
+        insert_appropriately(mut b, id)
+        if !self_closing {
+            b.open.push(id)
+        }
+        return
+    }
+
     // Auto-closing rules per WHATWG HTML5.
     if is_p_closing_tag(name) {
         close_if_open_scoped(mut b, "p", 0u8)
     }
     if is_heading_tag(name) {
         if top_open(b) is .Some(top) {
-            if is_heading_tag(b.doc.nodes[top].tag) {
+            if b.doc.nodes[top].ns == .Html && is_heading_tag(b.doc.nodes[top].tag) {
                 pop_through_id(mut b, top)
             }
         }
@@ -664,19 +1497,67 @@ fn handle_start_tag(mut b: TreeBuilder, name: str, attrs: Vec<Attr>, self_closin
         }
     }
 
-    let parent = match top_open(b) {
-        .Some(p) => p,
-        .None => ensure_body(mut b),
+    if name == "a" {
+        if find_active_fmt_by_tag(b, "a") is .Some((_, existing_a)) {
+            run_adoption_agency(mut b, "a")
+            remove_active_fmt_id(mut b, existing_a)
+            remove_open_id(mut b, existing_a)
+        }
     }
+
+    if is_formatting_tag(name) || is_void_element(name) || name == "span" || name == "label" {
+        reconstruct_active_fmt(mut b)
+    }
+
     let id = b.doc.create_element(name)
     apply_attrs(mut b, id, attrs)
-    b.doc.append_child(parent, id)
+    if top_is_foster_parent(b) && !is_table_allowed_child(name) {
+        insert_foster_parented(mut b, id)
+    } else {
+        let parent = match top_open(b) {
+            .Some(p) => p,
+            .None => ensure_body(mut b),
+        }
+        b.doc.append_child(parent, id)
+    }
+
+    if is_formatting_tag(name) {
+        push_active_fmt(mut b, id)
+    } else if is_marker_tag(name) {
+        push_fmt_marker(mut b)
+    }
+
     if !is_void_element(name) && !self_closing {
         b.open.push(id)
     }
 }
 
 fn handle_end_tag(mut b: TreeBuilder, name: str) {
+    // Foreign content end tags (match case-insensitively inside current foreign subtree).
+    if top_open(b) is .Some(top) {
+        if b.doc.nodes[top].ns != .Html {
+            if is_html_integration_point(b.doc, top) && !ascii_eq_ignore_case(b.doc.nodes[top].tag, name) {
+                // Inside integration point HTML content, handle as HTML end tag.
+            } else {
+                loop (i: u64 = b.open.len()) {
+                    if i == 0u64 {
+                        break
+                    }
+                    let idx = i - 1u64
+                    let id = b.open[idx]
+                    if ascii_eq_ignore_case(b.doc.nodes[id].tag, name) {
+                        pop_through_id(mut b, id)
+                        return
+                    }
+                    if b.doc.nodes[id].ns == .Html {
+                        break
+                    }
+                    continue(idx)
+                }
+            }
+        }
+    }
+
     if name == "html" {
         if b.html_id is .Some(id) {
             if is_open_id(b, id) {
@@ -701,7 +1582,17 @@ fn handle_end_tag(mut b: TreeBuilder, name: str) {
         }
         return
     }
-    // Closing a head element after </head> was already popped is a no-op.
+    if name == "template" {
+        if find_open_tag_scoped(b, "template", 8u8) is .Some(id) {
+            pop_through_id(mut b, id)
+            clear_active_fmt_to_marker(mut b)
+        }
+        return
+    }
+    if is_formatting_tag(name) {
+        run_adoption_agency(mut b, name)
+        return
+    }
     if name == "p" {
         close_if_open_scoped(mut b, "p", 0u8)
         return
@@ -715,7 +1606,10 @@ fn handle_end_tag(mut b: TreeBuilder, name: str) {
         return
     }
     if name == "td" || name == "th" {
-        close_if_open_scoped(mut b, name, 3u8)
+        if find_open_tag_scoped(b, name, 3u8) is .Some(id) {
+            pop_through_id(mut b, id)
+            clear_active_fmt_to_marker(mut b)
+        }
         return
     }
     if name == "tr" {
@@ -727,7 +1621,10 @@ fn handle_end_tag(mut b: TreeBuilder, name: str) {
         return
     }
     if name == "table" {
-        close_if_open_scoped(mut b, name, 7u8)
+        if find_open_tag_scoped(b, name, 7u8) is .Some(id) {
+            pop_through_id(mut b, id)
+            clear_active_fmt_to_marker(mut b)
+        }
         return
     }
     // If closing a head element while head is open (e.g. </title>, </style>, </script>), allow matching it.
@@ -762,7 +1659,7 @@ fn handle_character(mut b: TreeBuilder, data: str) {
         if top_open(b) is .Some(top) {
             let ttag = b.doc.nodes[top].tag
             if ttag != "html" && ttag != "head" {
-                // Inside <title>, <style>, <script>, etc. in <head>.
+                // Inside <title>, <style>, <script>, <template>, etc. in <head>.
                 append_text_merged(mut b, top, data)
                 return
             }
@@ -774,11 +1671,24 @@ fn handle_character(mut b: TreeBuilder, data: str) {
         append_text_merged(mut b, body, data)
         return
     }
+    if in_foreign_content(b) {
+        if top_open(b) is .Some(top) {
+            append_text_merged(mut b, top, data)
+        }
+        return
+    }
+    if !ws_only {
+        reconstruct_active_fmt(mut b)
+    }
     let parent = match top_open(b) {
         .Some(t) => t,
         .None => b.body_id.unwrap_or(b.doc.root),
     }
-    if ws_only && (parent == b.doc.root || b.doc.nodes[parent].tag == "html") {
+    if ws_only && (parent == b.doc.root || (b.doc.nodes[parent].ns == .Html && b.doc.nodes[parent].tag == "html")) {
+        return
+    }
+    if !ws_only && b.doc.nodes[parent].ns == .Html && is_table_foster_parent(b.doc.nodes[parent].tag) {
+        insert_text_foster_parented(mut b, data)
         return
     }
     append_text_merged(mut b, parent, data)
@@ -798,6 +1708,7 @@ pub fn parse(html: str) -> Document {
     let b = TreeBuilder {
         doc: Document.new(),
         open: Vec.new(),
+        active_fmt: Vec.new(),
         saw_doctype: false,
         html_id: .None,
         head_id: .None,
