@@ -511,6 +511,157 @@ def test_phase3():
 
 
 # ---------------------------------------------------------------------------
+# Phase 3B Suite (Wave 2) — Floats, Clear, Tables/colspan, :nth-child,
+#                           overflow: hidden, transform: translate, box-shadow
+# ---------------------------------------------------------------------------
+
+def test_phase3b():
+    cases = []
+
+    url = fixture_url("floats_tables_nth.html")
+    layout_res = run_lb(["--headless", "--dump-layout", url])
+    text_res = run_lb(["--headless", "--dump-text", url])
+
+    if layout_res.returncode != 0:
+        err = f"rc={layout_res.returncode} err={layout_res.stderr[:120]!r}"
+        for n in (
+            "float_left_box_size",
+            "float_clear_left_order",
+            "table_colspan_width",
+            "overflow_hidden_rect",
+            "transform_translate_rect",
+            "box_shadow_card_rect",
+        ):
+            cases.append((n, False, err))
+    else:
+        ltree = parse_layout_tree(layout_res.stdout)
+
+        def box_for(needle):
+            runs = ltree.find_text_runs(needle)
+            if not runs or not runs[0].parent:
+                return None
+            return runs[0].parent
+
+        # 1. Float left box dimensions (120x60)
+        b_float = box_for("FLOAT-L")
+        if not b_float:
+            cases.append(("float_left_box_size", False, "FLOAT-L box missing from layout tree"))
+        else:
+            ok = approx(b_float.w, 120.0) and approx(b_float.h, 60.0)
+            detail = "" if ok else f"FLOAT-L=({b_float.x},{b_float.y},{b_float.w}x{b_float.h}) expected 120x60"
+            cases.append(("float_left_box_size", ok, detail))
+
+        # 2. clear: left block starts at or below float bottom edge
+        b_clear = box_for("CLEARED")
+        if not b_float or not b_clear:
+            cases.append(("float_clear_left_order", False, "FLOAT-L or CLEARED box missing from layout tree"))
+        else:
+            ok = b_clear.y >= (b_float.y + b_float.h - 2.0)
+            detail = (
+                ""
+                if ok
+                else f"CLEARED.y={b_clear.y} < FLOAT-L bottom={b_float.y + b_float.h} (y={b_float.y}, h={b_float.h})"
+            )
+            cases.append(("float_clear_left_order", ok, detail))
+
+        # 3. Table colspan="2" header cell width >= 2x single column width
+        b_span = box_for("SpanHdr")
+        b_cell = box_for("R1C1")
+        if not b_span or not b_cell:
+            cases.append(("table_colspan_width", False, "SpanHdr or R1C1 box missing from layout tree"))
+        else:
+            ok = b_cell.w > 0 and b_span.w >= (2.0 * b_cell.w - 2.0)
+            detail = (
+                ""
+                if ok
+                else f"SpanHdr.w={b_span.w} R1C1.w={b_cell.w} expected SpanHdr.w >= 2 * R1C1.w"
+            )
+            cases.append(("table_colspan_width", ok, detail))
+
+        # 4. overflow: hidden box rect (100x40)
+        b_clip = box_for("CLIP-BOX")
+        if not b_clip:
+            cases.append(("overflow_hidden_rect", False, "CLIP-BOX box missing from layout tree"))
+        else:
+            ok = approx(b_clip.w, 100.0) and approx(b_clip.h, 40.0)
+            detail = "" if ok else f"CLIP-BOX=({b_clip.x},{b_clip.y},{b_clip.w}x{b_clip.h}) expected 100x40"
+            cases.append(("overflow_hidden_rect", ok, detail))
+
+        # 5. transform: translate(20px, 10px) box offset vs reference box
+        b_ref = box_for("T-REF")
+        b_shift = box_for("T-SHIFT")
+        if not b_ref or not b_shift:
+            cases.append(("transform_translate_rect", False, "T-REF or T-SHIFT box missing from layout tree"))
+        else:
+            ok = (
+                approx(b_ref.w, 100.0)
+                and approx(b_ref.h, 30.0)
+                and approx(b_shift.w, 100.0)
+                and approx(b_shift.h, 30.0)
+                and approx(b_shift.x - b_ref.x, 20.0)
+                and approx(b_shift.y - b_ref.y, 10.0)
+            )
+            detail = (
+                ""
+                if ok
+                else (
+                    f"T-REF=({b_ref.x},{b_ref.y},{b_ref.w}x{b_ref.h}) "
+                    f"T-SHIFT=({b_shift.x},{b_shift.y},{b_shift.w}x{b_shift.h}) expected dx=20 dy=10 100x30"
+                )
+            )
+            cases.append(("transform_translate_rect", ok, detail))
+
+        # 6. box-shadow card rect (180x48)
+        b_shadow = box_for("SHADOW-CARD")
+        if not b_shadow:
+            cases.append(("box_shadow_card_rect", False, "SHADOW-CARD box missing from layout tree"))
+        else:
+            ok = approx(b_shadow.w, 180.0) and approx(b_shadow.h, 48.0)
+            detail = (
+                ""
+                if ok
+                else f"SHADOW-CARD=({b_shadow.x},{b_shadow.y},{b_shadow.w}x{b_shadow.h}) expected 180x48"
+            )
+            cases.append(("box_shadow_card_rect", ok, detail))
+
+    # 7. Table header + multi-row text ordering
+    if text_res.returncode != 0:
+        cases.append(("table_rows_text_order", False, f"rc={text_res.returncode} err={text_res.stderr[:120]!r}"))
+    else:
+        txt = text_res.stdout
+        tokens = ["SpanHdr", "R1C1", "R1C2", "R2C1", "R2C2", "R3C1", "R3C2"]
+        indices = [txt.find(tok) for tok in tokens]
+        ok_t = all(idx != -1 for idx in indices) and indices == sorted(indices)
+        detail = "" if ok_t else f"indices={dict(zip(tokens, indices))}"
+        cases.append(("table_rows_text_order", ok_t, detail))
+
+    # 8. :nth-child(odd) / :nth-child(even) selector matching check
+    nth_html = (
+        "data:text/html,<style>"
+        "li:nth-child(odd) { display: none; }"
+        "li:nth-child(even) { display: block; }"
+        "</style><ul><li>ODD1</li><li>EVEN2</li><li>ODD3</li><li>EVEN4</li></ul>"
+    )
+    res_nth = run_lb(["--headless", "--dump-text", nth_html])
+    ok_nth = (
+        res_nth.returncode == 0
+        and "EVEN2" in res_nth.stdout
+        and "EVEN4" in res_nth.stdout
+        and "ODD1" not in res_nth.stdout
+        and "ODD3" not in res_nth.stdout
+    )
+    cases.append((
+        "nth_child_odd_even",
+        ok_nth,
+        "" if ok_nth else f"expected EVEN2/EVEN4 only, got={res_nth.stdout.strip()!r} rc={res_nth.returncode}",
+    ))
+
+    passed = sum(1 for _, ok, _ in cases if ok)
+    failed = [(name, detail) for name, ok, detail in cases if not ok]
+    return passed, len(cases), failed
+
+
+# ---------------------------------------------------------------------------
 # Phase 4 Suite — ES6 classes, Promises/async/await, RegExp, Map/Set/Error
 # ---------------------------------------------------------------------------
 
@@ -643,6 +794,116 @@ def test_phase4():
 
 
 # ---------------------------------------------------------------------------
+# Phase 4B Suite (Wave 2) — Generators, TypedArray, Proxy/Reflect, BigInt, Intl
+# ---------------------------------------------------------------------------
+
+PHASE4B_JS_VECTORS = [
+    # Generators (yield, yield*, [...g], for..of, next() protocol)
+    (
+        "gen_yield_for_of",
+        "function* count() { yield 10; yield 20; yield* [30, 40]; } let s = 0; for (const v of count()) { s += v; } s",
+        "100",
+    ),
+    (
+        "gen_yield_star_spread",
+        "function* g() { yield 1; yield* [2, 3]; yield 4; } [...g()].join(',')",
+        "1,2,3,4",
+    ),
+    (
+        "gen_next_protocol",
+        "function* g() { yield 'a'; yield 'b'; } const it = g(); const a = it.next(); const b = it.next(); const c = it.next(); a.value + ':' + a.done + '|' + b.value + ':' + b.done + '|' + c.done",
+        "a:false|b:false|true",
+    ),
+    # TypedArray / ArrayBuffer
+    (
+        "typed_uint8_arraybuffer",
+        "const buf = new ArrayBuffer(4); const u = new Uint8Array(buf); u[0] = 5; u[1] = 255; u[2] = 256; u[3] = 10; u[0] + ',' + u[1] + ',' + u[2] + ',' + u[3] + ':' + buf.byteLength",
+        "5,255,0,10:4",
+    ),
+    (
+        "typed_int32_array",
+        "const a = new Int32Array([10, -20, 30]); a[0] + a[1] + a[2] + ':' + a.byteLength",
+        "20:12",
+    ),
+    # Proxy + Reflect
+    (
+        "proxy_reflect_get",
+        "const t = { a: 3, b: 4 }; const p = new Proxy(t, { get(o, k, r) { return Reflect.get(o, k, r) * 10; } }); p.a + p.b",
+        "70",
+    ),
+    (
+        "proxy_reflect_set",
+        "const t = {}; const log = []; const p = new Proxy(t, { set(o, k, v, r) { log.push(k + '=' + v); return Reflect.set(o, k, v, r); } }); p.x = 42; t.x + ':' + log.join(',')",
+        "42:x=42",
+    ),
+    # BigInt arbitrary precision
+    (
+        "bigint_add_precision",
+        "String(123456789012345678901234567890n + 1n)",
+        "123456789012345678901234567891",
+    ),
+    (
+        "bigint_mul_sub",
+        "String((1000000000000000000n * 3n) - 1n)",
+        "2999999999999999999",
+    ),
+    # Intl.NumberFormat (decimal, currency, percent)
+    (
+        "intl_number_decimal",
+        'new Intl.NumberFormat("en-US").format(1234567.89)',
+        "1,234,567.89",
+    ),
+    (
+        "intl_number_currency",
+        'new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(1234.5)',
+        "$1,234.50",
+    ),
+    (
+        "intl_number_percent",
+        'new Intl.NumberFormat("en-US", { style: "percent" }).format(0.256)',
+        "26%",
+    ),
+    # Intl.Collator
+    (
+        "intl_collator_compare",
+        'const c = new Intl.Collator("en"); [c.compare("a", "b"), c.compare("b", "a"), c.compare("a", "a")].join(",")',
+        "-1,1,0",
+    ),
+]
+
+
+def test_phase4b():
+    passed = 0
+    failed = []
+    for name, expr, expected in PHASE4B_JS_VECTORS:
+        res = run_lb(["--headless", "--eval-js", expr])
+        got = res.stdout.strip()
+        if res.returncode == 0 and got == expected:
+            passed += 1
+        else:
+            failed.append((name, f"expected={expected!r} got={got!r} rc={res.returncode} err={res.stderr.strip()!r}"))
+
+    fx_res = run_lb(["--headless", "--dump-text", fixture_url("js_wave2_features.html")])
+    expected_out = (
+        "GEN:100:10,20,30,40"
+        "|U8:7,14,21,28:4"
+        "|PROXY:42:42:x=42"
+        "|BIG:123456789012345678901234567891"
+        "|INTL:$1,234.50"
+    )
+    total = len(PHASE4B_JS_VECTORS) + 1
+    if fx_res.returncode == 0 and expected_out in fx_res.stdout:
+        passed += 1
+    else:
+        failed.append((
+            "js_wave2_features_fixture",
+            f"missing={expected_out!r} rc={fx_res.returncode} out={fx_res.stdout[:240]!r}",
+        ))
+
+    return passed, total, failed
+
+
+# ---------------------------------------------------------------------------
 # Upstream Ladybird side-by-side comparison (--compare-ladybird)
 # ---------------------------------------------------------------------------
 
@@ -679,6 +940,8 @@ def compare_with_ladybird(js_vectors, verbose=False):
             ("html5_edge.html", fixture_url("html5_edge.html")),
             ("grid_calc_layers.html", fixture_url("grid_calc_layers.html")),
             ("js_es6_async_regex.html", fixture_url("js_es6_async_regex.html")),
+            ("floats_tables_nth.html", fixture_url("floats_tables_nth.html")),
+            ("js_wave2_features.html", fixture_url("js_wave2_features.html")),
         ]
         ok_count = 0
         for name, url in fx_checks:
@@ -712,7 +975,8 @@ def main():
     parser = argparse.ArgumentParser(description="Bloodbird lockstep parity runner")
     parser.add_argument("--baseline-only", action="store_true", help="Run Phase 1 baseline suites only")
     parser.add_argument("--phases-2-4", action="store_true", help="Run Phase 2-4 suites only")
-    parser.add_argument("--phase", action="append", choices=["baseline", "2", "3", "4"], help="Select specific phase(s)")
+    parser.add_argument("--wave2", action="store_true", help="Run Wave 2 suites (Phase 3B & 4B) only")
+    parser.add_argument("--phase", action="append", choices=["baseline", "2", "3", "4", "3b", "4b"], help="Select specific phase(s)")
     parser.add_argument("--upstream-html-count", type=int, default=55, help="Expanded Phase 2 upstream HTML fixture count (default: 55)")
     parser.add_argument("--compare-ladybird", action="store_true", help="Compare outputs side-by-side against upstream headless Ladybird")
     parser.add_argument("--verbose", action="store_true", help="Verbose comparison output")
@@ -728,8 +992,10 @@ def main():
         selected = {"baseline"}
     elif args.phases_2_4:
         selected = {"2", "3", "4"}
+    elif args.wave2:
+        selected = {"3b", "4b"}
     else:
-        selected = {"baseline", "2", "3", "4"}
+        selected = {"baseline", "2", "3", "4", "3b", "4b"}
 
     summary = []
     total_fail = 0
@@ -785,9 +1051,24 @@ def main():
         summary.append(("Phase 4 JS/Async", p4_ok, p4_tot))
         total_fail += len(p4_fail)
 
+    if "3b" in selected:
+        p3b_ok, p3b_tot, p3b_fail = test_phase3b()
+        print(f"[Phase 3B Wave2]     {p3b_ok}/{p3b_tot} passed")
+        print_failures(p3b_fail)
+        summary.append(("Phase 3B Wave2", p3b_ok, p3b_tot))
+        total_fail += len(p3b_fail)
+
+    if "4b" in selected:
+        js_vectors_for_cmp.extend(PHASE4B_JS_VECTORS)
+        p4b_ok, p4b_tot, p4b_fail = test_phase4b()
+        print(f"[Phase 4B Wave2]     {p4b_ok}/{p4b_tot} passed")
+        print_failures(p4b_fail)
+        summary.append(("Phase 4B Wave2", p4b_ok, p4b_tot))
+        total_fail += len(p4b_fail)
+
     if args.compare_ladybird:
         if not js_vectors_for_cmp:
-            js_vectors_for_cmp = list(PHASE4_JS_VECTORS)
+            js_vectors_for_cmp = list(PHASE4_JS_VECTORS) + list(PHASE4B_JS_VECTORS)
         compare_with_ladybird(js_vectors_for_cmp, verbose=args.verbose)
 
     if len(summary) > 1 or not args.baseline_only:

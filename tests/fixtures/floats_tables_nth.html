@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Wave 2 Floats, Tables, Nth-Child, Overflow, Transform, Shadow</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: sans-serif;
+      font-size: 16px;
+    }
+
+    .float-section {
+      width: 400px;
+    }
+    .float-left {
+      width: 120px;
+      height: 60px;
+      float: left;
+      background-color: #2563eb;
+      color: #ffffff;
+    }
+    .cleared {
+      clear: left;
+      height: 30px;
+      background-color: #0f766e;
+      color: #ffffff;
+    }
+
+    .data-table {
+      border-collapse: collapse;
+      width: 240px;
+    }
+    .data-table th,
+    .data-table td {
+      border: 1px solid #334155;
+      padding: 4px;
+      width: 120px;
+    }
+    .data-table thead th {
+      background-color: #1e293b;
+      color: #f8fafc;
+    }
+    .data-table tbody tr:nth-child(odd) {
+      background-color: #e2e8f0;
+      color: #0f172a;
+    }
+    .data-table tbody tr:nth-child(even) {
+      background-color: #cbd5e1;
+      color: #1e293b;
+    }
+
+    .clip-box {
+      width: 100px;
+      height: 40px;
+      overflow: hidden;
+      background-color: #7c3aed;
+      color: #ffffff;
+    }
+
+    .transform-wrap {
+      position: relative;
+      width: 220px;
+      height: 60px;
+    }
+    .trans-ref {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 100px;
+      height: 30px;
+      background-color: #64748b;
+      color: #ffffff;
+    }
+    .trans-box {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 100px;
+      height: 30px;
+      transform: translate(20px, 10px);
+      background-color: #ea580c;
+      color: #ffffff;
+    }
+
+    .shadow-card {
+      width: 180px;
+      height: 48px;
+      box-shadow: 4px 4px 6px rgba(0,0,0,0.4);
+      background-color: #f8fafc;
+      color: #0f172a;
+    }
+  </style>
+</head>
+<body>
+  <div id="float-section" class="float-section">
+    <div id="float-box" class="float-left">FLOAT-L</div>
+    <div id="cleared-box" class="cleared">CLEARED</div>
+  </div>
+
+  <table id="nth-table" class="data-table">
+    <thead>
+      <tr>
+        <th id="span-hdr" colspan="2">SpanHdr</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>R1C1</td>
+        <td>R1C2</td>
+      </tr>
+      <tr>
+        <td>R2C1</td>
+        <td>R2C2</td>
+      </tr>
+      <tr>
+        <td>R3C1</td>
+        <td>R3C2</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div id="clip-box" class="clip-box">CLIP-BOX</div>
+
+  <div id="transform-wrap" class="transform-wrap">
+    <div id="trans-ref" class="trans-ref">T-REF</div>
+    <div id="trans-box" class="trans-box">T-SHIFT</div>
+  </div>
+
+  <div id="shadow-card" class="shadow-card">SHADOW-CARD</div>
+</body>
+</html>

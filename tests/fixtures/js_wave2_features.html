@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Wave 2 JS Generators, TypedArrays, Proxy, Reflect, BigInt, Intl</title>
+</head>
+<body>
+  <h1>Wave 2 JS Conformance</h1>
+  <div id="out">pending</div>
+
+  <script>
+    // Generators with yield and yield*
+    function* count() {
+      yield 10;
+      yield 20;
+      yield* [30, 40];
+    }
+    let genSum = 0;
+    for (const v of count()) {
+      genSum += v;
+    }
+    const genArr = [...count()].join(",");
+
+    // TypedArray / ArrayBuffer
+    const buf = new ArrayBuffer(4);
+    const u8 = new Uint8Array(buf);
+    u8[0] = 7;
+    u8[1] = 14;
+    u8[2] = 21;
+    u8[3] = 28;
+    const u8Vals = [];
+    for (let i = 0; i < u8.length; i++) {
+      u8Vals.push(u8[i]);
+    }
+    const u8Out = u8Vals.join(",") + ":" + u8.byteLength;
+
+    // Proxy + Reflect (get/set traps)
+    const target = { x: 1 };
+    const trapLog = [];
+    const proxy = new Proxy(target, {
+      get(t, prop, receiver) {
+        return Reflect.get(t, prop, receiver);
+      },
+      set(t, prop, value, receiver) {
+        trapLog.push(String(prop) + "=" + value);
+        return Reflect.set(t, prop, value, receiver);
+      }
+    });
+    proxy.x = 42;
+    const proxyOut = proxy.x + ":" + target.x + ":" + trapLog.join(",");
+
+    // BigInt arbitrary precision
+    const bigOut = String(123456789012345678901234567890n + 1n);
+
+    // Intl.NumberFormat currency
+    const intlOut = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(1234.5);
+
+    const outEl = document.getElementById("out");
+    if (outEl) {
+      outEl.textContent = "GEN:" + genSum + ":" + genArr + "|U8:" + u8Out + "|PROXY:" + proxyOut + "|BIG:" + bigOut + "|INTL:" + intlOut;
+    }
+  </script>
+</body>
+</html>
