@@ -1,0 +1,26 @@
+/// Bloodbird — 1:1 Ladybird browser port in Blood (0.0.21).
+Workspace {
+    toolchain: "0.0.21"
+    members: [
+        "pkg/liburl",
+        "pkg/libhttp",
+        "pkg/libhtml",
+        "pkg/libcss",
+        "pkg/libjs",
+        "pkg/libgfx",
+        "pkg/libweb",
+        "vendor/ui_authority",
+        "vendor/ui_doc",
+        "vendor/ui_handoff",
+        "vendor/ui_render_plan",
+        "vendor/ui_tokens",
+        "vendor/ui",
+        "vendor/ui_app",
+        "apps/bloodbird",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

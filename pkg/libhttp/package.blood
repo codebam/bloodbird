@@ -1,0 +1,11 @@
+/// HTTP/HTTPS/file/data/about fetcher (port of Ladybird LibHTTP + RequestServer).
+Package {
+    name: "libhttp"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "liburl" },
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+}

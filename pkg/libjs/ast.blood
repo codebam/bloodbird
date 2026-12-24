@@ -1,0 +1,143 @@
+namespace libjs;
+
+// Arena-indexed AST nodes for expressions and statements.
+// Keeping children as u64 indices into Vm.ast_exprs / Vm.ast_stmts avoids
+// recursive struct/Box cycles and lets closures reference parsed bodies directly
+// across multiple Vm.eval calls.
+
+@derive(Copy, Eq)
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Pow,
+    StrictEq,
+    StrictNe,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Ushr,
+    In,
+    InstanceOf,
+}
+
+@derive(Copy, Eq)
+pub enum LogicOp {
+    And,
+    Or,
+    Nullish,
+}
+
+@derive(Copy, Eq)
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    ModAssign,
+}
+
+@derive(Copy, Eq)
+pub enum UnaryOp {
+    Not,
+    Neg,
+    Pos,
+    BitNot,
+    Typeof,
+    Void,
+    Delete,
+}
+
+@derive(Copy, Eq)
+pub enum VarKind {
+    Let,
+    Const,
+    Var,
+}
+
+pub struct ObjPropAst {
+    pub key: str,
+    pub key_expr: Option<u64>,
+    pub value: u64,
+    pub is_spread: bool,
+}
+
+@derive(Copy)
+pub struct ArrayElemAst {
+    pub expr: u64,
+    pub is_spread: bool,
+}
+
+pub struct FuncParamAst {
+    pub name: str,
+    pub default_expr: Option<u64>,
+}
+
+pub enum Expr {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(f64),
+    Str(str),
+    Ident(str),
+    This,
+    Array(Vec<ArrayElemAst>),
+    Object(Vec<ObjPropAst>),
+    Template { parts: Vec<str>, exprs: Vec<u64> },
+    Function { name: str, params: Vec<FuncParamAst>, rest_param: Option<str>, body: u64, is_arrow: bool },
+    Unary { op: UnaryOp, arg: u64 },
+    Update { op_inc: bool, prefix: bool, arg: u64 },
+    Binary { op: BinOp, left: u64, right: u64 },
+    Logical { op: LogicOp, left: u64, right: u64 },
+    Ternary { cond: u64, then_expr: u64, else_expr: u64 },
+    Assign { op: AssignOp, target: u64, value: u64 },
+    Member { obj: u64, prop: str, optional: bool },
+    Index { obj: u64, key: u64, optional: bool },
+    Call { callee: u64, args: Vec<ArrayElemAst>, optional: bool },
+    New { callee: u64, args: Vec<ArrayElemAst> },
+    Sequence(Vec<u64>),
+    Regex { pattern: str, flags: str },
+}
+
+pub struct VarDeclAst {
+    pub name: str,
+    pub pattern_names: Vec<str>,
+    pub pattern_kind: u8,
+    pub init: Option<u64>,
+}
+
+pub struct SwitchCaseAst {
+    pub test_expr: Option<u64>,
+    pub body: Vec<u64>,
+}
+
+pub enum Stmt {
+    Empty,
+    Expr(u64),
+    Block(Vec<u64>),
+    VarDecl { kind: VarKind, decls: Vec<VarDeclAst> },
+    FuncDecl { name: str, params: Vec<FuncParamAst>, rest_param: Option<str>, body: u64 },
+    If { cond: u64, then_s: u64, else_s: Option<u64> },
+    While { cond: u64, body: u64 },
+    DoWhile { body: u64, cond: u64 },
+    For { init: Option<u64>, cond: Option<u64>, update: Option<u64>, body: u64 },
+    ForOf { kind: VarKind, var_name: str, iterable: u64, body: u64 },
+    ForIn { kind: VarKind, var_name: str, obj: u64, body: u64 },
+    Switch { disc: u64, cases: Vec<SwitchCaseAst> },
+    Return(Option<u64>),
+    Break,
+    Continue,
+    Throw(u64),
+    Try { body: u64, catch_param: Option<str>, catch_body: Option<u64>, finally_body: Option<u64> },
+}

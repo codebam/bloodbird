@@ -1,0 +1,238 @@
+namespace libcss;
+
+// Unit tests for pkg/libcss: colors, specificity, parser, @media, shorthands, var(), cascade, inheritance.
+
+fn make_elem(id: u64, tag: str, attrs: Vec<libhtml.Attr>, parent: Option<u64>, children: Vec<u64>) -> libhtml.DomNode {
+    libhtml.DomNode {
+        id
+        kind: .Element
+        tag: tag.clone()
+        text: ""
+        attrs: attrs.clone()
+        parent
+        children: children.clone()
+    }
+}
+
+fn make_doc_node(id: u64, children: Vec<u64>) -> libhtml.DomNode {
+    libhtml.DomNode {
+        id
+        kind: .Document
+        tag: ""
+        text: ""
+        attrs: Vec.new()
+        parent: .None
+        children: children.clone()
+    }
+}
+
+fn attr(name: str, value: str) -> libhtml.Attr {
+    libhtml.Attr { name: name.clone(), value: value.clone() }
+}
+
+test "parse_color hex formats" {
+    let c3 = parse_color("#f0a")
+    assert c3 == .Some(Color.rgb(255u8, 0u8, 170u8))
+
+    let c4 = parse_color("#0f08")
+    assert c4 == .Some(Color.rgba(0u8, 255u8, 0u8, 136u8))
+
+    let c6 = parse_color("#1a2B3c")
+    assert c6 == .Some(Color.rgb(26u8, 43u8, 60u8))
+
+    let c8 = parse_color("#11223380")
+    assert c8 == .Some(Color.rgba(17u8, 34u8, 51u8, 128u8))
+
+    assert parse_color("#12") == .None
+    assert parse_color("#zzzzzz") == .None
+}
+
+test "parse_color rgb rgba hsl and named" {
+    assert parse_color("rgb(255, 128, 0)") == .Some(Color.rgb(255u8, 128u8, 0u8))
+    assert parse_color("rgba(0, 128, 255, 0.5)") == .Some(Color.rgba(0u8, 128u8, 255u8, 128u8))
+    assert parse_color("rgb(100% 0% 50%)") == .Some(Color.rgb(255u8, 0u8, 128u8))
+    assert parse_color("hsl(0, 100%, 50%)") == .Some(Color.rgb(255u8, 0u8, 0u8))
+    assert parse_color("hsl(120deg, 100%, 50%)") == .Some(Color.rgb(0u8, 255u8, 0u8))
+    assert parse_color("hsl(240, 100%, 50%)") == .Some(Color.rgb(0u8, 0u8, 255u8))
+    assert parse_color("transparent") == .Some(Color.transparent())
+    assert parse_color("RebeccaPurple") == .Some(Color.rgb(102u8, 51u8, 153u8))
+    assert parse_color("crimson") == .Some(Color.rgb(220u8, 20u8, 60u8))
+    assert parse_color("slategray") == .Some(Color.rgb(112u8, 128u8, 144u8))
+    assert parse_color("lightgrey") == .Some(Color.rgb(211u8, 211u8, 211u8))
+    assert parse_color("notacolor") == .None
+}
+
+test "specificity calculations" {
+    assert specificity("*") == (0u32, 0u32, 0u32)
+    assert specificity("div") == (0u32, 0u32, 1u32)
+    assert specificity("div.card") == (0u32, 1u32, 1u32)
+    assert specificity("div.card#main") == (1u32, 1u32, 1u32)
+    assert specificity("ul > li.active a[href]:hover") == (0u32, 3u32, 3u32)
+    assert specificity("#nav .item::before") == (1u32, 1u32, 1u32)
+    assert specificity("p:not(#x.y)") == (1u32, 1u32, 1u32)
+    assert specificity("p:where(#x.y)") == (0u32, 0u32, 1u32)
+    assert specificity("a + b") == (0u32, 0u32, 2u32)
+}
+
+test "parse_stylesheet strips comments and ignores unsupported at-rules" {
+    let css = "/* leading comment */ @import url('foo.css'); @font-face { font-family: X; } @keyframes spin { from { opacity: 0; } to { opacity: 1; } } body { /* inline */ color: red; background-color: #fff; } h1, h2 { font-weight: bold !important; }"
+    let sheet = parse_stylesheet(css)
+    assert sheet.rules.len() == 2u64
+    assert sheet.rules[0u64].selectors.len() == 1u64
+    assert sheet.rules[0u64].selectors[0u64] == "body"
+    assert sheet.rules[0u64].declarations.len() == 2u64
+    assert sheet.rules[1u64].selectors.len() == 2u64
+    assert sheet.rules[1u64].declarations[0u64].important == true
+}
+
+test "parse_stylesheet_for_viewport evaluates media queries" {
+    let css = "
+    .box { width: 100px; }
+    @media screen and (min-width: 800px) { .wide { display: flex; } }
+    @media screen and (max-width: 600px) { .narrow { display: none; } }
+    @media (prefers-color-scheme: dark) { body { color: white; } }
+    @media (prefers-color-scheme: light) { body { color: black; } }
+    @media print { .no-print { display: none; } }
+    "
+    let desktop_light = parse_stylesheet_for_viewport(css, 1024.0f64, 768.0f64, false)
+    assert desktop_light.rules.len() == 3u64
+    assert desktop_light.rules[1u64].selectors[0u64] == ".wide"
+    assert desktop_light.rules[2u64].declarations[0u64].value == "black"
+
+    let mobile_dark = parse_stylesheet_for_viewport(css, 375.0f64, 667.0f64, true)
+    assert mobile_dark.rules.len() == 3u64
+    assert mobile_dark.rules[1u64].selectors[0u64] == ".narrow"
+    assert mobile_dark.rules[2u64].declarations[0u64].value == "white"
+}
+
+test "cascade shorthands var inline important inheritance and units" {
+    // Build DOM:
+    // 0: Document -> [1]
+    // 1: html -> [2]
+    // 2: body -> [3, 4]
+    // 3: div#main.card style="color: green" -> [5]
+    // 4: p.note -> []
+    // 5: span.child -> []
+    let nodes: Vec<libhtml.DomNode> = Vec.new()
+    nodes.push(make_doc_node(0u64, [1u64]))
+    nodes.push(make_elem(1u64, "html", Vec.new(), .Some(0u64), [2u64]))
+    nodes.push(make_elem(2u64, "body", Vec.new(), .Some(1u64), [3u64, 4u64]))
+    nodes.push(make_elem(
+        3u64,
+        "div",
+        [attr("id", "main"), attr("class", "card box"), attr("data-role", "hero"), attr("style", "color: green; padding: 10px 20px;")],
+        .Some(2u64),
+        [5u64]
+    ))
+    nodes.push(make_elem(4u64, "p", [attr("class", "note")], .Some(2u64), Vec.new()))
+    nodes.push(make_elem(5u64, "span", [attr("class", "child")], .Some(3u64), Vec.new()))
+
+    let doc = libhtml.Document {
+        nodes: move nodes
+        root: 0u64
+        doctype: "html"
+        quirks_mode: false
+    }
+
+    let css = "
+    :root { --accent: #ff5500; --pad: 12px; font-size: 20px; }
+    div.card { margin: 0 auto; border: 2px solid var(--accent); background: #eeeeee; color: red; width: 50vw; }
+    #main { border-left: 4px solid blue; padding: 5px; }
+    div.card#main { background-color: var(--missing, #112233); }
+    [data-role=hero] { opacity: 0.5; }
+    div#main + p.note { color: purple !important; font-size: 1rem; }
+    p.note { color: orange; }
+    div#main > span.child { font-weight: bold; }
+    "
+    let sheet = parse_stylesheet_for_viewport(css, 1000.0f64, 500.0f64, false)
+    let sheets: Vec<libcss.Stylesheet> = Vec.new()
+    sheets.push(move sheet)
+    let styles = resolve_styles(doc, sheets, 1000.0f64, 500.0f64)
+
+    let .Some(s_div) = styles.get_view(3u64) else { assert false; return }
+    // Inline color: green beats author color: red
+    assert s_div.color == Color.rgb(0u8, 128u8, 0u8)
+    // Inline padding: 10px 20px beats #main padding: 5px
+    assert abs_f64(s_div.padding.top - 10.0f64) < 0.01f64
+    assert abs_f64(s_div.padding.right - 20.0f64) < 0.01f64
+    assert abs_f64(s_div.padding.bottom - 10.0f64) < 0.01f64
+    assert abs_f64(s_div.padding.left - 20.0f64) < 0.01f64
+    // margin: 0 auto
+    assert s_div.margin_left_auto == true
+    assert s_div.margin_right_auto == true
+    // border: 2px solid var(--accent) + border-left: 4px solid blue
+    assert abs_f64(s_div.border_width.top - 2.0f64) < 0.01f64
+    assert abs_f64(s_div.border_width.left - 4.0f64) < 0.01f64
+    assert s_div.border_color == Color.rgb(0u8, 0u8, 255u8)
+    // background fallback var(--missing, #112233)
+    assert s_div.background_color == Color.rgb(17u8, 34u8, 51u8)
+    // 50vw at 1000px = 500px
+    assert Length.eq(s_div.width, Length.px(500.0f64))
+    // [data-role=hero]
+    assert abs_f64(s_div.opacity - 0.5f64) < 0.01f64
+
+    let .Some(s_p) = styles.get_view(4u64) else { assert false; return }
+    // Adjacent sibling + !important beats later p.note
+    assert s_p.color == Color.rgb(128u8, 0u8, 128u8)
+    // 1rem resolves to root font-size (20px)
+    assert abs_f64(s_p.font_size - 20.0f64) < 0.01f64
+
+    let .Some(s_span) = styles.get_view(5u64) else { assert false; return }
+    // Child combinator >
+    assert s_span.font_weight == 700u16
+    // Inherits color from div#main (green)
+    assert s_span.color == Color.rgb(0u8, 128u8, 0u8)
+}
+
+test "default_ua_stylesheet rules" {
+    let ua = default_ua_stylesheet()
+    assert ua.rules.len() > 20u64
+}
+
+test "var chaining shorthands pseudos and important precedence" {
+    let nodes: Vec<libhtml.DomNode> = Vec.new()
+    nodes.push(make_doc_node(0u64, [1u64]))
+    nodes.push(make_elem(1u64, "html", Vec.new(), .Some(0u64), [2u64]))
+    nodes.push(make_elem(2u64, "body", Vec.new(), .Some(1u64), [3u64, 4u64]))
+    nodes.push(make_elem(3u64, "a", [attr("href", "https://example.com"), attr("style", "color: red")], .Some(2u64), Vec.new()))
+    nodes.push(make_elem(4u64, "div", [attr("class", "alpha beta"), attr("style", "background: #000000 !important")], .Some(2u64), Vec.new()))
+
+    let doc = libhtml.Document {
+        nodes: move nodes
+        root: 0u64
+        doctype: "html"
+        quirks_mode: false
+    }
+
+    let css = "
+    :root { --base: #ff5500; --alias: var(--base); font-size: 16px; }
+    a:first-child:link { border: 3px solid var(--alias); font: bold 20px/1.5 sans-serif; color: blue !important; }
+    a:hover { background-color: yellow; }
+    div[class~=beta]:last-child { flex: 1; background: #ffffff !important; height: 50vh; padding: 2em; }
+    "
+    let sheet = parse_stylesheet_for_viewport(css, 800.0f64, 600.0f64, false)
+    let sheets: Vec<libcss.Stylesheet> = Vec.new()
+    sheets.push(move sheet)
+    let styles = resolve_styles(doc, sheets, 800.0f64, 600.0f64)
+
+    let .Some(s_a) = styles.get_view(3u64) else { assert false; return }
+    assert abs_f64(s_a.border_width.top - 3.0f64) < 0.01f64
+    assert s_a.border_color == Color.rgb(255u8, 85u8, 0u8)
+    assert s_a.font_weight == 700u16
+    assert abs_f64(s_a.font_size - 20.0f64) < 0.01f64
+    assert abs_f64(s_a.line_height - 1.5f64) < 0.01f64
+    assert s_a.font_family == "sans-serif"
+    // Author !important beats inline normal
+    assert s_a.color == Color.rgb(0u8, 0u8, 255u8)
+    // :hover does not match
+    assert s_a.background_color == Color.transparent()
+
+    let .Some(s_d) = styles.get_view(4u64) else { assert false; return }
+    assert abs_f64(s_d.flex_grow - 1.0f64) < 0.01f64
+    // Inline !important beats author !important
+    assert s_d.background_color == Color.rgb(0u8, 0u8, 0u8)
+    // 50vh at 600px = 300px
+    assert Length.eq(s_d.height, Length.px(300.0f64))
+    // 2em at 16px = 32px
+    assert abs_f64(s_d.padding.top - 32.0f64) < 0.01f64
+}

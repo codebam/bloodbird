@@ -1,0 +1,7 @@
+upstream/
+.blood/
+result
+result-*
+target/
+build/
+*.png

@@ -1,0 +1,1099 @@
+namespace libjs;
+
+// Recursive-descent JavaScript parser producing arena-indexed AST nodes.
+
+pub struct Parser {
+    pub tokens: Vec<Token>,
+    pub pos: u64,
+    pub exprs: Vec<Expr>,
+    pub stmts: Vec<Stmt>,
+    pub err: Option<str>,
+}
+
+pub fn tokenize_all(src: str) -> (Vec<Token>, Option<str>) {
+    let lx = Lexer.new(src)
+    let toks = Vec.new()
+    while true {
+        let t = lx.next()
+        let is_eof = t.kind == .Eof
+        let is_err = t.kind == .Error
+        toks.push(move t)
+        if is_eof || is_err {
+            break
+        }
+    }
+    (move toks, move lx.err)
+}
+
+pub fn Parser.new(move tokens: Vec<Token>, move exprs: Vec<Expr>, move stmts: Vec<Stmt>) -> Parser {
+    Parser {
+        tokens: move tokens,
+        pos: 0u64,
+        exprs: move exprs,
+        stmts: move stmts,
+        err: .None,
+    }
+}
+
+fn p_add_expr(mut p: Parser, move e: Expr) -> u64 {
+    let id = p.exprs.len()
+    p.exprs.push(move e)
+    id
+}
+
+fn p_add_stmt(mut p: Parser, move s: Stmt) -> u64 {
+    let id = p.stmts.len()
+    p.stmts.push(move s)
+    id
+}
+
+fn p_peek_kind(p: Parser) -> TokenKind {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos].kind
+    } else {
+        .Eof
+    }
+}
+
+fn p_peek_line_before(p: Parser) -> bool {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos].line_before
+    } else {
+        true
+    }
+}
+
+fn p_peek_text(p: Parser) -> str {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos].text.clone()
+    } else {
+        ""
+    }
+}
+
+fn p_advance(mut p: Parser) -> Token {
+    if p.pos < p.tokens.len() {
+        let t = p.tokens[p.pos].clone()
+        p.pos = p.pos + 1u64
+        t
+    } else {
+        Token { kind: .Eof, text: "", flags: "", num_val: 0.0f64, line_before: true, pos: 0u64 }
+    }
+}
+
+fn p_match(mut p: Parser, k: TokenKind) -> bool {
+    if p_peek_kind(p) == k {
+        p.pos = p.pos + 1u64
+        true
+    } else {
+        false
+    }
+}
+
+priv fn p_fail(mut p: Parser, msg: str) {
+    if p.err is .None {
+        p.err = .Some(msg.clone())
+    }
+}
+
+fn p_expect(mut p: Parser, k: TokenKind, msg: str) {
+    if p_peek_kind(p) == k {
+        p.pos = p.pos + 1u64
+    } else {
+        p_fail(mut p, msg)
+    }
+}
+
+fn p_consume_semi(mut p: Parser) {
+    if p_peek_kind(p) == .Semi {
+        p.pos = p.pos + 1u64
+    }
+}
+
+fn p_can_auto_semi(p: Parser) -> bool {
+    let k = p_peek_kind(p)
+    k == .Semi || k == .RBrace || k == .Eof || p_peek_line_before(p)
+}
+
+pub fn parse_program(mut p: Parser) -> Vec<u64> {
+    let body = Vec.new()
+    while p_peek_kind(p) != .Eof && p.err is .None {
+        if p_peek_kind(p) == .Semi {
+            p.pos = p.pos + 1u64
+            continue
+        }
+        let s = parse_stmt(mut p)
+        body.push(s)
+    }
+    body
+}
+
+fn parse_block(mut p: Parser) -> u64 {
+    p_expect(mut p, .LBrace, "Expected '{'")
+    let stmts = Vec.new()
+    while p_peek_kind(p) != .RBrace && p_peek_kind(p) != .Eof && p.err is .None {
+        if p_peek_kind(p) == .Semi {
+            p.pos = p.pos + 1u64
+            continue
+        }
+        let s = parse_stmt(mut p)
+        stmts.push(s)
+    }
+    p_expect(mut p, .RBrace, "Expected '}'")
+    p_add_stmt(mut p, .Block(move stmts))
+}
+
+fn parse_func_params(mut p: Parser) -> (Vec<FuncParamAst>, Option<str>) {
+    p_expect(mut p, .LParen, "Expected '('")
+    let params = Vec.new()
+    let rest: Option<str> = .None
+    while p_peek_kind(p) != .RParen && p_peek_kind(p) != .Eof && p.err is .None {
+        if p_match(mut p, .Ellipsis) {
+            let name = p_peek_text(p)
+            p_expect(mut p, .Ident, "Expected rest parameter name")
+            rest = .Some(move name)
+            let _ = p_match(mut p, .Comma)
+            break
+        }
+        let name = p_peek_text(p)
+        p_expect(mut p, .Ident, "Expected parameter name")
+        let def_e: Option<u64> = .None
+        if p_match(mut p, .Assign) {
+            def_e = .Some(parse_assign(mut p))
+        }
+        params.push(FuncParamAst { name: move name, default_expr: def_e })
+        if !p_match(mut p, .Comma) {
+            break
+        }
+    }
+    p_expect(mut p, .RParen, "Expected ')'")
+    (move params, move rest)
+}
+
+fn parse_var_decl_stmt(mut p: Parser, kind: VarKind, allow_in: bool) -> u64 {
+    let decls = Vec.new()
+    while p.err is .None {
+        let pk = p_peek_kind(p)
+        let name = ""
+        let pat_names = Vec.new()
+        let pat_kind = 0u8
+        if pk == .LBracket {
+            // Array destructuring: let [a, b] = expr
+            pat_kind = 1u8
+            p.pos = p.pos + 1u64
+            while p_peek_kind(p) != .RBracket && p_peek_kind(p) != .Eof {
+                if p_peek_kind(p) == .Comma {
+                    pat_names.push("")
+                    p.pos = p.pos + 1u64
+                    continue
+                }
+                if p_peek_kind(p) == .Ident {
+                    pat_names.push(p_peek_text(p))
+                    p.pos = p.pos + 1u64
+                } else {
+                    p_fail(mut p, "Expected identifier in array destructuring")
+                    break
+                }
+                if !p_match(mut p, .Comma) {
+                    break
+                }
+            }
+            p_expect(mut p, .RBracket, "Expected ']'")
+        } else if pk == .LBrace {
+            // Object destructuring: let { a, b } = expr
+            pat_kind = 2u8
+            p.pos = p.pos + 1u64
+            while p_peek_kind(p) != .RBrace && p_peek_kind(p) != .Eof {
+                if p_peek_kind(p) == .Ident {
+                    pat_names.push(p_peek_text(p))
+                    p.pos = p.pos + 1u64
+                    // Ignore optional rename for simple binding: let { a: b }
+                    if p_match(mut p, .Colon) {
+                        if p_peek_kind(p) == .Ident {
+                            p.pos = p.pos + 1u64
+                        }
+                    }
+                } else {
+                    p_fail(mut p, "Expected identifier in object destructuring")
+                    break
+                }
+                if !p_match(mut p, .Comma) {
+                    break
+                }
+            }
+            p_expect(mut p, .RBrace, "Expected '}'")
+        } else {
+            name = p_peek_text(p)
+            p_expect(mut p, .Ident, "Expected variable name")
+        }
+        let init: Option<u64> = .None
+        if p_match(mut p, .Assign) {
+            init = .Some(parse_assign_in(mut p, allow_in))
+        }
+        decls.push(VarDeclAst {
+            name: move name,
+            pattern_names: move pat_names,
+            pattern_kind: pat_kind,
+            init: init,
+        })
+        if !p_match(mut p, .Comma) {
+            break
+        }
+    }
+    p_add_stmt(mut p, .VarDecl { kind: kind, decls: move decls })
+}
+
+fn parse_stmt(mut p: Parser) -> u64 {
+    let k = p_peek_kind(p)
+    if k == .Semi {
+        p.pos = p.pos + 1u64
+        return p_add_stmt(mut p, .Empty)
+    }
+    if k == .LBrace {
+        return parse_block(mut p)
+    }
+    if k == .KwLet {
+        p.pos = p.pos + 1u64
+        let s = parse_var_decl_stmt(mut p, .Let, true)
+        p_consume_semi(mut p)
+        return s
+    }
+    if k == .KwConst {
+        p.pos = p.pos + 1u64
+        let s = parse_var_decl_stmt(mut p, .Const, true)
+        p_consume_semi(mut p)
+        return s
+    }
+    if k == .KwVar {
+        p.pos = p.pos + 1u64
+        let s = parse_var_decl_stmt(mut p, .Var, true)
+        p_consume_semi(mut p)
+        return s
+    }
+    if k == .KwFunction {
+        p.pos = p.pos + 1u64
+        let name = p_peek_text(p)
+        p_expect(mut p, .Ident, "Expected function name")
+        let (params, rest) = parse_func_params(mut p)
+        let body = parse_block(mut p)
+        return p_add_stmt(mut p, .FuncDecl { name: move name, params: move params, rest_param: move rest, body: body })
+    }
+    if k == .KwIf {
+        p.pos = p.pos + 1u64
+        p_expect(mut p, .LParen, "Expected '(' after if")
+        let cond = parse_expr(mut p)
+        p_expect(mut p, .RParen, "Expected ')' after if condition")
+        let then_s = parse_stmt(mut p)
+        let else_s: Option<u64> = .None
+        if p_match(mut p, .KwElse) {
+            else_s = .Some(parse_stmt(mut p))
+        }
+        return p_add_stmt(mut p, .If { cond: cond, then_s: then_s, else_s: else_s })
+    }
+    if k == .KwWhile {
+        p.pos = p.pos + 1u64
+        p_expect(mut p, .LParen, "Expected '(' after while")
+        let cond = parse_expr(mut p)
+        p_expect(mut p, .RParen, "Expected ')' after while condition")
+        let body = parse_stmt(mut p)
+        return p_add_stmt(mut p, .While { cond: cond, body: body })
+    }
+    if k == .KwDo {
+        p.pos = p.pos + 1u64
+        let body = parse_stmt(mut p)
+        p_expect(mut p, .KwWhile, "Expected 'while' after do body")
+        p_expect(mut p, .LParen, "Expected '(' after while")
+        let cond = parse_expr(mut p)
+        p_expect(mut p, .RParen, "Expected ')' after while condition")
+        p_consume_semi(mut p)
+        return p_add_stmt(mut p, .DoWhile { body: body, cond: cond })
+    }
+    if k == .KwFor {
+        return parse_for_stmt(mut p)
+    }
+    if k == .KwSwitch {
+        return parse_switch_stmt(mut p)
+    }
+    if k == .KwReturn {
+        p.pos = p.pos + 1u64
+        if p_can_auto_semi(p) {
+            p_consume_semi(mut p)
+            return p_add_stmt(mut p, .Return(.None))
+        }
+        let val = parse_expr(mut p)
+        p_consume_semi(mut p)
+        return p_add_stmt(mut p, .Return(.Some(val)))
+    }
+    if k == .KwBreak {
+        p.pos = p.pos + 1u64
+        p_consume_semi(mut p)
+        return p_add_stmt(mut p, .Break)
+    }
+    if k == .KwContinue {
+        p.pos = p.pos + 1u64
+        p_consume_semi(mut p)
+        return p_add_stmt(mut p, .Continue)
+    }
+    if k == .KwThrow {
+        p.pos = p.pos + 1u64
+        let val = parse_expr(mut p)
+        p_consume_semi(mut p)
+        return p_add_stmt(mut p, .Throw(val))
+    }
+    if k == .KwTry {
+        p.pos = p.pos + 1u64
+        let body = parse_block(mut p)
+        let catch_param: Option<str> = .None
+        let catch_body: Option<u64> = .None
+        let finally_body: Option<u64> = .None
+        if p_match(mut p, .KwCatch) {
+            if p_match(mut p, .LParen) {
+                let name = p_peek_text(p)
+                p_expect(mut p, .Ident, "Expected catch binding")
+                catch_param = .Some(move name)
+                p_expect(mut p, .RParen, "Expected ')' after catch binding")
+            }
+            catch_body = .Some(parse_block(mut p))
+        }
+        if p_match(mut p, .KwFinally) {
+            finally_body = .Some(parse_block(mut p))
+        }
+        return p_add_stmt(mut p, .Try { body: body, catch_param: move catch_param, catch_body: catch_body, finally_body: finally_body })
+    }
+    let e = parse_expr(mut p)
+    p_consume_semi(mut p)
+    p_add_stmt(mut p, .Expr(e))
+}
+
+fn parse_for_stmt(mut p: Parser) -> u64 {
+    p.pos = p.pos + 1u64
+    p_expect(mut p, .LParen, "Expected '(' after for")
+    let k = p_peek_kind(p)
+    if k == .KwLet || k == .KwConst || k == .KwVar {
+        let vk = if k == .KwLet { VarKind.Let } else if k == .KwConst { VarKind.Const } else { VarKind.Var }
+        let save = p.pos
+        p.pos = p.pos + 1u64
+        if p_peek_kind(p) == .Ident {
+            let vname = p_peek_text(p)
+            p.pos = p.pos + 1u64
+            if p_match(mut p, .KwOf) {
+                let iter_e = parse_expr(mut p)
+                p_expect(mut p, .RParen, "Expected ')'")
+                let body = parse_stmt(mut p)
+                return p_add_stmt(mut p, .ForOf { kind: vk, var_name: move vname, iterable: iter_e, body: body })
+            }
+            if p_match(mut p, .KwIn) {
+                let obj_e = parse_expr(mut p)
+                p_expect(mut p, .RParen, "Expected ')'")
+                let body = parse_stmt(mut p)
+                return p_add_stmt(mut p, .ForIn { kind: vk, var_name: move vname, obj: obj_e, body: body })
+            }
+        }
+        p.pos = save + 1u64
+        let init_s = parse_var_decl_stmt(mut p, vk, false)
+        p_expect(mut p, .Semi, "Expected ';' in for loop")
+        let cond_e: Option<u64> = .None
+        if p_peek_kind(p) != .Semi {
+            cond_e = .Some(parse_expr(mut p))
+        }
+        p_expect(mut p, .Semi, "Expected ';' in for loop")
+        let upd_e: Option<u64> = .None
+        if p_peek_kind(p) != .RParen {
+            upd_e = .Some(parse_expr(mut p))
+        }
+        p_expect(mut p, .RParen, "Expected ')'")
+        let body = parse_stmt(mut p)
+        return p_add_stmt(mut p, .For { init: .Some(init_s), cond: cond_e, update: upd_e, body: body })
+    }
+    let init_opt: Option<u64> = .None
+    if p_peek_kind(p) != .Semi {
+        let init_e = parse_expr(mut p)
+        init_opt = .Some(p_add_stmt(mut p, .Expr(init_e)))
+    }
+    p_expect(mut p, .Semi, "Expected ';' in for loop")
+    let cond_e: Option<u64> = .None
+    if p_peek_kind(p) != .Semi {
+        cond_e = .Some(parse_expr(mut p))
+    }
+    p_expect(mut p, .Semi, "Expected ';' in for loop")
+    let upd_e: Option<u64> = .None
+    if p_peek_kind(p) != .RParen {
+        upd_e = .Some(parse_expr(mut p))
+    }
+    p_expect(mut p, .RParen, "Expected ')'")
+    let body = parse_stmt(mut p)
+    p_add_stmt(mut p, .For { init: init_opt, cond: cond_e, update: upd_e, body: body })
+}
+
+fn parse_switch_stmt(mut p: Parser) -> u64 {
+    p.pos = p.pos + 1u64
+    p_expect(mut p, .LParen, "Expected '(' after switch")
+    let disc = parse_expr(mut p)
+    p_expect(mut p, .RParen, "Expected ')' after switch expression")
+    p_expect(mut p, .LBrace, "Expected '{' in switch")
+    let cases = Vec.new()
+    while p_peek_kind(p) != .RBrace && p_peek_kind(p) != .Eof && p.err is .None {
+        let test_e: Option<u64> = .None
+        if p_match(mut p, .KwCase) {
+            test_e = .Some(parse_expr(mut p))
+            p_expect(mut p, .Colon, "Expected ':' after case")
+        } else if p_match(mut p, .KwDefault) {
+            p_expect(mut p, .Colon, "Expected ':' after default")
+        } else {
+            p_fail(mut p, "Expected 'case' or 'default' in switch")
+            break
+        }
+        let body = Vec.new()
+        while p_peek_kind(p) != .KwCase && p_peek_kind(p) != .KwDefault && p_peek_kind(p) != .RBrace && p_peek_kind(p) != .Eof && p.err is .None {
+            if p_peek_kind(p) == .Semi {
+                p.pos = p.pos + 1u64
+                continue
+            }
+            body.push(parse_stmt(mut p))
+        }
+        cases.push(SwitchCaseAst { test_expr: test_e, body: move body })
+    }
+    p_expect(mut p, .RBrace, "Expected '}' after switch")
+    p_add_stmt(mut p, .Switch { disc: disc, cases: move cases })
+}
+
+fn parse_expr(mut p: Parser) -> u64 {
+    let first = parse_assign(mut p)
+    if p_peek_kind(p) != .Comma {
+        return first
+    }
+    let items = Vec.new()
+    items.push(first)
+    while p_match(mut p, .Comma) {
+        items.push(parse_assign(mut p))
+    }
+    p_add_expr(mut p, .Sequence(move items))
+}
+
+fn parse_assign(mut p: Parser) -> u64 {
+    parse_assign_in(mut p, true)
+}
+
+fn try_parse_arrow(mut p: Parser) -> Option<u64> {
+    let save = p.pos
+    let save_err = p.err.clone()
+    let k = p_peek_kind(p)
+    if k == .Ident {
+        let name = p_peek_text(p)
+        p.pos = p.pos + 1u64
+        if p_peek_kind(p) == .Arrow && !p_peek_line_before(p) {
+            p.pos = p.pos + 1u64
+            let params = Vec.new()
+            params.push(FuncParamAst { name: move name, default_expr: .None })
+            let body = parse_arrow_body(mut p)
+            return .Some(p_add_expr(mut p, .Function { name: "", params: move params, rest_param: .None, body: body, is_arrow: true }))
+        }
+        p.pos = save
+        p.err = move save_err
+        return .None
+    }
+    if k == .LParen {
+        // Scan ahead to matching ')' and check for '=>'
+        let depth = 0i64
+        let i = p.pos
+        let matched = false
+        while i < p.tokens.len() {
+            let tk = p.tokens[i].kind
+            if tk == .LParen {
+                depth = depth + 1i64
+            } else if tk == .RParen {
+                depth = depth - 1i64
+                if depth == 0i64 {
+                    if i + 1u64 < p.tokens.len() && p.tokens[i + 1u64].kind == .Arrow && !p.tokens[i + 1u64].line_before {
+                        matched = true
+                    }
+                    break
+                }
+            }
+            i = i + 1u64
+        }
+        if !matched {
+            return .None
+        }
+        let (params, rest) = parse_func_params(mut p)
+        if p.err is .Some(_) {
+            p.pos = save
+            p.err = move save_err
+            return .None
+        }
+        p_expect(mut p, .Arrow, "Expected '=>'")
+        let body = parse_arrow_body(mut p)
+        return .Some(p_add_expr(mut p, .Function { name: "", params: move params, rest_param: move rest, body: body, is_arrow: true }))
+    }
+    .None
+}
+
+fn parse_arrow_body(mut p: Parser) -> u64 {
+    if p_peek_kind(p) == .LBrace {
+        return parse_block(mut p)
+    }
+    let expr = parse_assign(mut p)
+    let ret = p_add_stmt(mut p, .Return(.Some(expr)))
+    let stmts = Vec.new()
+    stmts.push(ret)
+    p_add_stmt(mut p, .Block(move stmts))
+}
+
+fn parse_assign_in(mut p: Parser, allow_in: bool) -> u64 {
+    let arrow_opt = try_parse_arrow(mut p)
+    if arrow_opt is .Some(aid) {
+        return aid
+    }
+    let left = parse_ternary_in(mut p, allow_in)
+    let k = p_peek_kind(p)
+    let op_opt: Option<AssignOp> = match k {
+        .Assign => .Some(.Assign),
+        .PlusAssign => .Some(.AddAssign),
+        .MinusAssign => .Some(.SubAssign),
+        .StarAssign => .Some(.MulAssign),
+        .SlashAssign => .Some(.DivAssign),
+        .PercentAssign => .Some(.ModAssign),
+        _ => .None,
+    }
+    if op_opt is .Some(op) {
+        p.pos = p.pos + 1u64
+        let right = parse_assign_in(mut p, allow_in)
+        return p_add_expr(mut p, .Assign { op: op, target: left, value: right })
+    }
+    left
+}
+
+fn parse_ternary_in(mut p: Parser, allow_in: bool) -> u64 {
+    let cond = parse_nullish_in(mut p, allow_in)
+    if p_match(mut p, .Question) {
+        let then_e = parse_assign_in(mut p, true)
+        p_expect(mut p, .Colon, "Expected ':' in ternary expression")
+        let else_e = parse_assign_in(mut p, allow_in)
+        return p_add_expr(mut p, .Ternary { cond: cond, then_expr: then_e, else_expr: else_e })
+    }
+    cond
+}
+
+fn parse_nullish_in(mut p: Parser, allow_in: bool) -> u64 {
+    let left = parse_or_in(mut p, allow_in)
+    while p_match(mut p, .QuestionQuestion) {
+        let right = parse_or_in(mut p, allow_in)
+        left = p_add_expr(mut p, .Logical { op: .Nullish, left: left, right: right })
+    }
+    left
+}
+
+fn parse_or_in(mut p: Parser, allow_in: bool) -> u64 {
+    let left = parse_and_in(mut p, allow_in)
+    while p_match(mut p, .PipePipe) {
+        let right = parse_and_in(mut p, allow_in)
+        left = p_add_expr(mut p, .Logical { op: .Or, left: left, right: right })
+    }
+    left
+}
+
+fn parse_and_in(mut p: Parser, allow_in: bool) -> u64 {
+    let left = parse_bitor_in(mut p, allow_in)
+    while p_match(mut p, .AmpAmp) {
+        let right = parse_bitor_in(mut p, allow_in)
+        left = p_add_expr(mut p, .Logical { op: .And, left: left, right: right })
+    }
+    left
+}
+
+fn parse_bitor_in(mut p: Parser, allow_in: bool) -> u64 {
+    let left = parse_bitxor_in(mut p, allow_in)
+    while p_match(mut p, .Pipe) {
+        let right = parse_bitxor_in(mut p, allow_in)
+        left = p_add_expr(mut p, .Binary { op: .BitOr, left: left, right: right })
+    }
+    left
+}
+
+fn parse_bitxor_in(mut p: Parser, allow_in: bool) -> u64 {
+    let left = parse_bitand_in(mut p, allow_in)
+    while p_match(mut p, .Caret) {
+        let right = parse_bitand_in(mut p, allow_in)
+        left = p_add_expr(mut p, .Binary { op: .BitXor, left: left, right: right })
+    }
+    left
+}
+
+fn parse_bitand_in(mut p: Parser, allow_in: bool) -> u64 {
+    let left = parse_equality_in(mut p, allow_in)
+    while p_match(mut p, .Amp) {
+        let right = parse_equality_in(mut p, allow_in)
+        left = p_add_expr(mut p, .Binary { op: .BitAnd, left: left, right: right })
+    }
+    left
+}
+
+fn parse_equality_in(mut p: Parser, allow_in: bool) -> u64 {
+    let left = parse_relational_in(mut p, allow_in)
+    while true {
+        let k = p_peek_kind(p)
+        let op_opt: Option<BinOp> = match k {
+            .StrictEq => .Some(.StrictEq),
+            .StrictNe => .Some(.StrictNe),
+            .Eq => .Some(.Eq),
+            .Ne => .Some(.Ne),
+            _ => .None,
+        }
+        if op_opt is .Some(op) {
+            p.pos = p.pos + 1u64
+            let right = parse_relational_in(mut p, allow_in)
+            left = p_add_expr(mut p, .Binary { op: op, left: left, right: right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+fn parse_relational_in(mut p: Parser, allow_in: bool) -> u64 {
+    let left = parse_shift(mut p)
+    while true {
+        let k = p_peek_kind(p)
+        let op_opt: Option<BinOp> = match k {
+            .Lt => .Some(.Lt),
+            .Le => .Some(.Le),
+            .Gt => .Some(.Gt),
+            .Ge => .Some(.Ge),
+            .KwInstanceof => .Some(.InstanceOf),
+            .KwIn => if allow_in { .Some(.In) } else { .None },
+            _ => .None,
+        }
+        if op_opt is .Some(op) {
+            p.pos = p.pos + 1u64
+            let right = parse_shift(mut p)
+            left = p_add_expr(mut p, .Binary { op: op, left: left, right: right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+fn parse_shift(mut p: Parser) -> u64 {
+    let left = parse_additive(mut p)
+    while true {
+        let k = p_peek_kind(p)
+        let op_opt: Option<BinOp> = match k {
+            .Shl => .Some(.Shl),
+            .Shr => .Some(.Shr),
+            .Ushr => .Some(.Ushr),
+            _ => .None,
+        }
+        if op_opt is .Some(op) {
+            p.pos = p.pos + 1u64
+            let right = parse_additive(mut p)
+            left = p_add_expr(mut p, .Binary { op: op, left: left, right: right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+fn parse_additive(mut p: Parser) -> u64 {
+    let left = parse_multiplicative(mut p)
+    while true {
+        let k = p_peek_kind(p)
+        if k == .Plus {
+            p.pos = p.pos + 1u64
+            let right = parse_multiplicative(mut p)
+            left = p_add_expr(mut p, .Binary { op: .Add, left: left, right: right })
+        } else if k == .Minus {
+            p.pos = p.pos + 1u64
+            let right = parse_multiplicative(mut p)
+            left = p_add_expr(mut p, .Binary { op: .Sub, left: left, right: right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+fn parse_multiplicative(mut p: Parser) -> u64 {
+    let left = parse_exponent(mut p)
+    while true {
+        let k = p_peek_kind(p)
+        if k == .Star {
+            p.pos = p.pos + 1u64
+            let right = parse_exponent(mut p)
+            left = p_add_expr(mut p, .Binary { op: .Mul, left: left, right: right })
+        } else if k == .Slash {
+            p.pos = p.pos + 1u64
+            let right = parse_exponent(mut p)
+            left = p_add_expr(mut p, .Binary { op: .Div, left: left, right: right })
+        } else if k == .Percent {
+            p.pos = p.pos + 1u64
+            let right = parse_exponent(mut p)
+            left = p_add_expr(mut p, .Binary { op: .Mod, left: left, right: right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+fn parse_exponent(mut p: Parser) -> u64 {
+    let left = parse_unary(mut p)
+    if p_match(mut p, .StarStar) {
+        let right = parse_exponent(mut p)
+        return p_add_expr(mut p, .Binary { op: .Pow, left: left, right: right })
+    }
+    left
+}
+
+fn parse_unary(mut p: Parser) -> u64 {
+    let k = p_peek_kind(p)
+    if k == .Bang {
+        p.pos = p.pos + 1u64
+        let arg = parse_unary(mut p)
+        return p_add_expr(mut p, .Unary { op: .Not, arg: arg })
+    }
+    if k == .Minus {
+        p.pos = p.pos + 1u64
+        let arg = parse_unary(mut p)
+        return p_add_expr(mut p, .Unary { op: .Neg, arg: arg })
+    }
+    if k == .Plus {
+        p.pos = p.pos + 1u64
+        let arg = parse_unary(mut p)
+        return p_add_expr(mut p, .Unary { op: .Pos, arg: arg })
+    }
+    if k == .Tilde {
+        p.pos = p.pos + 1u64
+        let arg = parse_unary(mut p)
+        return p_add_expr(mut p, .Unary { op: .BitNot, arg: arg })
+    }
+    if k == .KwTypeof {
+        p.pos = p.pos + 1u64
+        let arg = parse_unary(mut p)
+        return p_add_expr(mut p, .Unary { op: .Typeof, arg: arg })
+    }
+    if k == .KwVoid {
+        p.pos = p.pos + 1u64
+        let arg = parse_unary(mut p)
+        return p_add_expr(mut p, .Unary { op: .Void, arg: arg })
+    }
+    if k == .KwDelete {
+        p.pos = p.pos + 1u64
+        let arg = parse_unary(mut p)
+        return p_add_expr(mut p, .Unary { op: .Delete, arg: arg })
+    }
+    if k == .PlusPlus {
+        p.pos = p.pos + 1u64
+        let arg = parse_unary(mut p)
+        return p_add_expr(mut p, .Update { op_inc: true, prefix: true, arg: arg })
+    }
+    if k == .MinusMinus {
+        p.pos = p.pos + 1u64
+        let arg = parse_unary(mut p)
+        return p_add_expr(mut p, .Update { op_inc: false, prefix: true, arg: arg })
+    }
+    parse_postfix(mut p)
+}
+
+fn parse_arg_list(mut p: Parser) -> Vec<ArrayElemAst> {
+    p_expect(mut p, .LParen, "Expected '('")
+    let args = Vec.new()
+    while p_peek_kind(p) != .RParen && p_peek_kind(p) != .Eof && p.err is .None {
+        let is_sp = p_match(mut p, .Ellipsis)
+        let e = parse_assign(mut p)
+        args.push(ArrayElemAst { expr: e, is_spread: is_sp })
+        if !p_match(mut p, .Comma) {
+            break
+        }
+    }
+    p_expect(mut p, .RParen, "Expected ')'")
+    args
+}
+
+fn parse_postfix(mut p: Parser) -> u64 {
+    let expr = parse_call_member(mut p)
+    if !p_peek_line_before(p) {
+        if p_match(mut p, .PlusPlus) {
+            return p_add_expr(mut p, .Update { op_inc: true, prefix: false, arg: expr })
+        }
+        if p_match(mut p, .MinusMinus) {
+            return p_add_expr(mut p, .Update { op_inc: false, prefix: false, arg: expr })
+        }
+    }
+    expr
+}
+
+fn parse_call_member(mut p: Parser) -> u64 {
+    let expr = if p_peek_kind(p) == .KwNew {
+        p.pos = p.pos + 1u64
+        let callee = parse_member_only(mut p)
+        let args = if p_peek_kind(p) == .LParen {
+            parse_arg_list(mut p)
+        } else {
+            Vec.new()
+        }
+        p_add_expr(mut p, .New { callee: callee, args: move args })
+    } else {
+        parse_primary(mut p)
+    }
+    while p.err is .None {
+        let k = p_peek_kind(p)
+        if k == .Dot {
+            p.pos = p.pos + 1u64
+            let prop = p_advance(mut p).text
+            expr = p_add_expr(mut p, .Member { obj: expr, prop: move prop, optional: false })
+        } else if k == .QuestionDot {
+            p.pos = p.pos + 1u64
+            if p_peek_kind(p) == .LBracket {
+                p.pos = p.pos + 1u64
+                let key = parse_expr(mut p)
+                p_expect(mut p, .RBracket, "Expected ']'")
+                expr = p_add_expr(mut p, .Index { obj: expr, key: key, optional: true })
+            } else if p_peek_kind(p) == .LParen {
+                let args = parse_arg_list(mut p)
+                expr = p_add_expr(mut p, .Call { callee: expr, args: move args, optional: true })
+            } else {
+                let prop = p_advance(mut p).text
+                expr = p_add_expr(mut p, .Member { obj: expr, prop: move prop, optional: true })
+            }
+        } else if k == .LBracket {
+            p.pos = p.pos + 1u64
+            let key = parse_expr(mut p)
+            p_expect(mut p, .RBracket, "Expected ']'")
+            expr = p_add_expr(mut p, .Index { obj: expr, key: key, optional: false })
+        } else if k == .LParen {
+            let args = parse_arg_list(mut p)
+            expr = p_add_expr(mut p, .Call { callee: expr, args: move args, optional: false })
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+fn parse_member_only(mut p: Parser) -> u64 {
+    let expr = parse_primary(mut p)
+    while p.err is .None {
+        let k = p_peek_kind(p)
+        if k == .Dot {
+            p.pos = p.pos + 1u64
+            let prop = p_advance(mut p).text
+            expr = p_add_expr(mut p, .Member { obj: expr, prop: move prop, optional: false })
+        } else if k == .LBracket {
+            p.pos = p.pos + 1u64
+            let key = parse_expr(mut p)
+            p_expect(mut p, .RBracket, "Expected ']'")
+            expr = p_add_expr(mut p, .Index { obj: expr, key: key, optional: false })
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+fn parse_primary(mut p: Parser) -> u64 {
+    let k = p_peek_kind(p)
+    if k == .Number {
+        let t = p_advance(mut p)
+        return p_add_expr(mut p, .Number(t.num_val))
+    }
+    if k == .Str {
+        let t = p_advance(mut p)
+        return p_add_expr(mut p, .Str(move t.text))
+    }
+    if k == .TemplateNoSub {
+        let t = p_advance(mut p)
+        return p_add_expr(mut p, .Str(move t.text))
+    }
+    if k == .TemplateHead {
+        let parts = Vec.new()
+        let exprs = Vec.new()
+        let head = p_advance(mut p)
+        parts.push(move head.text)
+        while p.err is .None {
+            let e = parse_expr(mut p)
+            exprs.push(e)
+            let tk = p_peek_kind(p)
+            if tk == .TemplateMiddle {
+                let mid = p_advance(mut p)
+                parts.push(move mid.text)
+            } else if tk == .TemplateTail {
+                let tail = p_advance(mut p)
+                parts.push(move tail.text)
+                break
+            } else {
+                p_fail(mut p, "Expected template literal continuation")
+                break
+            }
+        }
+        return p_add_expr(mut p, .Template { parts: move parts, exprs: move exprs })
+    }
+    if k == .Regex {
+        let t = p_advance(mut p)
+        return p_add_expr(mut p, .Regex { pattern: move t.text, flags: move t.flags })
+    }
+    if k == .KwTrue {
+        p.pos = p.pos + 1u64
+        return p_add_expr(mut p, .Bool(true))
+    }
+    if k == .KwFalse {
+        p.pos = p.pos + 1u64
+        return p_add_expr(mut p, .Bool(false))
+    }
+    if k == .KwNull {
+        p.pos = p.pos + 1u64
+        return p_add_expr(mut p, .Null)
+    }
+    if k == .KwUndefined {
+        p.pos = p.pos + 1u64
+        return p_add_expr(mut p, .Undefined)
+    }
+    if k == .KwThis {
+        p.pos = p.pos + 1u64
+        return p_add_expr(mut p, .This)
+    }
+    if k == .Ident {
+        let t = p_advance(mut p)
+        return p_add_expr(mut p, .Ident(move t.text))
+    }
+    if k == .LParen {
+        p.pos = p.pos + 1u64
+        let e = parse_expr(mut p)
+        p_expect(mut p, .RParen, "Expected ')'")
+        return e
+    }
+    if k == .LBracket {
+        return parse_array_lit(mut p)
+    }
+    if k == .LBrace {
+        return parse_object_lit(mut p)
+    }
+    if k == .KwFunction {
+        p.pos = p.pos + 1u64
+        let name = ""
+        if p_peek_kind(p) == .Ident {
+            name = p_advance(mut p).text
+        }
+        let (params, rest) = parse_func_params(mut p)
+        let body = parse_block(mut p)
+        return p_add_expr(mut p, .Function { name: move name, params: move params, rest_param: move rest, body: body, is_arrow: false })
+    }
+    p_fail(mut p, "Unexpected token in expression")
+    p.pos = p.pos + 1u64
+    p_add_expr(mut p, .Undefined)
+}
+
+fn parse_array_lit(mut p: Parser) -> u64 {
+    p.pos = p.pos + 1u64
+    let elems = Vec.new()
+    while p_peek_kind(p) != .RBracket && p_peek_kind(p) != .Eof && p.err is .None {
+        if p_peek_kind(p) == .Comma {
+            let u = p_add_expr(mut p, .Undefined)
+            elems.push(ArrayElemAst { expr: u, is_spread: false })
+            p.pos = p.pos + 1u64
+            continue
+        }
+        let is_sp = p_match(mut p, .Ellipsis)
+        let e = parse_assign(mut p)
+        elems.push(ArrayElemAst { expr: e, is_spread: is_sp })
+        if !p_match(mut p, .Comma) {
+            break
+        }
+    }
+    p_expect(mut p, .RBracket, "Expected ']'")
+    p_add_expr(mut p, .Array(move elems))
+}
+
+fn parse_object_lit(mut p: Parser) -> u64 {
+    p.pos = p.pos + 1u64
+    let props = Vec.new()
+    while p_peek_kind(p) != .RBrace && p_peek_kind(p) != .Eof && p.err is .None {
+        if p_match(mut p, .Ellipsis) {
+            let v = parse_assign(mut p)
+            props.push(ObjPropAst { key: "", key_expr: .None, value: v, is_spread: true })
+            if !p_match(mut p, .Comma) {
+                break
+            }
+            continue
+        }
+        if p_peek_kind(p) == .LBracket {
+            p.pos = p.pos + 1u64
+            let ke = parse_assign(mut p)
+            p_expect(mut p, .RBracket, "Expected ']'")
+            p_expect(mut p, .Colon, "Expected ':'")
+            let v = parse_assign(mut p)
+            props.push(ObjPropAst { key: "", key_expr: .Some(ke), value: v, is_spread: false })
+            if !p_match(mut p, .Comma) {
+                break
+            }
+            continue
+        }
+        let key_tok = p_advance(mut p)
+        let key = if key_tok.kind == .Number {
+            number_to_str(key_tok.num_val)
+        } else {
+            key_tok.text.clone()
+        }
+        // Handle keyword property names whose Token.text might be empty
+        if key.len() == 0u64 && key_tok.kind != .Str {
+            key = token_kw_name(key_tok.kind)
+        }
+        if p_match(mut p, .Colon) {
+            let v = parse_assign(mut p)
+            props.push(ObjPropAst { key: move key, key_expr: .None, value: v, is_spread: false })
+        } else if p_peek_kind(p) == .LParen {
+            // Method shorthand: { foo(a) { return a } }
+            let (params, rest) = parse_func_params(mut p)
+            let body = parse_block(mut p)
+            let fn_e = p_add_expr(mut p, .Function { name: key.clone(), params: move params, rest_param: move rest, body: body, is_arrow: false })
+            props.push(ObjPropAst { key: move key, key_expr: .None, value: fn_e, is_spread: false })
+        } else {
+            // Shorthand property: { a }
+            let id_e = p_add_expr(mut p, .Ident(key.clone()))
+            props.push(ObjPropAst { key: move key, key_expr: .None, value: id_e, is_spread: false })
+        }
+        if !p_match(mut p, .Comma) {
+            break
+        }
+    }
+    p_expect(mut p, .RBrace, "Expected '}'")
+    p_add_expr(mut p, .Object(move props))
+}
+
+fn token_kw_name(k: TokenKind) -> str {
+    match k {
+        .KwLet => "let",
+        .KwConst => "const",
+        .KwVar => "var",
+        .KwFunction => "function",
+        .KwReturn => "return",
+        .KwIf => "if",
+        .KwElse => "else",
+        .KwWhile => "while",
+        .KwDo => "do",
+        .KwFor => "for",
+        .KwOf => "of",
+        .KwIn => "in",
+        .KwBreak => "break",
+        .KwContinue => "continue",
+        .KwTry => "try",
+        .KwCatch => "catch",
+        .KwFinally => "finally",
+        .KwThrow => "throw",
+        .KwSwitch => "switch",
+        .KwCase => "case",
+        .KwDefault => "default",
+        .KwNew => "new",
+        .KwThis => "this",
+        .KwTrue => "true",
+        .KwFalse => "false",
+        .KwNull => "null",
+        .KwUndefined => "undefined",
+        .KwTypeof => "typeof",
+        .KwVoid => "void",
+        .KwDelete => "delete",
+        .KwInstanceof => "instanceof",
+        _ => "",
+    }
+}

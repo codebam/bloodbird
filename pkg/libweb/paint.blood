@@ -1,0 +1,206 @@
+/// DisplayList painting and layout/text dumpers (port of Ladybird LibWeb/Painting).
+namespace libweb;
+
+fn to_gfx_color(c: libcss.Color) -> libgfx.Rgba {
+    libgfx.Rgba { r: c.r, g: c.g, b: c.b, a: c.a }
+}
+
+pub fn paint_layout_tree(root: LayoutBox, mut dl: libgfx.DisplayList) {
+    paint_box(root, mut dl)
+}
+
+fn paint_box(b: LayoutBox, mut dl: libgfx.DisplayList) {
+    let bb = b.border_box
+    let cb = b.content_box
+    let st = b.style
+    let fs = if st.font_size > 1.0 { st.font_size } else { 16.0 }
+    let lh = if st.line_height > fs { st.line_height } else { fs * 1.4 }
+    let bold = st.font_weight >= 600u16
+    let underline = st.text_decoration == .Underline
+
+    // Background fill
+    if st.background_color.a > 0u8 && bb.w > 0.0 && bb.h > 0.0 {
+        let bg = to_gfx_color(st.background_color)
+        if st.border_radius > 0.0 {
+            dl.push(.FillRoundedRect { rect: bb, radius: st.border_radius, color: bg })
+        } else {
+            dl.push(.FillRect { rect: bb, color: bg })
+        }
+    }
+
+    // Borders
+    let bw = st.border_width
+    let max_bw = bw.top
+    if bw.right > max_bw { max_bw = bw.right }
+    if bw.bottom > max_bw { max_bw = bw.bottom }
+    if bw.left > max_bw { max_bw = bw.left }
+    if max_bw > 0.0 && st.border_color.a > 0u8 && bb.w > 0.0 && bb.h > 0.0 {
+        let bc = to_gfx_color(st.border_color)
+        if st.border_radius > 0.0 {
+            dl.push(.StrokeRoundedRect { rect: bb, radius: st.border_radius, color: bc, thickness: max_bw })
+        } else {
+            dl.push(.StrokeRect { rect: bb, color: bc, thickness: max_bw })
+        }
+    }
+
+    // Special elements
+    if b.kind == .Hr {
+        let line_color = if st.border_color.a > 0u8 { to_gfx_color(st.border_color) } else { libgfx.Rgba.rgb(120u8, 128u8, 138u8) }
+        dl.push(.DrawLine { x1: bb.x, y1: bb.y + 1.0, x2: bb.x + bb.w, y2: bb.y + 1.0, color: line_color, thickness: 1.0 })
+        return
+    }
+
+    if b.kind == .ListItem {
+        let dot_color = to_gfx_color(st.color)
+        dl.push(.FillRoundedRect {
+            rect: libgfx.Rect { x: cb.x + 6.0, y: cb.y + fs * 0.45, w: 4.0, h: 4.0 },
+            radius: 2.0,
+            color: dot_color,
+        })
+    }
+
+    if b.kind == .Image {
+        if b.image_idx is .Some(idx) {
+            dl.push(.DrawImage { rect: cb, image_idx: idx })
+        } else {
+            dl.push(.FillRect { rect: cb, color: libgfx.Rgba.rgb(220u8, 224u8, 230u8) })
+            dl.push(.StrokeRect { rect: cb, color: libgfx.Rgba.rgb(130u8, 138u8, 148u8), thickness: 1.0 })
+            if b.text.len() > 0u64 {
+                dl.push(.DrawText {
+                    x: cb.x + 6.0,
+                    y: cb.y + 6.0,
+                    text: b.text.clone(),
+                    color: libgfx.Rgba.rgb(70u8, 76u8, 84u8),
+                    font_size: 12.0,
+                    bold: false,
+                    underline: false,
+                })
+            }
+        }
+        return
+    }
+
+    if b.kind == .Input {
+        let bg = if st.background_color.a > 0u8 { to_gfx_color(st.background_color) } else { libgfx.Rgba.rgb(255u8, 255u8, 255u8) }
+        dl.push(.FillRoundedRect { rect: bb, radius: 3.0, color: bg })
+        dl.push(.StrokeRoundedRect { rect: bb, radius: 3.0, color: libgfx.Rgba.rgb(120u8, 128u8, 140u8), thickness: 1.0 })
+        if b.text.len() > 0u64 {
+            dl.push(.DrawText {
+                x: cb.x + 6.0,
+                y: cb.y + 4.0,
+                text: b.text.clone(),
+                color: to_gfx_color(st.color),
+                font_size: fs,
+                bold: false,
+                underline: false,
+            })
+        }
+        return
+    }
+
+    if b.kind == .TextRun {
+        let preserve = match st.white_space {
+            .Pre | .PreWrap => true,
+            .Normal | .Nowrap => false,
+        }
+        let lines = wrap_text_lines(b.text, cb.w, fs, bold, preserve)
+        let color = to_gfx_color(st.color)
+        let ly = cb.y
+        for ln in move lines {
+            let lw = libgfx.measure_text_width(ln, fs, bold)
+            let lx = match st.text_align {
+                .Center => cb.x + max_f64(0.0, (cb.w - lw) / 2.0),
+                .Right => cb.x + max_f64(0.0, cb.w - lw),
+                .Left | .Justify => cb.x,
+            }
+            dl.push(.DrawText {
+                x: lx,
+                y: ly,
+                text: move ln,
+                color,
+                font_size: fs,
+                bold,
+                underline,
+            })
+            ly = ly + lh
+        }
+        return
+    }
+
+    let i = 0u64
+    while i < b.children.len() {
+        paint_box(b.children[i], mut dl)
+        i = i + 1u64
+    }
+}
+
+pub fn dump_layout_tree(root: LayoutBox) -> str {
+    let out = std.bytes.Bytes.new()
+    dump_layout_node(root, 0u64, mut out)
+    bytes_to_str_lossy(out)
+}
+
+fn push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    let i = 0u64
+    while i < depth {
+        out.push_str("  ")
+        i = i + 1u64
+    }
+}
+
+fn fmt_f64_1(v: f64) -> str {
+    let tenths = (v * 10.0).to_i64()
+    let neg = tenths < 0i64
+    let abs_t = if neg { 0i64 - tenths } else { tenths }
+    let whole = abs_t / 10i64
+    let frac = abs_t % 10i64
+    if neg { "-$whole.$frac" } else { "$whole.$frac" }
+}
+
+fn dump_layout_node(b: LayoutBox, depth: u64, mut out: std.bytes.Bytes) {
+    push_indent(mut out, depth)
+    let kname = box_kind_name(b.kind)
+    let r = b.border_box
+    out.push_str("$kname <${b.tag}> at (${fmt_f64_1(r.x)},${fmt_f64_1(r.y)}) size ${fmt_f64_1(r.w)}x${fmt_f64_1(r.h)}")
+    if b.kind == .TextRun {
+        out.push_str(" \"${b.text}\"")
+    }
+    out.push_byte(10u8)
+    let i = 0u64
+    while i < b.children.len() {
+        dump_layout_node(b.children[i], depth + 1u64, mut out)
+        i = i + 1u64
+    }
+}
+
+pub fn dump_text_tree(root: LayoutBox) -> str {
+    let out = std.bytes.Bytes.new()
+    dump_text_node(root, mut out)
+    bytes_to_str_lossy(out)
+}
+
+fn dump_text_node(b: LayoutBox, mut out: std.bytes.Bytes) {
+    if b.kind == .TextRun {
+        if b.text.len() > 0u64 {
+            out.push_str(b.text)
+        }
+        return
+    }
+    if b.kind == .Hr {
+        out.push_str("---\n")
+        return
+    }
+    if b.kind == .Image && b.text.len() > 0u64 {
+        out.push_str("[img: ${b.text}]")
+        return
+    }
+    let is_block = b.kind == .Block || b.kind == .Flex || b.kind == .ListItem || b.kind == .TableRow
+    let i = 0u64
+    while i < b.children.len() {
+        dump_text_node(b.children[i], mut out)
+        i = i + 1u64
+    }
+    if is_block && out.len() > 0u64 {
+        out.push_byte(10u8)
+    }
+}

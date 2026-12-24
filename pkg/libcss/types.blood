@@ -1,0 +1,305 @@
+namespace libcss;
+
+// Core CSS value types, computed styles, and stylesheet AST.
+
+@derive(Copy, Eq)
+pub struct Color {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+pub fn Color.rgb(r: u8, g: u8, b: u8) -> Color {
+    Color { r, g, b, a: 255u8 }
+}
+
+pub fn Color.rgba(r: u8, g: u8, b: u8, a: u8) -> Color {
+    Color { r, g, b, a }
+}
+
+pub fn Color.transparent() -> Color {
+    Color { r: 0u8, g: 0u8, b: 0u8, a: 0u8 }
+}
+
+@derive(Copy, Eq)
+pub enum Display {
+    Block
+    Inline
+    InlineBlock
+    Flex
+    InlineFlex
+    None
+    ListItem
+    Table
+    TableRow
+    TableCell
+}
+
+@derive(Copy, Eq)
+pub enum Position {
+    Static
+    Relative
+    Absolute
+    Fixed
+}
+
+@derive(Copy, Eq)
+pub enum TextAlign {
+    Left
+    Center
+    Right
+    Justify
+}
+
+@derive(Copy, Eq)
+pub enum TextDecoration {
+    None
+    Underline
+    LineThrough
+}
+
+@derive(Copy, Eq)
+pub enum FontStyle {
+    Normal
+    Italic
+}
+
+@derive(Copy, Eq)
+pub enum FlexDirection {
+    Row
+    Column
+}
+
+@derive(Copy, Eq)
+pub enum JustifyContent {
+    FlexStart
+    Center
+    FlexEnd
+    SpaceBetween
+    SpaceAround
+}
+
+@derive(Copy, Eq)
+pub enum AlignItems {
+    Stretch
+    FlexStart
+    Center
+    FlexEnd
+}
+
+@derive(Copy, Eq)
+pub enum WhiteSpace {
+    Normal
+    Pre
+    Nowrap
+    PreWrap
+}
+
+@derive(Copy, Eq)
+pub enum Overflow {
+    Visible
+    Hidden
+    Scroll
+    Auto
+}
+
+@derive(Copy, Eq)
+pub enum LengthUnit {
+    Px
+    Em
+    Rem
+    Percent
+    Auto
+    Vw
+    Vh
+}
+
+@derive(Copy)
+pub struct Length {
+    pub value: f64
+    pub unit: LengthUnit
+}
+
+pub fn Length.auto() -> Length {
+    Length { value: 0.0f64, unit: .Auto }
+}
+
+pub fn Length.px(v: f64) -> Length {
+    Length { value: v, unit: .Px }
+}
+
+pub fn Length.em(v: f64) -> Length {
+    Length { value: v, unit: .Em }
+}
+
+pub fn Length.rem(v: f64) -> Length {
+    Length { value: v, unit: .Rem }
+}
+
+pub fn Length.percent(v: f64) -> Length {
+    Length { value: v, unit: .Percent }
+}
+
+pub fn Length.vw(v: f64) -> Length {
+    Length { value: v, unit: .Vw }
+}
+
+pub fn Length.vh(v: f64) -> Length {
+    Length { value: v, unit: .Vh }
+}
+
+pub fn Length.eq(a: Length, b: Length) -> bool {
+    a.unit == b.unit && abs_f64(a.value - b.value) < 0.0001f64
+}
+
+@derive(Copy)
+pub struct Edges {
+    pub top: f64
+    pub right: f64
+    pub bottom: f64
+    pub left: f64
+}
+
+pub fn Edges.zero() -> Edges {
+    Edges { top: 0.0f64, right: 0.0f64, bottom: 0.0f64, left: 0.0f64 }
+}
+
+pub fn Edges.all(v: f64) -> Edges {
+    Edges { top: v, right: v, bottom: v, left: v }
+}
+
+pub fn Edges.eq(a: Edges, b: Edges) -> bool {
+    abs_f64(a.top - b.top) < 0.0001f64
+        && abs_f64(a.right - b.right) < 0.0001f64
+        && abs_f64(a.bottom - b.bottom) < 0.0001f64
+        && abs_f64(a.left - b.left) < 0.0001f64
+}
+
+pub struct ComputedStyle {
+    pub display: Display
+    pub position: Position
+    pub width: Length
+    pub height: Length
+    pub min_width: Length
+    pub max_width: Length
+    pub min_height: Length
+    pub margin: Edges
+    pub margin_left_auto: bool
+    pub margin_right_auto: bool
+    pub padding: Edges
+    pub border_width: Edges
+    pub border_color: Color
+    pub border_radius: f64
+    pub color: Color
+    pub background_color: Color
+    pub font_size: f64
+    pub font_weight: u16
+    pub font_style: FontStyle
+    pub font_family: str
+    pub line_height: f64
+    pub text_align: TextAlign
+    pub text_decoration: TextDecoration
+    pub flex_direction: FlexDirection
+    pub justify_content: JustifyContent
+    pub align_items: AlignItems
+    pub gap: f64
+    pub flex_grow: f64
+    pub white_space: WhiteSpace
+    pub overflow: Overflow
+    pub opacity: f64
+    pub list_style_type: str
+}
+
+pub fn ComputedStyle.default() -> ComputedStyle {
+    ComputedStyle {
+        display: .Inline
+        position: .Static
+        width: Length.auto()
+        height: Length.auto()
+        min_width: Length.px(0.0f64)
+        max_width: Length.auto()
+        min_height: Length.px(0.0f64)
+        margin: Edges.zero()
+        margin_left_auto: false
+        margin_right_auto: false
+        padding: Edges.zero()
+        border_width: Edges.zero()
+        border_color: Color.rgb(0u8, 0u8, 0u8)
+        border_radius: 0.0f64
+        color: Color.rgb(0u8, 0u8, 0u8)
+        background_color: Color.transparent()
+        font_size: 16.0f64
+        font_weight: 400u16
+        font_style: .Normal
+        font_family: "serif"
+        line_height: 1.2f64
+        text_align: .Left
+        text_decoration: .None
+        flex_direction: .Row
+        justify_content: .FlexStart
+        align_items: .Stretch
+        gap: 0.0f64
+        flex_grow: 0.0f64
+        white_space: .Normal
+        overflow: .Visible
+        opacity: 1.0f64
+        list_style_type: "disc"
+    }
+}
+
+pub fn ComputedStyle.inherit_from(parent: ComputedStyle) -> ComputedStyle {
+    ComputedStyle {
+        display: .Inline
+        position: .Static
+        width: Length.auto()
+        height: Length.auto()
+        min_width: Length.px(0.0f64)
+        max_width: Length.auto()
+        min_height: Length.px(0.0f64)
+        margin: Edges.zero()
+        margin_left_auto: false
+        margin_right_auto: false
+        padding: Edges.zero()
+        border_width: Edges.zero()
+        border_color: parent.color
+        border_radius: 0.0f64
+        color: parent.color
+        background_color: Color.transparent()
+        font_size: parent.font_size
+        font_weight: parent.font_weight
+        font_style: parent.font_style
+        font_family: parent.font_family.clone()
+        line_height: parent.line_height
+        text_align: parent.text_align
+        text_decoration: parent.text_decoration
+        flex_direction: .Row
+        justify_content: .FlexStart
+        align_items: .Stretch
+        gap: 0.0f64
+        flex_grow: 0.0f64
+        white_space: parent.white_space
+        overflow: .Visible
+        opacity: 1.0f64
+        list_style_type: parent.list_style_type.clone()
+    }
+}
+
+pub struct Declaration {
+    pub property: str
+    pub value: str
+    pub important: bool
+}
+
+pub struct Rule {
+    pub selectors: Vec<str>
+    pub declarations: Vec<Declaration>
+}
+
+pub struct Stylesheet {
+    pub rules: Vec<Rule>
+}
+
+pub fn Stylesheet.empty() -> Stylesheet {
+    Stylesheet { rules: Vec.new() }
+}

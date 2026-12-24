@@ -1,0 +1,717 @@
+/// Layout tree construction and block/inline/flex/table layout (port of Ladybird LibWeb/Layout).
+namespace libweb;
+
+@derive(Copy, Eq)
+pub enum BoxKind {
+    Block,
+    Inline,
+    Flex,
+    TextRun,
+    Image,
+    Input,
+    Button,
+    Table,
+    TableRow,
+    TableCell,
+    Hr,
+    ListItem,
+}
+
+@derive(Copy)
+pub struct HitBox {
+    pub rect: libgfx.Rect
+    pub node_id: u64
+    pub is_link: bool
+    pub is_button: bool
+    pub href_idx: Option<u64>
+}
+
+pub struct LayoutBox {
+    pub id: u64
+    pub kind: BoxKind
+    pub node_id: u64
+    pub tag: str
+    pub text: str
+    pub href: Option<str>
+    pub image_idx: Option<u64>
+    pub style: libcss.ComputedStyle
+    pub margin_box: libgfx.Rect
+    pub border_box: libgfx.Rect
+    pub content_box: libgfx.Rect
+    pub children: Vec<LayoutBox>
+}
+
+pub fn box_kind_name(k: BoxKind) -> str {
+    match k {
+        .Block => "Block",
+        .Inline => "Inline",
+        .Flex => "Flex",
+        .TextRun => "TextRun",
+        .Image => "Image",
+        .Input => "Input",
+        .Button => "Button",
+        .Table => "Table",
+        .TableRow => "TableRow",
+        .TableCell => "TableCell",
+        .Hr => "Hr",
+        .ListItem => "ListItem",
+    }
+}
+
+fn empty_rect() -> libgfx.Rect {
+    libgfx.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+fn resolve_len(len: libcss.Length, basis: f64, font_size: f64, vw: f64, vh: f64) -> Option<f64> {
+    match len.unit {
+        .Auto => .None,
+        .Px => .Some(len.value),
+        .Percent => .Some(basis * len.value / 100.0),
+        .Em => .Some(len.value * font_size),
+        .Rem => .Some(len.value * 16.0),
+        .Vw => .Some(vw * len.value / 100.0),
+        .Vh => .Some(vh * len.value / 100.0),
+    }
+}
+
+fn is_whitespace_only(s: str) -> bool {
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 && b != 12u8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn bytes_to_str_lossy(b: std.bytes.Bytes) -> str {
+    try { b.to_str()? } catch { std.Malformed { .. } => "<invalid-utf8>" }
+}
+
+fn collapse_ws(s: str, preserve: bool) -> str {
+    if preserve {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let prev_ws = false
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        let is_ws = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+        if is_ws {
+            if !prev_ws {
+                out.push_byte(32u8)
+                prev_ws = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_ws = false
+        }
+        i = i + 1u64
+    }
+    bytes_to_str_lossy(out)
+}
+
+fn split_words(s: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            if cur.len() > 0u64 {
+                let w = bytes_to_str_lossy(cur)
+                if w.len() > 0u64 { words.push(move w) }
+                cur.clear()
+            }
+        } else {
+            cur.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    if cur.len() > 0u64 {
+        let w = bytes_to_str_lossy(cur)
+        if w.len() > 0u64 { words.push(move w) }
+    }
+    words
+}
+
+priv fn wrap_text_lines(text: str, max_w: f64, font_size: f64, bold: bool, preserve: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    if preserve {
+        let raw_lines = text.lines()
+        for ln in move raw_lines {
+            lines.push(move ln)
+        }
+        return lines
+    }
+    let words = split_words(text)
+    if words.len() == 0u64 {
+        return lines
+    }
+    let avail = max_f64(max_w, font_size * 2.0)
+    let cur = ""
+    let cur_w = 0.0f64
+    let space_w = libgfx.measure_text_width(" ", font_size, bold)
+    for w in move words {
+        let ww = libgfx.measure_text_width(w, font_size, bold)
+        if cur.len() == 0u64 {
+            cur = move w
+            cur_w = ww
+        } else if cur_w + space_w + ww <= avail {
+            cur = "$cur $w"
+            cur_w = cur_w + space_w + ww
+        } else {
+            lines.push(move cur)
+            cur = move w
+            cur_w = ww
+        }
+    }
+    if cur.len() > 0u64 {
+        lines.push(move cur)
+    }
+    lines
+}
+
+fn node_style(styles: Map<u64, libcss.ComputedStyle>, node_id: u64) -> libcss.ComputedStyle {
+    match styles.lookup(node_id) {
+        .Some(st) => st,
+        .None => libcss.ComputedStyle.default(),
+    }
+}
+
+fn is_preserve_ws(st: libcss.ComputedStyle) -> bool {
+    match st.white_space {
+        .Pre | .PreWrap => true,
+        .Normal | .Nowrap => false,
+    }
+}
+
+pub fn build_layout_tree(
+    doc: libhtml.Document,
+    styles: Map<u64, libcss.ComputedStyle>,
+    img_map: Map<u64, u64>,
+    root_id: u64,
+    next_id: u64,
+) -> (LayoutBox, u64) {
+    let cur_id = next_id
+    build_node_box(doc, styles, img_map, root_id, .None, mut cur_id)
+}
+
+fn build_node_box(
+    doc: libhtml.Document,
+    styles: Map<u64, libcss.ComputedStyle>,
+    img_map: Map<u64, u64>,
+    node_id: u64,
+    inherited_href: Option<str>,
+    mut next_id: u64,
+) -> (LayoutBox, u64) {
+    let node = doc.nodes[node_id]
+    let st = node_style(styles, node_id)
+    let id = next_id
+    next_id = next_id + 1u64
+
+    if node.kind == .Text {
+        let preserve = is_preserve_ws(st)
+        let txt = collapse_ws(node.text, preserve)
+        let bx = LayoutBox {
+            id,
+            kind: .TextRun,
+            node_id,
+            tag: "#text",
+            text: move txt,
+            href: inherited_href.clone(),
+            image_idx: .None,
+            style: st,
+            margin_box: empty_rect(),
+            border_box: empty_rect(),
+            content_box: empty_rect(),
+            children: [],
+        }
+        return (move bx, next_id)
+    }
+
+    let tag = node.tag.clone()
+    let active_href: Option<str> = if tag == "a" {
+        match doc.get_attribute(node_id, "href") {
+            .Some(h) => Option.Some(move h),
+            .None => inherited_href.clone(),
+        }
+    } else {
+        inherited_href.clone()
+    }
+
+    let kind = if tag == "hr" {
+        BoxKind.Hr
+    } else if tag == "img" {
+        BoxKind.Image
+    } else if tag == "input" {
+        BoxKind.Input
+    } else if tag == "button" {
+        BoxKind.Button
+    } else if tag == "table" || st.display == .Table {
+        BoxKind.Table
+    } else if tag == "tr" || st.display == .TableRow {
+        BoxKind.TableRow
+    } else if tag == "td" || tag == "th" || st.display == .TableCell {
+        BoxKind.TableCell
+    } else if tag == "li" || st.display == .ListItem {
+        BoxKind.ListItem
+    } else if st.display == .Flex || st.display == .InlineFlex {
+        BoxKind.Flex
+    } else if st.display == .Inline || st.display == .InlineBlock {
+        BoxKind.Inline
+    } else {
+        BoxKind.Block
+    }
+
+    let children: Vec<LayoutBox> = []
+    let text_override = ""
+    let img_idx: Option<u64> = img_map.lookup(node_id)
+
+    if kind == .Image {
+        text_override = match doc.get_attribute(node_id, "alt") {
+            .Some(a) => move a,
+            .None => "",
+        }
+    } else if kind == .Input {
+        text_override = match doc.get_attribute(node_id, "value") {
+            .Some(v) => move v,
+            .None => match doc.get_attribute(node_id, "placeholder") {
+                .Some(p) => move p,
+                .None => "",
+            },
+        }
+    } else if kind == .Hr {
+        text_override = ""
+    } else {
+        let i = 0u64
+        while i < node.children.len() {
+            let cid = node.children[i]
+            let cnode = doc.nodes[cid]
+            if cnode.kind == .Element {
+                let cst = node_style(styles, cid)
+                if cst.display != .None && cnode.tag != "head" && cnode.tag != "script" && cnode.tag != "style" && cnode.tag != "title" && cnode.tag != "meta" && cnode.tag != "link" {
+                    let (cbox, nid2) = build_node_box(doc, styles, img_map, cid, active_href, mut next_id)
+                    next_id = nid2
+                    children.push(move cbox)
+                }
+            } else if cnode.kind == .Text {
+                let preserve = is_preserve_ws(st)
+                if preserve || !is_whitespace_only(cnode.text) {
+                    let txt = collapse_ws(cnode.text, preserve)
+                    let tid = next_id
+                    next_id = next_id + 1u64
+                    let tst = st.clone()
+                    tst.background_color = libcss.Color.transparent()
+                    tst.border_width = libcss.Edges.zero()
+                    tst.border_radius = 0.0
+                    tst.padding = libcss.Edges.zero()
+                    tst.margin = libcss.Edges.zero()
+                    let tbox = LayoutBox {
+                        id: tid,
+                        kind: .TextRun,
+                        node_id: cid,
+                        tag: "#text",
+                        text: move txt,
+                        href: active_href.clone(),
+                        image_idx: .None,
+                        style: move tst,
+                        margin_box: empty_rect(),
+                        border_box: empty_rect(),
+                        content_box: empty_rect(),
+                        children: [],
+                    }
+                    children.push(move tbox)
+                }
+            }
+            i = i + 1u64
+        }
+    }
+
+    let bx = LayoutBox {
+        id,
+        kind,
+        node_id,
+        tag: move tag,
+        text: move text_override,
+        href: move active_href,
+        image_idx: img_idx,
+        style: st,
+        margin_box: empty_rect(),
+        border_box: empty_rect(),
+        content_box: empty_rect(),
+        children: move children,
+    }
+    (move bx, next_id)
+}
+
+fn shift_box(mut b: LayoutBox, dx: f64, dy: f64) {
+    b.margin_box.x = b.margin_box.x + dx
+    b.margin_box.y = b.margin_box.y + dy
+    b.border_box.x = b.border_box.x + dx
+    b.border_box.y = b.border_box.y + dy
+    b.content_box.x = b.content_box.x + dx
+    b.content_box.y = b.content_box.y + dy
+    let i = 0u64
+    while i < b.children.len() {
+        shift_box(mut b.children[i], dx, dy)
+        i = i + 1u64
+    }
+}
+
+fn measure_box_intrinsic_width(b: LayoutBox) -> f64 {
+    let pad_b = b.style.padding.left + b.style.padding.right + b.style.border_width.left + b.style.border_width.right
+    let marg = b.style.margin.left + b.style.margin.right
+    let bold = b.style.font_weight >= 600u16
+    if b.kind == .TextRun {
+        return libgfx.measure_text_width(b.text, b.style.font_size, bold)
+    }
+    if b.kind == .Button {
+        let label = collect_box_text(b)
+        return libgfx.measure_text_width(label, b.style.font_size, bold) + pad_b + 16.0 + marg
+    }
+    if b.kind == .Input {
+        return max_f64(160.0, libgfx.measure_text_width(b.text, b.style.font_size, false) + 16.0) + pad_b + marg
+    }
+    if b.kind == .Image {
+        return 120.0 + pad_b + marg
+    }
+    let total = 0.0f64
+    let i = 0u64
+    while i < b.children.len() {
+        total = max_f64(total, measure_box_intrinsic_width(b.children[i]))
+        i = i + 1u64
+    }
+    total + pad_b + marg
+}
+
+pub fn collect_box_text(b: LayoutBox) -> str {
+    if b.kind == .TextRun {
+        return b.text.clone()
+    }
+    if b.kind == .Image || b.kind == .Input {
+        return b.text.clone()
+    }
+    let out = ""
+    let i = 0u64
+    while i < b.children.len() {
+        let part = collect_box_text(b.children[i])
+        if out.len() > 0u64 && part.len() > 0u64 {
+            out = "$out $part"
+        } else if part.len() > 0u64 {
+            out = move part
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn layout_box(mut b: LayoutBox, x: f64, y: f64, avail_w: f64, vw: f64, vh: f64) {
+    let m = b.style.margin
+    let p = b.style.padding
+    let bw = b.style.border_width
+    let fs = if b.style.font_size > 1.0 { b.style.font_size } else { 16.0 }
+    let lh = if b.style.line_height > fs { b.style.line_height } else { fs * 1.4 }
+    let bold = b.style.font_weight >= 600u16
+
+    if b.kind == .TextRun {
+        let preserve = is_preserve_ws(b.style)
+        let lines = wrap_text_lines(b.text, avail_w, fs, bold, preserve)
+        let max_lw = 0.0f64
+        for ln in lines {
+            max_lw = max_f64(max_lw, libgfx.measure_text_width(ln, fs, bold))
+        }
+        let h = if lines.len() == 0u64 { 0.0 } else { lines.len().to_f64() * lh }
+        let r = libgfx.Rect { x, y, w: min_f64(max_lw, max_f64(avail_w, max_lw)), h }
+        b.margin_box = r
+        b.border_box = r
+        b.content_box = r
+        return
+    }
+
+    if b.kind == .Hr {
+        let w = max_f64(0.0, avail_w - m.left - m.right)
+        let bx = x + m.left
+        let by = y + m.top
+        b.border_box = libgfx.Rect { x: bx, y: by, w, h: 2.0 }
+        b.content_box = b.border_box
+        b.margin_box = libgfx.Rect { x, y, w: avail_w, h: m.top + 2.0 + m.bottom }
+        return
+    }
+
+    let horiz_extra = p.left + p.right + bw.left + bw.right
+    let vert_extra = p.top + p.bottom + bw.top + bw.bottom
+
+    let explicit_w = resolve_len(b.style.width, avail_w, fs, vw, vh)
+    let box_border_w = match explicit_w {
+        .Some(ew) => ew + horiz_extra,
+        .None => if b.kind == .Button {
+            let lbl = collect_box_text(b)
+            libgfx.measure_text_width(lbl, fs, bold) + horiz_extra + 16.0
+        } else if b.kind == .Input {
+            max_f64(160.0, libgfx.measure_text_width(b.text, fs, false) + 16.0) + horiz_extra
+        } else if b.kind == .Image {
+            160.0 + horiz_extra
+        } else {
+            max_f64(0.0, avail_w - m.left - m.right)
+        },
+    }
+
+    match resolve_len(b.style.max_width, avail_w, fs, vw, vh) {
+        .Some(mw) => {
+            if box_border_w > mw + horiz_extra {
+                box_border_w = mw + horiz_extra
+            }
+        },
+        .None => {},
+    }
+    match resolve_len(b.style.min_width, avail_w, fs, vw, vh) {
+        .Some(mnw) => {
+            if box_border_w < mnw + horiz_extra {
+                box_border_w = mnw + horiz_extra
+            }
+        },
+        .None => {},
+    }
+
+    let offset_x = m.left
+    if b.style.margin_left_auto && b.style.margin_right_auto && avail_w > box_border_w {
+        offset_x = (avail_w - box_border_w) / 2.0
+    } else if b.style.margin_left_auto && avail_w > box_border_w {
+        offset_x = avail_w - box_border_w - m.right
+    }
+
+    let bx = x + offset_x
+    let by = y + m.top
+    let cx = bx + bw.left + p.left
+    let cy = by + bw.top + p.top
+    let cw = max_f64(0.0, box_border_w - horiz_extra)
+
+    let content_h = 0.0f64
+
+    if b.kind == .Image {
+        let eh = resolve_len(b.style.height, vh, fs, vw, vh)
+        content_h = match eh { .Some(hv) => hv, .None => 100.0 }
+    } else if b.kind == .Input {
+        content_h = max_f64(lh, 24.0)
+    } else if b.kind == .Button {
+        content_h = max_f64(lh, 20.0)
+        // Lay out children centered within button
+        let child_y = cy
+        let i = 0u64
+        while i < b.children.len() {
+            layout_box(mut b.children[i], cx + 8.0, child_y, max_f64(0.0, cw - 16.0), vw, vh)
+            child_y = child_y + b.children[i].margin_box.h
+            i = i + 1u64
+        }
+    } else if b.kind == .Flex {
+        let gap = max_f64(0.0, b.style.gap)
+        let n = b.children.len()
+        if n > 0u64 {
+            match b.style.flex_direction {
+                .Column => {
+                    let cur_y = cy
+                    let i = 0u64
+                    while i < n {
+                        layout_box(mut b.children[i], cx, cur_y, cw, vw, vh)
+                        cur_y = cur_y + b.children[i].margin_box.h
+                        if i + 1u64 < n { cur_y = cur_y + gap }
+                        i = i + 1u64
+                    }
+                    content_h = cur_y - cy
+                },
+                .Row => {
+                    let total_gap = gap * (n - 1u64).to_f64()
+                    let rem_w = max_f64(0.0, cw - total_gap)
+                    let total_grow = 0.0f64
+                    let fixed_sum = 0.0f64
+                    let i = 0u64
+                    while i < n {
+                        let grow = b.children[i].style.flex_grow
+                        if grow > 0.0 {
+                            total_grow = total_grow + grow
+                        } else {
+                            let iw = measure_box_intrinsic_width(b.children[i])
+                            let cw_opt = resolve_len(b.children[i].style.width, cw, b.children[i].style.font_size, vw, vh)
+                            let child_w = match cw_opt { .Some(v) => v, .None => min_f64(iw, rem_w / n.to_f64()) }
+                            fixed_sum = fixed_sum + child_w
+                        }
+                        i = i + 1u64
+                    }
+                    let grow_pool = max_f64(0.0, rem_w - fixed_sum)
+                    let widths: Vec<f64> = []
+                    let used_w = total_gap
+                    i = 0u64
+                    while i < n {
+                        let grow = b.children[i].style.flex_grow
+                        let child_w = if grow > 0.0 && total_grow > 0.0 {
+                            grow_pool * (grow / total_grow)
+                        } else {
+                            let iw = measure_box_intrinsic_width(b.children[i])
+                            let cw_opt = resolve_len(b.children[i].style.width, cw, b.children[i].style.font_size, vw, vh)
+                            match cw_opt { .Some(v) => v, .None => min_f64(iw, rem_w / n.to_f64()) }
+                        }
+                        widths.push(child_w)
+                        used_w = used_w + child_w
+                        i = i + 1u64
+                    }
+                    let start_x = cx
+                    let extra_gap = gap
+                    let free_w = max_f64(0.0, cw - used_w)
+                    match b.style.justify_content {
+                        .FlexStart => {},
+                        .Center => { start_x = cx + free_w / 2.0 },
+                        .FlexEnd => { start_x = cx + free_w },
+                        .SpaceBetween => {
+                            if n > 1u64 {
+                                extra_gap = gap + free_w / (n - 1u64).to_f64()
+                            }
+                        },
+                        .SpaceAround => {
+                            let step = free_w / n.to_f64()
+                            start_x = cx + step / 2.0
+                            extra_gap = gap + step
+                        },
+                    }
+                    let cur_x = start_x
+                    let max_h = 0.0f64
+                    i = 0u64
+                    while i < n {
+                        let child_w = widths[i]
+                        layout_box(mut b.children[i], cur_x, cy, child_w, vw, vh)
+                        max_h = max_f64(max_h, b.children[i].margin_box.h)
+                        cur_x = cur_x + child_w + extra_gap
+                        i = i + 1u64
+                    }
+                    // Align items vertically
+                    i = 0u64
+                    while i < n {
+                        let ch = b.children[i].margin_box.h
+                        let dy = match b.style.align_items {
+                            .Center => (max_h - ch) / 2.0,
+                            .FlexEnd => max_h - ch,
+                            .Stretch | .FlexStart => 0.0,
+                        }
+                        if dy > 0.0 {
+                            shift_box(mut b.children[i], 0.0, dy)
+                        }
+                        if b.style.align_items == .Stretch && b.children[i].border_box.h < max_h - b.children[i].style.margin.top - b.children[i].style.margin.bottom {
+                            let target_h = max_h - b.children[i].style.margin.top - b.children[i].style.margin.bottom
+                            b.children[i].border_box.h = target_h
+                            b.children[i].margin_box.h = max_h
+                        }
+                        i = i + 1u64
+                    }
+                    content_h = max_h
+                },
+            }
+        }
+    } else if b.kind == .TableRow {
+        let n = b.children.len()
+        if n > 0u64 {
+            let cell_w = cw / n.to_f64()
+            let cur_x = cx
+            let max_h = 0.0f64
+            let i = 0u64
+            while i < n {
+                layout_box(mut b.children[i], cur_x, cy, cell_w, vw, vh)
+                max_h = max_f64(max_h, b.children[i].margin_box.h)
+                cur_x = cur_x + cell_w
+                i = i + 1u64
+            }
+            content_h = max_h
+        }
+    } else {
+        // Block / Inline / ListItem / Table / TableCell vertical flow
+        let cur_y = cy
+        let cur_x = cx
+        let line_h = 0.0f64
+        let i = 0u64
+        while i < b.children.len() {
+            let ckind = b.children[i].kind
+            let is_inline_child = ckind == .TextRun || ckind == .Inline || ckind == .Button || ckind == .Input
+            if b.kind == .Inline && is_inline_child {
+                let iw = measure_box_intrinsic_width(b.children[i])
+                if cur_x > cx && cur_x + iw > cx + cw {
+                    cur_x = cx
+                    cur_y = cur_y + line_h
+                    line_h = 0.0
+                }
+                layout_box(mut b.children[i], cur_x, cur_y, max_f64(0.0, cx + cw - cur_x), vw, vh)
+                cur_x = cur_x + b.children[i].margin_box.w
+                line_h = max_f64(line_h, b.children[i].margin_box.h)
+            } else {
+                if line_h > 0.0 {
+                    cur_y = cur_y + line_h
+                    line_h = 0.0
+                    cur_x = cx
+                }
+                let indent = if b.kind == .ListItem { 20.0 } else { 0.0 }
+                layout_box(mut b.children[i], cx + indent, cur_y, max_f64(0.0, cw - indent), vw, vh)
+                cur_y = cur_y + b.children[i].margin_box.h
+            }
+            i = i + 1u64
+        }
+        if line_h > 0.0 {
+            cur_y = cur_y + line_h
+        }
+        content_h = cur_y - cy
+    }
+
+    match resolve_len(b.style.height, vh, fs, vw, vh) {
+        .Some(eh) => { content_h = max_f64(content_h, eh) },
+        .None => {},
+    }
+    match resolve_len(b.style.min_height, vh, fs, vw, vh) {
+        .Some(mh) => { content_h = max_f64(content_h, mh) },
+        .None => {},
+    }
+
+    let border_h = content_h + vert_extra
+    b.content_box = libgfx.Rect { x: cx, y: cy, w: cw, h: content_h }
+    b.border_box = libgfx.Rect { x: bx, y: by, w: box_border_w, h: border_h }
+    b.margin_box = libgfx.Rect { x, y, w: avail_w, h: m.top + border_h + m.bottom }
+}
+
+pub fn collect_hit_boxes(b: LayoutBox, mut hits: Vec<HitBox>, mut hrefs: Vec<str>) {
+    if b.kind == .Button {
+        hits.push(HitBox {
+            rect: b.border_box,
+            node_id: b.node_id,
+            is_link: false,
+            is_button: true,
+            href_idx: .None,
+        })
+    } else if b.href is .Some(h) {
+        if b.kind == .TextRun || b.children.len() == 0u64 {
+            let idx = hrefs.len()
+            hrefs.push(h.clone())
+            hits.push(HitBox {
+                rect: b.border_box,
+                node_id: b.node_id,
+                is_link: true,
+                is_button: false,
+                href_idx: .Some(idx),
+            })
+        }
+    }
+    let i = 0u64
+    while i < b.children.len() {
+        collect_hit_boxes(b.children[i], mut hits, mut hrefs)
+        i = i + 1u64
+    }
+}

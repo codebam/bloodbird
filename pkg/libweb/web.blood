@@ -1,0 +1,462 @@
+/// Page engine combining liburl, libhttp, libhtml, libcss, libjs, and libgfx (port of Ladybird LibWeb/Page).
+namespace libweb;
+
+pub enum ClickResult {
+    Navigate(str),
+    ScriptRan,
+    None,
+}
+
+pub struct Page {
+    pub url: str
+    pub title: str
+    pub status: u16
+    pub viewport_w: f64
+    pub viewport_h: f64
+    pub doc: libhtml.Document
+    pub styles: Map<u64, libcss.ComputedStyle>
+    pub layout: LayoutBox
+    pub display_list: libgfx.DisplayList
+    pub hit_boxes: Vec<HitBox>
+    pub hrefs: Vec<str>
+    pub js_vm: libjs.Vm
+    pub console_log: Vec<str>
+    pub last_js_error: Option<str>
+    pub bg_color: libgfx.Rgba
+    pub author_sheets: Vec<libcss.Stylesheet>
+    pub img_map: Map<u64, u64>
+    pub content_height: f64
+    pub dom_node_count: u64
+    pub layout_box_count: u64
+}
+
+fn count_layout_boxes(b: LayoutBox) -> u64 {
+    let total = 1u64
+    let i = 0u64
+    while i < b.children.len() {
+        total = total + count_layout_boxes(b.children[i])
+        i = i + 1u64
+    }
+    total
+}
+
+fn build_dom_snapshot(doc: libhtml.Document) -> Vec<libjs.DomNodeSnapshot> {
+    let snaps: Vec<libjs.DomNodeSnapshot> = []
+    let i = 0u64
+    while i < doc.nodes.len() {
+        let n = doc.nodes[i]
+        let attrs: Map<str, str> = Map.new()
+        let html_id = ""
+        let classes = ""
+        let j = 0u64
+        while j < n.attrs.len() {
+            let a = n.attrs[j]
+            attrs.insert(a.name.clone(), a.value.clone())
+            if a.name == "id" { html_id = a.value.clone() }
+            if a.name == "class" { classes = a.value.clone() }
+            j = j + 1u64
+        }
+        let txt = if n.kind == .Text {
+            n.text.clone()
+        } else {
+            doc.text_content(n.id)
+        }
+        let snap = libjs.DomNodeSnapshot {
+            id: n.id,
+            tag: n.tag.clone(),
+            html_id: move html_id,
+            classes: move classes,
+            text: move txt,
+            attrs: move attrs,
+            parent: n.parent,
+            children: n.children.clone(),
+        }
+        snaps.push(move snap)
+        i = i + 1u64
+    }
+    snaps
+}
+
+fn apply_dom_ops(mut doc: libhtml.Document, move ops: Vec<libjs.DomOp>) -> Option<str> {
+    let new_title: Option<str> = .None
+    let temp_map: Map<u64, u64> = Map.new()
+    for op in move ops {
+        match move op {
+            .SetTitle(t) => { new_title = .Some(move t) },
+            .SetText { node, text } => {
+                let real_id = match temp_map.lookup(node) { .Some(r) => r, .None => node }
+                if real_id < doc.nodes.len() {
+                    doc.set_text_content(real_id, text)
+                }
+            },
+            .SetAttr { node, name, value } => {
+                let real_id = match temp_map.lookup(node) { .Some(r) => r, .None => node }
+                if real_id < doc.nodes.len() {
+                    doc.set_attribute(real_id, name, value)
+                }
+            },
+            .SetStyle { node, prop, value } => {
+                let real_id = match temp_map.lookup(node) { .Some(r) => r, .None => node }
+                if real_id < doc.nodes.len() {
+                    let prev = match doc.get_attribute(real_id, "style") { .Some(s) => s, .None => "" }
+                    let merged = if prev.len() > 0u64 { "$prev; $prop: $value" } else { "$prop: $value" }
+                    doc.set_attribute(real_id, "style", merged)
+                }
+            },
+            .CreateElement { temp_id, tag } => {
+                let real_id = doc.create_element(tag)
+                temp_map.insert(temp_id, real_id)
+            },
+            .AppendChild { parent, child } => {
+                let rp = match temp_map.lookup(parent) { .Some(r) => r, .None => parent }
+                let rc = match temp_map.lookup(child) { .Some(r) => r, .None => child }
+                if rp < doc.nodes.len() && rc < doc.nodes.len() {
+                    doc.append_child(rp, rc)
+                }
+            },
+        }
+    }
+    new_title
+}
+
+fn pick_bg_color(doc: libhtml.Document, styles: Map<u64, libcss.ComputedStyle>) -> libgfx.Rgba {
+    match doc.body() {
+        .Some(bid) => match styles.lookup(bid) {
+            .Some(bst) => if bst.background_color.a > 0u8 {
+                libgfx.Rgba { r: bst.background_color.r, g: bst.background_color.g, b: bst.background_color.b, a: 255u8 }
+            } else {
+                match doc.document_element() {
+                    .Some(hid) => match styles.lookup(hid) {
+                        .Some(hst) => if hst.background_color.a > 0u8 {
+                            libgfx.Rgba { r: hst.background_color.r, g: hst.background_color.g, b: hst.background_color.b, a: 255u8 }
+                        } else { libgfx.Rgba.white() },
+                        .None => libgfx.Rgba.white(),
+                    },
+                    .None => libgfx.Rgba.white(),
+                }
+            },
+            .None => libgfx.Rgba.white(),
+        },
+        .None => libgfx.Rgba.white(),
+    }
+}
+
+fn rebuild_render_state(mut p: Page) {
+    let styles = libcss.resolve_styles(p.doc, p.author_sheets, p.viewport_w, p.viewport_h)
+    let bg = pick_bg_color(p.doc, styles)
+    let root_id = match p.doc.body() {
+        .Some(bid) => bid,
+        .None => match p.doc.document_element() {
+            .Some(hid) => hid,
+            .None => p.doc.root,
+        },
+    }
+    let (tree, _nid) = build_layout_tree(p.doc, styles, p.img_map, root_id, 0u64)
+    layout_box(mut tree, 0.0, 0.0, p.viewport_w, p.viewport_w, p.viewport_h)
+
+    let hits: Vec<HitBox> = []
+    let hrefs: Vec<str> = []
+    collect_hit_boxes(tree, mut hits, mut hrefs)
+
+    let existing_imgs = move p.display_list.images
+    let dl = libgfx.DisplayList { commands: [], images: move existing_imgs }
+    dl.push(.FillRect {
+        rect: libgfx.Rect { x: 0.0, y: 0.0, w: p.viewport_w, h: max_f64(p.viewport_h, tree.margin_box.h) },
+        color: bg,
+    })
+    paint_layout_tree(tree, mut dl)
+
+    p.content_height = max_f64(p.viewport_h, tree.margin_box.h)
+    p.dom_node_count = p.doc.nodes.len()
+    p.layout_box_count = count_layout_boxes(tree)
+    p.styles = move styles
+    p.layout = move tree
+    p.display_list = move dl
+    p.hit_boxes = move hits
+    p.hrefs = move hrefs
+    p.bg_color = bg
+}
+
+pub fn Page.load_html(url_str: str, html: str, viewport_w: f64, viewport_h: f64) -> Page {
+    let doc = libhtml.parse(html)
+    let title = doc.title()
+
+    let author_sheets: Vec<libcss.Stylesheet> = []
+    let raw_styles = doc.inline_styles()
+    for css in move raw_styles {
+        let sheet = libcss.parse_stylesheet_for_viewport(css, viewport_w, viewport_h, false)
+        author_sheets.push(move sheet)
+    }
+
+    let vm = libjs.Vm.new()
+    let snap = build_dom_snapshot(doc)
+    vm.load_dom(move snap, title)
+    let scripts = doc.inline_scripts()
+    for code in move scripts {
+        let _r = vm.eval(code)
+    }
+    let ops = vm.take_dom_ops()
+    match apply_dom_ops(mut doc, move ops) {
+        .Some(t) => { title = move t },
+        .None => {},
+    }
+
+    let console_log = vm.console_log.clone()
+    let last_err = vm.last_error.clone()
+
+    let placeholder_box = LayoutBox {
+        id: 0u64,
+        kind: .Block,
+        node_id: 0u64,
+        tag: "body",
+        text: "",
+        href: .None,
+        image_idx: .None,
+        style: libcss.ComputedStyle.default(),
+        margin_box: empty_rect(),
+        border_box: empty_rect(),
+        content_box: empty_rect(),
+        children: [],
+    }
+    let p = Page {
+        url: url_str.clone(),
+        title: if title.len() > 0u64 { move title } else { url_str.clone() },
+        status: 200u16,
+        viewport_w,
+        viewport_h,
+        doc: move doc,
+        styles: Map.new(),
+        layout: move placeholder_box,
+        display_list: libgfx.DisplayList.new(),
+        hit_boxes: [],
+        hrefs: [],
+        js_vm: move vm,
+        console_log: move console_log,
+        last_js_error: move last_err,
+        bg_color: libgfx.Rgba.white(),
+        author_sheets: move author_sheets,
+        img_map: Map.new(),
+        content_height: viewport_h,
+        dom_node_count: 0u64,
+        layout_box_count: 0u64,
+    }
+    rebuild_render_state(mut p)
+    p
+}
+
+fn error_html(url_str: str, msg: str) -> str {
+    "<!DOCTYPE html><html><head><title>Error loading page</title><style>body { background-color: #161b22; color: #e6edf3; padding: 32px; font-family: sans-serif; } h1 { color: #ff7b72; } .card { background-color: #0d1117; border-width: 1px; border-color: #30363d; border-radius: 8px; padding: 20px; } a { color: #58a6ff; }</style></head><body><div class=\"card\"><h1>Failed to load page</h1><p>URL: $url_str</p><p>Error: $msg</p><a href=\"about:bloodbird\">Back to about:bloodbird</a></div></body></html>"
+}
+
+pub fn Page.load_url(url_str: str, viewport_w: f64, viewport_h: f64) -> Page needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let base_res: Result<liburl.Url, str> = try { Result.Ok(liburl.parse(url_str)?) } catch { liburl.UrlError { message } => Result.Err(message) }
+    match move base_res {
+        .Err(msg) => {
+            let p = Page.load_html(url_str, error_html(url_str, msg), viewport_w, viewport_h)
+            p.status = 0u16
+            return p
+        },
+        .Ok(base_url) => {
+            let resp_res: Result<libhttp.Response, str> = try { Result.Ok(libhttp.fetch(base_url)?) } catch { libhttp.HttpError { message } => Result.Err(message) }
+            match move resp_res {
+                .Err(msg) => {
+                    let p = Page.load_html(url_str, error_html(url_str, msg), viewport_w, viewport_h)
+                    p.status = 0u16
+                    return p
+                },
+                .Ok(resp) => {
+                    let final_url_str = resp.final_url.clone()
+                    let status = resp.status
+                    let body_text = libhttp.response_text(resp)
+                    let doc = libhtml.parse(body_text)
+                    let title = doc.title()
+
+                    let author_sheets: Vec<libcss.Stylesheet> = []
+                    // Fetch external stylesheets (<link rel="stylesheet">)
+                    let link_hrefs = doc.stylesheet_links()
+                    let parsed_final: Option<liburl.Url> = try { Option.Some(liburl.parse(final_url_str)?) } catch { liburl.UrlError { .. } => Option.None }
+                    for href in move link_hrefs {
+                        let resolved: Option<liburl.Url> = match parsed_final {
+                            .Some(b) => try { Option.Some(liburl.parse_with_base(href, b)?) } catch { liburl.UrlError { .. } => Option.None },
+                            .None => try { Option.Some(liburl.parse(href)?) } catch { liburl.UrlError { .. } => Option.None },
+                        }
+                        if resolved is .Some(su) {
+                            let sr: Option<libhttp.Response> = try { Option.Some(libhttp.fetch(su)?) } catch { libhttp.HttpError { .. } => Option.None }
+                            if sr is .Some(sresp) {
+                                let css_txt = libhttp.response_text(sresp)
+                                let sheet = libcss.parse_stylesheet_for_viewport(css_txt, viewport_w, viewport_h, false)
+                                author_sheets.push(move sheet)
+                            }
+                        }
+                    }
+
+                    // Inline <style> sheets
+                    let raw_styles = doc.inline_styles()
+                    for css in move raw_styles {
+                        let sheet = libcss.parse_stylesheet_for_viewport(css, viewport_w, viewport_h, false)
+                        author_sheets.push(move sheet)
+                    }
+
+                    // Fetch & decode <img> elements
+                    let dl = libgfx.DisplayList.new()
+                    let img_map: Map<u64, u64> = Map.new()
+                    let img_nodes = doc.get_elements_by_tag_name("img")
+                    for img_id in img_nodes {
+                        if doc.get_attribute(img_id, "src") is .Some(src) {
+                            let resolved: Option<liburl.Url> = match parsed_final {
+                                .Some(b) => try { Option.Some(liburl.parse_with_base(src, b)?) } catch { liburl.UrlError { .. } => Option.None },
+                                .None => try { Option.Some(liburl.parse(src)?) } catch { liburl.UrlError { .. } => Option.None },
+                            }
+                            if resolved is .Some(iu) {
+                                let ir: Option<libhttp.Response> = try { Option.Some(libhttp.fetch(iu)?) } catch { libhttp.HttpError { .. } => Option.None }
+                                if ir is .Some(iresp) {
+                                    if libgfx.decode_image_bytes(iresp.body.view_of()) is .Some(dec) {
+                                        let idx = dl.add_image(move dec)
+                                        img_map.insert(img_id, idx)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Execute inline <script> elements
+                    let vm = libjs.Vm.new()
+                    let snap = build_dom_snapshot(doc)
+                    vm.load_dom(move snap, title)
+                    let scripts = doc.inline_scripts()
+                    for code in move scripts {
+                        let _r = vm.eval(code)
+                    }
+                    let ops = vm.take_dom_ops()
+                    match apply_dom_ops(mut doc, move ops) {
+                        .Some(t) => { title = move t },
+                        .None => {},
+                    }
+
+                    let console_log = vm.console_log.clone()
+                    let last_err = vm.last_error.clone()
+                    let placeholder_box = LayoutBox {
+                        id: 0u64,
+                        kind: .Block,
+                        node_id: 0u64,
+                        tag: "body",
+                        text: "",
+                        href: .None,
+                        image_idx: .None,
+                        style: libcss.ComputedStyle.default(),
+                        margin_box: empty_rect(),
+                        border_box: empty_rect(),
+                        content_box: empty_rect(),
+                        children: [],
+                    }
+                    let p = Page {
+                        url: final_url_str.clone(),
+                        title: if title.len() > 0u64 { move title } else { final_url_str },
+                        status,
+                        viewport_w,
+                        viewport_h,
+                        doc: move doc,
+                        styles: Map.new(),
+                        layout: move placeholder_box,
+                        display_list: move dl,
+                        hit_boxes: [],
+                        hrefs: [],
+                        js_vm: move vm,
+                        console_log: move console_log,
+                        last_js_error: move last_err,
+                        bg_color: libgfx.Rgba.white(),
+                        author_sheets: move author_sheets,
+                        img_map: move img_map,
+                        content_height: viewport_h,
+                        dom_node_count: 0u64,
+                        layout_box_count: 0u64,
+                    }
+                    rebuild_render_state(mut p)
+                    return p
+                },
+            }
+        },
+    }
+}
+
+pub fn Page.resolve_href(p: Page, href: str) -> str {
+    let base_res: Option<liburl.Url> = try { Option.Some(liburl.parse(p.url)?) } catch { liburl.UrlError { .. } => Option.None }
+    match base_res {
+        .Some(base) => {
+            let r: Option<liburl.Url> = try { Option.Some(liburl.parse_with_base(href, base)?) } catch { liburl.UrlError { .. } => Option.None }
+            match r {
+                .Some(u) => liburl.serialize(u),
+                .None => href.clone(),
+            }
+        },
+        .None => href.clone(),
+    }
+}
+
+pub fn Page.click_at(mut p: Page, x: f64, y: f64) -> ClickResult {
+    // Walk in reverse so inner/topmost elements win
+    let i = p.hit_boxes.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let hb = p.hit_boxes[i]
+        let r = hb.rect
+        if x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h {
+            if hb.is_button {
+                p.js_vm.call_click(hb.node_id)
+                let ops = p.js_vm.take_dom_ops()
+                match apply_dom_ops(mut p.doc, move ops) {
+                    .Some(t) => { p.title = move t },
+                    .None => {},
+                }
+                p.console_log = p.js_vm.console_log.clone()
+                p.last_js_error = p.js_vm.last_error.clone()
+                rebuild_render_state(mut p)
+                return .ScriptRan
+            }
+            if hb.is_link {
+                if hb.href_idx is .Some(hi) {
+                    if hi < p.hrefs.len() {
+                        let resolved = p.resolve_href(p.hrefs[hi])
+                        return .Navigate(move resolved)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn Page.click_node(mut p: Page, node_id: u64) {
+    p.js_vm.call_click(node_id)
+    let ops = p.js_vm.take_dom_ops()
+    match apply_dom_ops(mut p.doc, move ops) {
+        .Some(t) => { p.title = move t },
+        .None => {},
+    }
+    p.console_log = p.js_vm.console_log.clone()
+    p.last_js_error = p.js_vm.last_error.clone()
+    rebuild_render_state(mut p)
+}
+
+pub fn Page.dump_dom(p: Page) -> str {
+    libhtml.dump_dom(p.doc)
+}
+
+pub fn Page.dump_layout(p: Page) -> str {
+    dump_layout_tree(p.layout)
+}
+
+pub fn Page.dump_text(p: Page) -> str {
+    dump_text_tree(p.layout)
+}
+
+pub fn Page.render_framebuffer(p: Page) -> libgfx.Framebuffer {
+    let w = std.num.clamp(p.viewport_w, 1.0, 4096.0).to_u32()
+    let h = std.num.clamp(p.viewport_h, 1.0, 4096.0).to_u32()
+    libgfx.rasterize(p.display_list, w, h, p.bg_color)
+}
+
+pub fn Page.render_png(p: Page, path: str) needs { std.sys.Fs } fails { libgfx.GfxError } {
+    let fb = p.render_framebuffer()
+    libgfx.save_png(fb, path)?
+}

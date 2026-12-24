@@ -1,0 +1,299 @@
+namespace libhtml;
+
+test "doctype html standards mode" {
+    let doc = parse("<!DOCTYPE html><html><head><title>Hi</title></head><body><p>Hello</p></body></html>")
+    assert doc.doctype == "html"
+    assert !doc.quirks_mode
+    assert doc.title() == "Hi"
+    assert doc.head().is_some()
+    assert doc.body().is_some()
+    assert doc.document_element().is_some()
+}
+
+test "quirks mode detection" {
+    let no_dt = parse("<p>no doctype</p>")
+    assert no_dt.quirks_mode
+
+    let bad_dt = parse("<!DOCTYPE bogus><html><body>hi</body></html>")
+    assert bad_dt.quirks_mode
+
+    let html4_quirk = parse("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\"><html><body>x</body></html>")
+    assert html4_quirk.quirks_mode
+
+    let html4_strict_sys = parse("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\"><html><body>x</body></html>")
+    assert !html4_strict_sys.quirks_mode
+
+    let legacy = parse("<!DOCTYPE html SYSTEM \"about:legacy-compat\"><html><body>x</body></html>")
+    assert !legacy.quirks_mode
+}
+
+test "implicit html head body creation" {
+    let doc = parse("<p>Hello world</p>")
+    let .Some(de) = doc.document_element() else {
+        assert false
+        return
+    }
+    assert doc.nodes[de].tag == "html"
+    let .Some(h) = doc.head() else {
+        assert false
+        return
+    }
+    assert doc.nodes[h].tag == "head"
+    let .Some(b) = doc.body() else {
+        assert false
+        return
+    }
+    assert doc.nodes[b].tag == "body"
+    let ps = doc.get_elements_by_tag_name("p")
+    assert ps.len() == 1u64
+    assert doc.text_content(ps[0u64]) == "Hello world"
+    assert doc.nodes[ps[0u64]].parent == .Some(b)
+}
+
+test "head elements route into head before body" {
+    let doc = parse("<title>My Page</title><meta charset=\"utf-8\"><link rel=\"stylesheet\" href=\"main.css\"><style>p { color: red }</style><p>Body text</p>")
+    let .Some(h) = doc.head() else {
+        assert false
+        return
+    }
+    let .Some(b) = doc.body() else {
+        assert false
+        return
+    }
+    assert doc.title() == "My Page"
+    assert doc.nodes[h].children.len() == 4u64
+    assert doc.nodes[b].children.len() == 1u64
+    let styles = doc.inline_styles()
+    assert styles.len() == 1u64
+    assert styles[0u64] == "p { color: red }"
+    let links = doc.stylesheet_links()
+    assert links.len() == 1u64
+    assert links[0u64] == "main.css"
+}
+
+test "void elements do not nest" {
+    let doc = parse("<!DOCTYPE html><div><br><hr><img src=\"a.png\"><input type=\"text\" disabled><meta name=\"x\"><span>after</span></div>")
+    let divs = doc.get_elements_by_tag_name("div")
+    assert divs.len() == 1u64
+    let d = divs[0u64]
+    assert doc.nodes[d].children.len() == 6u64
+    let spans = doc.get_elements_by_tag_name("span")
+    assert spans.len() == 1u64
+    assert doc.nodes[spans[0u64]].parent == .Some(d)
+}
+
+test "p auto-closing on block tags" {
+    let doc = parse("<!DOCTYPE html><p>one<div>two</div><p>three<p>four<h1>five</h1><p>six<ul><li>a</li></ul>")
+    let ps = doc.get_elements_by_tag_name("p")
+    assert ps.len() == 4u64
+    assert doc.text_content(ps[0u64]) == "one"
+    assert doc.text_content(ps[1u64]) == "three"
+    assert doc.text_content(ps[2u64]) == "four"
+    assert doc.text_content(ps[3u64]) == "six"
+    let divs = doc.get_elements_by_tag_name("div")
+    assert divs.len() == 1u64
+    assert doc.nodes[divs[0u64]].parent == doc.body()
+}
+
+test "li dt dd auto-closing" {
+    let doc = parse("<!DOCTYPE html><ul><li>one<li>two<li>three</ul><dl><dt>k1<dd>v1<dt>k2<dd>v2</dl>")
+    let lis = doc.get_elements_by_tag_name("li")
+    assert lis.len() == 3u64
+    assert doc.text_content(lis[0u64]) == "one"
+    assert doc.text_content(lis[1u64]) == "two"
+    assert doc.text_content(lis[2u64]) == "three"
+    let dts = doc.get_elements_by_tag_name("dt")
+    let dds = doc.get_elements_by_tag_name("dd")
+    assert dts.len() == 2u64
+    assert dds.len() == 2u64
+    assert doc.text_content(dts[0u64]) == "k1"
+    assert doc.text_content(dds[0u64]) == "v1"
+    assert doc.text_content(dts[1u64]) == "k2"
+    assert doc.text_content(dds[1u64]) == "v2"
+}
+
+test "nested tables and tr td th auto-closing" {
+    let html = "<!DOCTYPE html><table><tr><th>H1<th>H2<tr><td>A<td><table><tr><td>inner1<td>inner2</table><tr><td>C<td>D</table>"
+    let doc = parse(html)
+    let tables = doc.get_elements_by_tag_name("table")
+    assert tables.len() == 2u64
+    let ths = doc.get_elements_by_tag_name("th")
+    assert ths.len() == 2u64
+    assert doc.text_content(ths[0u64]) == "H1"
+    assert doc.text_content(ths[1u64]) == "H2"
+    let trs = doc.get_elements_by_tag_name("tr")
+    assert trs.len() == 4u64
+    let tds = doc.get_elements_by_tag_name("td")
+    assert tds.len() == 6u64
+    assert doc.nodes[tables[1u64]].parent == .Some(tds[1u64])
+    assert doc.text_content(tds[2u64]) == "inner1"
+    assert doc.text_content(tds[3u64]) == "inner2"
+    assert doc.text_content(tds[4u64]) == "C"
+    assert doc.text_content(tds[5u64]) == "D"
+}
+
+test "script rawtext preserves angle brackets and &&" {
+    let html = "<!DOCTYPE html><html><head><script src=\"app.js\"></script></head><body><script>if (a < b && c > 0) { x = \"</div\"; }</SCRIPT></body></html>"
+    let doc = parse(html)
+    let ext = doc.external_scripts()
+    assert ext.len() == 1u64
+    assert ext[0u64] == "app.js"
+    let inl = doc.inline_scripts()
+    assert inl.len() == 1u64
+    assert inl[0u64] == "if (a < b && c > 0) { x = \"</div\"; }"
+}
+
+test "style rawtext" {
+    let html = "<!DOCTYPE html><style>div > p { content: \"a & b\"; }</STYLE><p>hi</p>"
+    let doc = parse(html)
+    let styles = doc.inline_styles()
+    assert styles.len() == 1u64
+    assert styles[0u64] == "div > p { content: \"a & b\"; }"
+}
+
+test "title rcdata decodes entities" {
+    let doc = parse("<!DOCTYPE html><title>Tom &amp; Jerry &mdash; &#65;&#x21;</TITLE><p>body</p>")
+    assert doc.title() == "Tom & Jerry — A!"
+}
+
+test "decode_entities named decimal hex" {
+    assert decode_entities("&amp;&lt;&gt;&quot;&apos;") == "&<>\"'"
+    assert decode_entities("&nbsp;&copy;&mdash;&ndash;&hellip;") == "\u{00A0}©—–…"
+    assert decode_entities("&laquo;&raquo;&times;&middot;&bull;") == "«»×·•"
+    assert decode_entities("&rarr;&larr;&trade;&reg;&euro;&pound;&yen;&deg;&plusmn;") == "→←™®€£¥°±"
+    assert decode_entities("&#65; &#x42; &#x1F4A9;") == "A B 💩"
+    assert decode_entities("plain & unknown &foo; text") == "plain & unknown &foo; text"
+    assert decode_entities("&#x0;") == "\u{FFFD}"
+    assert decode_entities("&#x110000;") == "\u{FFFD}"
+}
+
+test "comments" {
+    let doc = parse("<!DOCTYPE html><!-- top comment --><html><body><!-- inner --><p>x</p></body></html>")
+    let found_top = false
+    for cid in doc.nodes[doc.root].children {
+        if doc.nodes[cid].kind == .Comment && doc.nodes[cid].text == " top comment " {
+            found_top = true
+        }
+    }
+    assert found_top
+    let .Some(b) = doc.body() else {
+        assert false
+        return
+    }
+    let found_inner = false
+    for cid in doc.nodes[b].children {
+        if doc.nodes[cid].kind == .Comment && doc.nodes[cid].text == " inner " {
+            found_inner = true
+        }
+    }
+    assert found_inner
+}
+
+test "attribute quoting duplicate ignoring and lowercasing" {
+    let html = "<!DOCTYPE html><DIV ID=\"first\" id=\"second\" data-s='a&amp;b' data-u=hello CHECKED>ok</DIV>"
+    let doc = parse(html)
+    let divs = doc.get_elements_by_tag_name("DIV")
+    assert divs.len() == 1u64
+    let d = divs[0u64]
+    assert doc.nodes[d].tag == "div"
+    assert doc.get_attribute(d, "ID") == .Some("first")
+    assert doc.get_attribute(d, "id") == .Some("first")
+    assert doc.get_attribute(d, "data-s") == .Some("a&b")
+    assert doc.get_attribute(d, "data-u") == .Some("hello")
+    assert doc.has_attribute(d, "checked")
+    assert doc.get_attribute(d, "checked") == .Some("")
+    assert !doc.has_attribute(d, "missing")
+}
+
+test "class name query and stylesheet links filtering" {
+    let html = "<!DOCTYPE html><head><link rel=\"icon\" href=\"fav.ico\"><link rel=\"ALTERNATE stylesheet\" href=\"alt.css\"></head><body><p class=\"foo bar\">1</p><p class=\"foobar\">2</p><p class=\"bar\tbaz\">3</p></body>"
+    let doc = parse(html)
+    let links = doc.stylesheet_links()
+    assert links.len() == 1u64
+    assert links[0u64] == "alt.css"
+    let bars = doc.get_elements_by_class_name("bar")
+    assert bars.len() == 2u64
+    assert doc.text_content(bars[0u64]) == "1"
+    assert doc.text_content(bars[1u64]) == "3"
+}
+
+test "dom mutations and reparenting" {
+    let doc = Document.new()
+    let html = doc.create_element("HTML")
+    let body = doc.create_element("body")
+    let a = doc.create_element("div")
+    let b = doc.create_element("div")
+    let p = doc.create_element("p")
+    doc.append_child(doc.root, html)
+    doc.append_child(html, body)
+    doc.append_child(body, a)
+    doc.append_child(body, b)
+    doc.append_child(a, p)
+    doc.set_attribute(p, "ID", "moved")
+    doc.set_text_content(p, "initial")
+    assert doc.text_content(p) == "initial"
+    assert doc.get_element_by_id("moved") == .Some(p)
+    // Reparent p from a to b.
+    doc.append_child(b, p)
+    assert doc.nodes[a].children.len() == 0u64
+    assert doc.nodes[b].children.len() == 1u64
+    assert doc.nodes[p].parent == .Some(b)
+    // Replace text content.
+    doc.set_text_content(p, "updated")
+    assert doc.nodes[p].children.len() == 1u64
+    assert doc.text_content(p) == "updated"
+    // Update existing attribute case-insensitively.
+    doc.set_attribute(p, "id", "moved2")
+    assert doc.get_element_by_id("moved").is_none()
+    assert doc.get_element_by_id("moved2") == .Some(p)
+    // Remove child.
+    doc.remove_child(b, p)
+    assert doc.nodes[b].children.len() == 0u64
+    assert doc.nodes[p].parent.is_none()
+}
+
+test "dump_dom format" {
+    let doc = parse("<!DOCTYPE html><html><head><title>T</title></head><body><!-- c --><p id=\"x\">hi</p></body></html>")
+    let expected = "#document\n  <!DOCTYPE html>\n  <html>\n    <head>\n      <title>\n        #text \"T\"\n    <body>\n      <!-- c -->\n      <p id=\"x\">\n        #text \"hi\"\n"
+    let actual = dump_dom(doc)
+    assert actual == expected
+}
+
+test "graceful recovery on mismatched and unclosed tags" {
+    let doc = parse("<!DOCTYPE html><div><span><b>hi</span></i><p>end")
+    let bs = doc.get_elements_by_tag_name("b")
+    assert bs.len() == 1u64
+    let ps = doc.get_elements_by_tag_name("p")
+    assert ps.len() == 1u64
+    assert doc.text_content(ps[0u64]) == "end"
+}
+
+test "empty input and late head element routing" {
+    let empty = parse("")
+    assert empty.quirks_mode
+    assert empty.document_element().is_some()
+    assert empty.head().is_some()
+    assert empty.body().is_some()
+
+    let late = parse("<!DOCTYPE html><head><title>T</title></head><style>body{margin:0}</style><script src=\"x.js\"></Script ><body><script>1<2</script></body>")
+    assert late.inline_styles().len() == 1u64
+    assert late.external_scripts().len() == 1u64
+    assert late.inline_scripts().len() == 1u64
+    assert late.inline_scripts()[0u64] == "1<2"
+    let .Some(h) = late.head() else {
+        assert false
+        return
+    }
+    assert late.nodes[h].children.len() == 3u64
+    let .Some(b) = late.body() else {
+        assert false
+        return
+    }
+    assert late.nodes[b].children.len() == 1u64
+}
+
+test "decode_entities handles surrogate and whitespace boundary" {
+    assert decode_entities("&#xD800;") == "\u{FFFD}"
+    assert decode_entities("a & b &amp; c") == "a & b & c"
+    assert decode_entities("&foo&amp;") == "&foo&"
+}

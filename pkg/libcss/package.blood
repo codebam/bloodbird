@@ -1,0 +1,9 @@
+/// CSS parser, colors, UA defaults, and cascade (port of Ladybird LibWeb/CSS).
+Package {
+    name: "libcss"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "libhtml" },
+    ]
+}

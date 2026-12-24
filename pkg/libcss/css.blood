@@ -1,0 +1,300 @@
+namespace libcss;
+
+// Common byte and ASCII string helpers shared across libcss.
+
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+pub fn is_ident_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b >= 128u8
+}
+
+pub fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == 95u8 || b == 45u8 || b >= 128u8
+}
+
+pub fn hex_digit_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        return .Some(b - 48u8)
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return .Some(b - 55u8)
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return .Some(b - 87u8)
+    }
+    .None
+}
+
+pub fn substr_safe(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let a = if start > n { n } else { start }
+    let z = if end > n { n } else { end }
+    if z <= a {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(z - a)
+    for i in a..z {
+        out.push_byte(s.byte(i))
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+pub fn trim_ascii(s: str) -> str {
+    let n = s.len()
+    let a = loop (i: u64 = 0u64) {
+        if i >= n { break n }
+        if !is_ascii_ws(s.byte(i)) { break i }
+        continue(i + 1u64)
+    }
+    let z = loop (j: u64 = n) {
+        if j <= a { break a }
+        if !is_ascii_ws(s.byte(j - 1u64)) { break j }
+        continue(j - 1u64)
+    }
+    substr_safe(s, a, z)
+}
+
+pub fn strip_quotes(s: str) -> str {
+    let t = trim_ascii(s)
+    let n = t.len()
+    if n >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(n - 1u64)
+        if (first == 34u8 && last == 34u8) || (first == 39u8 && last == 39u8) {
+            return substr_safe(t, 1u64, n - 1u64)
+        }
+    }
+    t
+}
+
+pub fn abs_f64(x: f64) -> f64 {
+    if x < 0.0f64 { -x } else { x }
+}
+
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+pub fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+pub fn floor_f64(x: f64) -> f64 {
+    let i = x.to_i64()
+    let f = i.to_f64()
+    if f > x { f - 1.0f64 } else { f }
+}
+
+pub fn round_u8(x: f64) -> u8 {
+    let c = clamp_f64(x, 0.0f64, 255.0f64)
+    (c + 0.5f64).to_u8()
+}
+
+pub fn parse_f64_opt(raw: str) -> Option<f64> {
+    let s = trim_ascii(raw)
+    if s.is_empty() {
+        return .None
+    }
+    try {
+        .Some(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+pub fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = s.len()
+    let i = 0u64
+    let in_quote: u8 = 0u8
+    let paren_depth = 0u64
+    let start = 0u64
+    let in_tok = false
+    loop (idx: u64 = i, q: u8 = in_quote, pd: u64 = paren_depth, st: u64 = start, tok: bool = in_tok) {
+        if idx >= n {
+            if tok {
+                out.push(substr_safe(s, st, n))
+            }
+            break
+        }
+        let b = s.byte(idx)
+        if q != 0u8 {
+            if b == 92u8 && idx + 1u64 < n {
+                continue(idx + 2u64, q, pd, st, tok)
+            }
+            if b == q {
+                continue(idx + 1u64, 0u8, pd, st, tok)
+            }
+            continue(idx + 1u64, q, pd, st, tok)
+        }
+        if b == 34u8 || b == 39u8 {
+            let nst = if tok { st } else { idx }
+            continue(idx + 1u64, b, pd, nst, true)
+        }
+        if b == 40u8 {
+            let nst = if tok { st } else { idx }
+            continue(idx + 1u64, 0u8, pd + 1u64, nst, true)
+        }
+        if b == 41u8 {
+            let npd = if pd > 0u64 { pd - 1u64 } else { 0u64 }
+            let nst = if tok { st } else { idx }
+            continue(idx + 1u64, 0u8, npd, nst, true)
+        }
+        if pd == 0u64 && is_ascii_ws(b) {
+            if tok {
+                out.push(substr_safe(s, st, idx))
+            }
+            continue(idx + 1u64, 0u8, 0u64, idx + 1u64, false)
+        }
+        let nst = if tok { st } else { idx }
+        continue(idx + 1u64, 0u8, pd, nst, true)
+    }
+    out
+}
+
+pub fn split_top_level(s: str, delim: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = s.len()
+    loop (idx: u64 = 0u64, st: u64 = 0u64, q: u8 = 0u8, pd: u64 = 0u64, bd: u64 = 0u64) {
+        if idx >= n {
+            out.push(trim_ascii(substr_safe(s, st, n)))
+            break
+        }
+        let b = s.byte(idx)
+        if q != 0u8 {
+            if b == 92u8 && idx + 1u64 < n {
+                continue(idx + 2u64, st, q, pd, bd)
+            }
+            if b == q {
+                continue(idx + 1u64, st, 0u8, pd, bd)
+            }
+            continue(idx + 1u64, st, q, pd, bd)
+        }
+        if b == 34u8 || b == 39u8 {
+            continue(idx + 1u64, st, b, pd, bd)
+        }
+        if b == 40u8 {
+            continue(idx + 1u64, st, 0u8, pd + 1u64, bd)
+        }
+        if b == 41u8 {
+            let npd = if pd > 0u64 { pd - 1u64 } else { 0u64 }
+            continue(idx + 1u64, st, 0u8, npd, bd)
+        }
+        if b == 91u8 {
+            continue(idx + 1u64, st, 0u8, pd, bd + 1u64)
+        }
+        if b == 93u8 {
+            let nbd = if bd > 0u64 { bd - 1u64 } else { 0u64 }
+            continue(idx + 1u64, st, 0u8, pd, nbd)
+        }
+        if pd == 0u64 && bd == 0u64 && b == delim {
+            out.push(trim_ascii(substr_safe(s, st, idx)))
+            continue(idx + 1u64, idx + 1u64, 0u8, 0u64, 0u64)
+        }
+        continue(idx + 1u64, st, 0u8, pd, bd)
+    }
+    out
+}
+
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        let la = if ba >= 65u8 && ba <= 90u8 { ba + 32u8 } else { ba }
+        let lb = if bb >= 65u8 && bb <= 90u8 { bb + 32u8 } else { bb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+pub fn find_byte_from(s: str, target: u8, start: u64) -> Option<u64> {
+    let n = s.len()
+    loop (i: u64 = start) {
+        if i >= n { break .None }
+        if s.byte(i) == target { break .Some(i) }
+        continue(i + 1u64)
+    }
+}
+
+pub fn find_char_top_level(s: str, target: u8) -> Option<u64> {
+    let n = s.len()
+    loop (i: u64 = 0u64, q: u8 = 0u8, pd: u64 = 0u64, bd: u64 = 0u64) {
+        if i >= n { break .None }
+        let b = s.byte(i)
+        if q != 0u8 {
+            if b == 92u8 && i + 1u64 < n {
+                continue(i + 2u64, q, pd, bd)
+            }
+            if b == q {
+                continue(i + 1u64, 0u8, pd, bd)
+            }
+            continue(i + 1u64, q, pd, bd)
+        }
+        if b == 34u8 || b == 39u8 {
+            continue(i + 1u64, b, pd, bd)
+        }
+        if b == 40u8 {
+            continue(i + 1u64, 0u8, pd + 1u64, bd)
+        }
+        if b == 41u8 {
+            let npd = if pd > 0u64 { pd - 1u64 } else { 0u64 }
+            continue(i + 1u64, 0u8, npd, bd)
+        }
+        if b == 91u8 {
+            continue(i + 1u64, 0u8, pd, bd + 1u64)
+        }
+        if b == 93u8 {
+            let nbd = if bd > 0u64 { bd - 1u64 } else { 0u64 }
+            continue(i + 1u64, 0u8, pd, nbd)
+        }
+        if pd == 0u64 && bd == 0u64 && b == target {
+            break .Some(i)
+        }
+        continue(i + 1u64, 0u8, pd, bd)
+    }
+}

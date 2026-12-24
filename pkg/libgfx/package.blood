@@ -1,0 +1,11 @@
+/// DisplayList, software RGBA rasterizer, bitmap font, image/SVG (port of Ladybird LibGfx).
+Package {
+    name: "libgfx"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "image", source: .Blood },
+        Dep { name: "svg", source: .Blood },
+    ]
+}

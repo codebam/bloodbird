@@ -1,0 +1,321 @@
+namespace libgfx
+
+priv fn count_non_bg(fb: Framebuffer, bg: Rgba, x0: i32, y0: i32, x1: i32, y1: i32) -> u64 {
+    let count = 0u64
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            if Framebuffer.get_pixel(fb, x, y) != bg {
+                count = count + 1u64
+            }
+            x = x + 1i32
+        }
+        y = y + 1i32
+    }
+    count
+}
+
+test "framebuffer new clear set get and bounds" {
+    let bg = Rgba.rgb(10u8, 20u8, 30u8)
+    let fb = Framebuffer.new(16u32, 12u32, bg)
+    assert fb.width == 16u32
+    assert fb.height == 12u32
+    assert fb.pixels.len() == 16u64 * 12u64 * 4u64
+    assert Framebuffer.get_pixel(fb, 0i32, 0i32) == bg
+    assert Framebuffer.get_pixel(fb, 15i32, 11i32) == bg
+    assert Framebuffer.get_pixel(fb, -1i32, 0i32) == Rgba.transparent()
+    assert Framebuffer.get_pixel(fb, 16i32, 0i32) == Rgba.transparent()
+
+    Framebuffer.set_pixel(mut fb, -2i32, 5i32, Rgba.white())
+    Framebuffer.set_pixel(mut fb, 100i32, 5i32, Rgba.white())
+    Framebuffer.set_pixel(mut fb, 3i32, 4i32, Rgba.rgb(255u8, 0u8, 0u8))
+    assert Framebuffer.get_pixel(fb, 3i32, 4i32) == Rgba.rgb(255u8, 0u8, 0u8)
+
+    Framebuffer.clear(mut fb, Rgba.white())
+    assert Framebuffer.get_pixel(fb, 3i32, 4i32) == Rgba.white()
+}
+
+test "alpha blending opaque and semi-transparent" {
+    let fb = Framebuffer.new(8u32, 8u32, Rgba.black())
+    Framebuffer.set_pixel(mut fb, 2i32, 2i32, Rgba.rgba(255u8, 0u8, 0u8, 128u8))
+    let p = Framebuffer.get_pixel(fb, 2i32, 2i32)
+    assert p.r >= 127u8 && p.r <= 129u8
+    assert p.g == 0u8
+    assert p.b == 0u8
+    assert p.a == 255u8
+
+    Framebuffer.set_pixel(mut fb, 2i32, 2i32, Rgba.rgba(0u8, 255u8, 0u8, 0u8))
+    assert Framebuffer.get_pixel(fb, 2i32, 2i32) == p
+
+    let fb2 = Framebuffer.new(4u32, 4u32, Rgba.transparent())
+    Framebuffer.set_pixel(mut fb2, 1i32, 1i32, Rgba.rgba(0u8, 0u8, 255u8, 100u8))
+    let p2 = Framebuffer.get_pixel(fb2, 1i32, 1i32)
+    assert p2 == Rgba.rgba(0u8, 0u8, 255u8, 100u8)
+}
+
+test "fill rect and stroke rect" {
+    let dl = DisplayList.new()
+    DisplayList.push(mut dl, .FillRect {
+        rect: Rect { x: 2.0f64, y: 2.0f64, w: 6.0f64, h: 4.0f64 },
+        color: Rgba.rgb(255u8, 0u8, 0u8),
+    })
+    DisplayList.push(mut dl, .StrokeRect {
+        rect: Rect { x: 10.0f64, y: 2.0f64, w: 8.0f64, h: 8.0f64 },
+        color: Rgba.rgb(0u8, 255u8, 0u8),
+        thickness: 2.0f64,
+    })
+    let fb = rasterize(dl, 24u32, 16u32, Rgba.white())
+    assert Framebuffer.get_pixel(fb, 1i32, 2i32) == Rgba.white()
+    assert Framebuffer.get_pixel(fb, 2i32, 2i32) == Rgba.rgb(255u8, 0u8, 0u8)
+    assert Framebuffer.get_pixel(fb, 7i32, 5i32) == Rgba.rgb(255u8, 0u8, 0u8)
+    assert Framebuffer.get_pixel(fb, 8i32, 5i32) == Rgba.white()
+
+    // StrokeRect borders drawn, interior untouched
+    assert Framebuffer.get_pixel(fb, 10i32, 2i32) == Rgba.rgb(0u8, 255u8, 0u8)
+    assert Framebuffer.get_pixel(fb, 17i32, 9i32) == Rgba.rgb(0u8, 255u8, 0u8)
+    assert Framebuffer.get_pixel(fb, 14i32, 6i32) == Rgba.white()
+}
+
+test "stroke rect semi-transparent corners do not double blend" {
+    let dl = DisplayList.new()
+    DisplayList.push(mut dl, .StrokeRect {
+        rect: Rect { x: 2.0f64, y: 2.0f64, w: 8.0f64, h: 8.0f64 },
+        color: Rgba.rgba(0u8, 0u8, 255u8, 128u8),
+        thickness: 2.0f64,
+    })
+    let fb = rasterize(dl, 16u32, 16u32, Rgba.white())
+    let corner = Framebuffer.get_pixel(fb, 2i32, 2i32)
+    let edge = Framebuffer.get_pixel(fb, 5i32, 2i32)
+    assert corner == edge
+}
+
+test "fill rounded rect and stroke rounded rect" {
+    let dl = DisplayList.new()
+    DisplayList.push(mut dl, .FillRoundedRect {
+        rect: Rect { x: 4.0f64, y: 4.0f64, w: 20.0f64, h: 20.0f64 },
+        radius: 6.0f64,
+        color: Rgba.rgb(20u8, 100u8, 220u8),
+    })
+    let fb = rasterize(dl, 32u32, 32u32, Rgba.white())
+    // Center is solid fill color
+    assert Framebuffer.get_pixel(fb, 14i32, 14i32) == Rgba.rgb(20u8, 100u8, 220u8)
+    // Exact bounding-box corner is clipped out by radius
+    assert Framebuffer.get_pixel(fb, 4i32, 4i32) == Rgba.white()
+    assert Framebuffer.get_pixel(fb, 23i32, 23i32) == Rgba.white()
+}
+
+test "clip stack push and pop" {
+    let dl = DisplayList.new()
+    DisplayList.push(mut dl, .PushClip {
+        rect: Rect { x: 4.0f64, y: 4.0f64, w: 8.0f64, h: 8.0f64 },
+    })
+    DisplayList.push(mut dl, .FillRect {
+        rect: Rect { x: 0.0f64, y: 0.0f64, w: 20.0f64, h: 20.0f64 },
+        color: Rgba.rgb(255u8, 0u8, 0u8),
+    })
+    // Nested intersection clip
+    DisplayList.push(mut dl, .PushClip {
+        rect: Rect { x: 8.0f64, y: 8.0f64, w: 12.0f64, h: 12.0f64 },
+    })
+    DisplayList.push(mut dl, .FillRect {
+        rect: Rect { x: 0.0f64, y: 0.0f64, w: 20.0f64, h: 20.0f64 },
+        color: Rgba.rgb(0u8, 0u8, 255u8),
+    })
+    DisplayList.push(mut dl, .PopClip)
+    DisplayList.push(mut dl, .PopClip)
+    // Extra pop is ignored safely
+    DisplayList.push(mut dl, .PopClip)
+    DisplayList.push(mut dl, .FillRect {
+        rect: Rect { x: 0.0f64, y: 0.0f64, w: 2.0f64, h: 2.0f64 },
+        color: Rgba.rgb(0u8, 255u8, 0u8),
+    })
+    let fb = rasterize(dl, 20u32, 20u32, Rgba.white())
+    assert Framebuffer.get_pixel(fb, 2i32, 2i32) == Rgba.white()
+    assert Framebuffer.get_pixel(fb, 5i32, 5i32) == Rgba.rgb(255u8, 0u8, 0u8)
+    assert Framebuffer.get_pixel(fb, 10i32, 10i32) == Rgba.rgb(0u8, 0u8, 255u8)
+    assert Framebuffer.get_pixel(fb, 15i32, 15i32) == Rgba.white()
+    assert Framebuffer.get_pixel(fb, 0i32, 0i32) == Rgba.rgb(0u8, 255u8, 0u8)
+}
+
+test "draw line" {
+    let dl = DisplayList.new()
+    DisplayList.push(mut dl, .DrawLine {
+        x1: 2.0f64,
+        y1: 2.0f64,
+        x2: 18.0f64,
+        y2: 18.0f64,
+        color: Rgba.black(),
+        thickness: 1.5f64,
+    })
+    let fb = rasterize(dl, 24u32, 24u32, Rgba.white())
+    assert Framebuffer.get_pixel(fb, 10i32, 10i32) != Rgba.white()
+    assert Framebuffer.get_pixel(fb, 2i32, 18i32) == Rgba.white()
+}
+
+test "draw text renders A a 0 and bold underline" {
+    let bg = Rgba.white()
+    let dl = DisplayList.new()
+    DisplayList.push(mut dl, .DrawText {
+        x: 2.0f64,
+        y: 2.0f64,
+        text: "A",
+        color: Rgba.black(),
+        font_size: 16.0f64,
+        bold: false,
+        underline: false,
+    })
+    DisplayList.push(mut dl, .DrawText {
+        x: 22.0f64,
+        y: 2.0f64,
+        text: "a",
+        color: Rgba.black(),
+        font_size: 16.0f64,
+        bold: false,
+        underline: false,
+    })
+    DisplayList.push(mut dl, .DrawText {
+        x: 42.0f64,
+        y: 2.0f64,
+        text: "0",
+        color: Rgba.black(),
+        font_size: 16.0f64,
+        bold: false,
+        underline: false,
+    })
+    let fb = rasterize(dl, 64u32, 24u32, bg)
+    assert count_non_bg(fb, bg, 2i32, 2i32, 18i32, 20i32) > 0u64
+    assert count_non_bg(fb, bg, 22i32, 2i32, 38i32, 20i32) > 0u64
+    assert count_non_bg(fb, bg, 42i32, 2i32, 58i32, 20i32) > 0u64
+
+    let dl_bold = DisplayList.new()
+    DisplayList.push(mut dl_bold, .DrawText {
+        x: 2.0f64,
+        y: 2.0f64,
+        text: "A",
+        color: Rgba.black(),
+        font_size: 16.0f64,
+        bold: true,
+        underline: true,
+    })
+    let fb_bold = rasterize(dl_bold, 32u32, 24u32, bg)
+    assert count_non_bg(fb_bold, bg, 2i32, 2i32, 20i32, 20i32) > count_non_bg(fb, bg, 2i32, 2i32, 18i32, 20i32)
+    // Underline drawn below baseline row (y=2 + 7.25*2 = 16.5)
+    assert count_non_bg(fb_bold, bg, 2i32, 16i32, 18i32, 19i32) > 0u64
+}
+
+test "all printable ascii glyphs render non-empty pixels" {
+    let bg = Rgba.white()
+    let cp = 33u32
+    while cp <= 126u32 {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(cp.to_u8())
+        let ch = b.to_str()?
+        let dl = DisplayList.new()
+        DisplayList.push(mut dl, .DrawText {
+            x: 1.0f64,
+            y: 1.0f64,
+            text: move ch,
+            color: Rgba.black(),
+            font_size: 8.0f64,
+            bold: false,
+            underline: false,
+        })
+        let fb = rasterize(dl, 10u32, 10u32, bg)
+        assert count_non_bg(fb, bg, 0i32, 0i32, 10i32, 10i32) > 0u64
+        cp = cp + 1u32
+    }
+}
+
+test "measure_text_width scales linearly and matches bold" {
+    assert measure_text_width("", 16.0f64, false) == 0.0f64
+    let w1 = measure_text_width("Hi", 8.0f64, false)
+    let w2 = measure_text_width("Hi", 16.0f64, false)
+    let w4 = measure_text_width("HiHi", 16.0f64, false)
+    let wb = measure_text_width("Hi", 16.0f64, true)
+    assert w1 > 0.0f64
+    assert abs_f64(w2 - w1 * 2.0f64) < 1.0e-6f64
+    assert abs_f64(w4 - w2 * 2.0f64) < 1.0e-6f64
+    assert wb > w2
+}
+
+test "encode_png magic bytes and roundtrip decode_image_bytes" {
+    let fb = Framebuffer.new(8u32, 6u32, Rgba.rgb(12u8, 34u8, 56u8))
+    Framebuffer.set_pixel(mut fb, 3i32, 2i32, Rgba.rgb(200u8, 100u8, 50u8))
+    let png: Vec<u8> = encode_png(fb)?
+    assert png.len() >= 8u64
+    assert png[0u64] == 0x89u8
+    assert png[1u64] == 0x50u8
+    assert png[2u64] == 0x4Eu8
+    assert png[3u64] == 0x47u8
+    assert png[4u64] == 0x0Du8
+    assert png[5u64] == 0x0Au8
+    assert png[6u64] == 0x1Au8
+    assert png[7u64] == 0x0Au8
+
+    let .Some(decoded) = decode_image_bytes(png.view_of()) else {
+        assert false
+        return
+    }
+    assert decoded.width == 8u32
+    assert decoded.height == 6u32
+    assert decoded.pixels.len() == 8u64 * 6u64 * 4u64
+    let off = (2u64 * 8u64 + 3u64) * 4u64
+    assert decoded.pixels[off] == 200u8
+    assert decoded.pixels[off + 1u64] == 100u8
+    assert decoded.pixels[off + 2u64] == 50u8
+    assert decoded.pixels[off + 3u64] == 255u8
+
+    // Draw decoded image into a new display list
+    let dl = DisplayList.new()
+    let idx = DisplayList.add_image(mut dl, move decoded)
+    DisplayList.push(mut dl, .DrawImage {
+        rect: Rect { x: 2.0f64, y: 1.0f64, w: 8.0f64, h: 6.0f64 },
+        image_idx: idx,
+    })
+    let out = rasterize(dl, 12u32, 10u32, Rgba.white())
+    assert Framebuffer.get_pixel(out, 5i32, 3i32) == Rgba.rgb(200u8, 100u8, 50u8)
+}
+
+test "decode svg bytes directly and via decode_image_bytes" {
+    let svg_src = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><rect x=\"0\" y=\"0\" width=\"16\" height=\"16\" fill=\"#ff0000\"/></svg>"
+    let bytes = std.bytes.of_str(svg_src)
+    let .Some(img) = decode_svg_bytes(bytes.view_of(), 16u32, 16u32) else {
+        assert false
+        return
+    }
+    assert img.width == 16u32
+    assert img.height == 16u32
+    assert img.pixels[0u64] == 255u8
+    assert img.pixels[1u64] == 0u8
+    assert img.pixels[2u64] == 0u8
+    assert img.pixels[3u64] == 255u8
+
+    let .Some(auto_img) = decode_image_bytes(bytes.view_of()) else {
+        assert false
+        return
+    }
+    assert auto_img.width == 16u32
+    assert auto_img.height == 16u32
+    assert auto_img.pixels[0u64] == 255u8
+}
+
+test "save_png writes readable file" {
+    provide { std.sys.SystemFs } {
+        let td = try {
+            std.r#test.TempDir.new_in("/tmp", "libgfx-")?
+        } catch {
+            std.sys.IoError { .. } => { assert false; return },
+        }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "out.png")
+        let fb = Framebuffer.new(4u32, 4u32, Rgba.rgb(10u8, 20u8, 30u8))
+        save_png(fb, path)?
+        let data: Vec<u8> = std.sys.Fs.read(path)?
+        assert data.len() >= 8u64
+        assert data[0u64] == 0x89u8
+        assert data[1u64] == 0x50u8
+        assert data[2u64] == 0x4Eu8
+        assert data[3u64] == 0x47u8
+    }
+}

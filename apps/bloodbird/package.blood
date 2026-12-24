@@ -1,0 +1,18 @@
+/// Bloodbird browser binary (headless CLI + native Wayland GUI).
+Package {
+    name: "bloodbird"
+    entry: "bloodbird.main"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "liburl" },
+        Dep { name: "libhttp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "libhtml" },
+        Dep { name: "libcss" },
+        Dep { name: "libjs" },
+        Dep { name: "libgfx" },
+        Dep { name: "libweb", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.app", allow_ffi: true },
+    ]
+}

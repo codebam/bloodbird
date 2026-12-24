@@ -1,0 +1,1459 @@
+namespace libjs;
+
+// Tree-walking JavaScript VM with lexical environments (closures), heap arrays/objects,
+// DOM mirror with immediate read-after-write + dirty DomOp log, and step-limit guard.
+
+pub struct JsObject {
+    pub props: Map<str, JsValue>,
+    pub proto: Option<u64>,
+}
+
+pub struct JsFunc {
+    pub name: str,
+    pub env_id: u64,
+    pub params: Vec<FuncParamAst>,
+    pub rest_param: Option<str>,
+    pub body: u64,
+    pub is_arrow: bool,
+    pub bound_this: JsValue,
+    pub props: Map<str, JsValue>,
+}
+
+pub struct Env {
+    pub vars: Map<str, JsValue>,
+    pub consts: Set<str>,
+    pub parent: Option<u64>,
+}
+
+pub enum Flow {
+    Normal(JsValue),
+    Return(JsValue),
+    Break,
+    Continue,
+    Throw(JsValue),
+}
+
+pub struct Vm {
+    pub console_log: Vec<str>,
+    pub last_error: Option<str>,
+    pub step_count: u64,
+    pub step_limit: u64,
+    pub dom_title: str,
+    pub dom_ops: Vec<DomOp>,
+    pub dom_nodes: Vec<DomNodeSnapshot>,
+    pub click_handlers: Vec<(u64, u64)>,
+    // Internal heap & runtime state
+    pub envs: Vec<Env>,
+    pub global_env: u64,
+    pub objects: Vec<JsObject>,
+    pub arrays: Vec<Vec<JsValue>>,
+    pub funcs: Vec<JsFunc>,
+    pub ast_exprs: Vec<Expr>,
+    pub ast_stmts: Vec<Stmt>,
+    pub dom_styles: Map<u64, Map<str, str>>,
+    pub style_obj_to_node: Map<u64, u64>,
+    pub node_to_style_obj: Map<u64, u64>,
+    pub classlist_obj_to_node: Map<u64, u64>,
+    pub node_to_classlist_obj: Map<u64, u64>,
+    pub next_temp_dom_id: u64,
+    pub this_stack: Vec<JsValue>,
+    pub call_depth: u64,
+    pub max_call_depth: u64,
+    pub step_exceeded: bool,
+}
+
+pub fn Vm.new() -> Vm {
+    let g_env = Env { vars: Map.new(), consts: Set.new(), parent: .None }
+    let envs = Vec.new()
+    envs.push(move g_env)
+    let vm = Vm {
+        console_log: Vec.new(),
+        last_error: .None,
+        step_count: 0u64,
+        step_limit: 500000u64,
+        dom_title: "",
+        dom_ops: Vec.new(),
+        dom_nodes: Vec.new(),
+        click_handlers: Vec.new(),
+        envs: move envs,
+        global_env: 0u64,
+        objects: Vec.new(),
+        arrays: Vec.new(),
+        funcs: Vec.new(),
+        ast_exprs: Vec.new(),
+        ast_stmts: Vec.new(),
+        dom_styles: Map.new(),
+        style_obj_to_node: Map.new(),
+        node_to_style_obj: Map.new(),
+        classlist_obj_to_node: Map.new(),
+        node_to_classlist_obj: Map.new(),
+        next_temp_dom_id: 1000000u64,
+        this_stack: Vec.new(),
+        call_depth: 0u64,
+        max_call_depth: 256u64,
+        step_exceeded: false,
+    }
+    install_builtins(mut vm)
+    vm
+}
+
+pub fn Vm.load_dom(mut vm: Vm, move nodes: Vec<DomNodeSnapshot>, title: str) {
+    let max_id = 999999u64
+    let i = 0u64
+    while i < nodes.len() {
+        if nodes[i].id > max_id {
+            max_id = nodes[i].id
+        }
+        i = i + 1u64
+    }
+    vm.next_temp_dom_id = max_id + 1u64
+    vm.dom_nodes = move nodes
+    vm.dom_title = title.clone()
+}
+
+pub fn Vm.take_dom_ops(mut vm: Vm) -> Vec<DomOp> {
+    std.mem.take(mut vm.dom_ops)
+}
+
+pub fn Vm.eval(mut vm: Vm, source: str) -> JsValue {
+    vm.last_error = .None
+    vm.step_exceeded = false
+    let (toks, lex_err) = tokenize_all(source)
+    if lex_err is .Some(msg) {
+        vm.last_error = .Some(move msg)
+        return .Undefined
+    }
+    let exprs = std.mem.take(mut vm.ast_exprs)
+    let stmts = std.mem.take(mut vm.ast_stmts)
+    let p = Parser.new(move toks, move exprs, move stmts)
+    let body = parse_program(mut p)
+    let parse_err = move p.err
+    vm.ast_exprs = move p.exprs
+    vm.ast_stmts = move p.stmts
+    if parse_err is .Some(msg) {
+        vm.last_error = .Some(move msg)
+        return .Undefined
+    }
+    let genv = vm.global_env
+    hoist_func_decls(mut vm, body, genv)
+    let last_val = JsValue.Undefined
+    let i = 0u64
+    while i < body.len() {
+        let sid = body[i]
+        match exec_stmt(mut vm, sid, genv) {
+            .Normal(v) => {
+                last_val = move v
+            },
+            .Return(v) => {
+                last_val = move v
+                break
+            },
+            .Throw(err) => {
+                if vm.last_error is .None {
+                    let s = value_to_string(vm, err)
+                    vm.last_error = .Some(move s)
+                }
+                return .Undefined
+            },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    last_val
+}
+
+pub fn Vm.call_click(mut vm: Vm, node_id: u64) {
+    let fns = Vec.new()
+    let i = 0u64
+    while i < vm.click_handlers.len() {
+        if vm.click_handlers[i].0 == node_id {
+            fns.push(vm.click_handlers[i].1)
+        }
+        i = i + 1u64
+    }
+    if fns.len() == 0u64 {
+        return
+    }
+    let evt = alloc_object(mut vm)
+    vm.objects[evt].props.insert("type", .Str("click"))
+    vm.objects[evt].props.insert("target", .DomElement(node_id))
+    let j = 0u64
+    while j < fns.len() {
+        let args = Vec.new()
+        args.push(JsValue.Object(evt))
+        match call_js_func(mut vm, fns[j], .DomElement(node_id), move args) {
+            .Throw(err) => {
+                if vm.last_error is .None {
+                    let s = value_to_string(vm, err)
+                    vm.last_error = .Some(move s)
+                }
+                break
+            },
+            _ => {},
+        }
+        j = j + 1u64
+    }
+}
+
+pub fn alloc_object(mut vm: Vm) -> u64 {
+    let id = vm.objects.len()
+    vm.objects.push(JsObject { props: Map.new(), proto: .None })
+    id
+}
+
+pub fn alloc_array(mut vm: Vm, move items: Vec<JsValue>) -> u64 {
+    let id = vm.arrays.len()
+    vm.arrays.push(move items)
+    id
+}
+
+pub fn alloc_env(mut vm: Vm, parent: Option<u64>) -> u64 {
+    let id = vm.envs.len()
+    vm.envs.push(Env { vars: Map.new(), consts: Set.new(), parent: parent })
+    id
+}
+
+pub fn alloc_func(mut vm: Vm, move f: JsFunc) -> u64 {
+    let id = vm.funcs.len()
+    vm.funcs.push(move f)
+    id
+}
+
+pub fn find_dom_node_index(vm: Vm, node_id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < vm.dom_nodes.len() {
+        if vm.dom_nodes[i].id == node_id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn step_tick(mut vm: Vm) -> Option<Flow> {
+    vm.step_count = vm.step_count + 1u64
+    if vm.step_count > vm.step_limit {
+        vm.step_exceeded = true
+        vm.last_error = .Some("Step limit exceeded")
+        return .Some(.Throw(.Str("Step limit exceeded")))
+    }
+    .None
+}
+
+fn env_define(mut vm: Vm, env_id: u64, move name: str, move val: JsValue, is_const: bool) {
+    if env_id >= vm.envs.len() {
+        return
+    }
+    let key = name.clone()
+    vm.envs[env_id].vars.insert(move name, move val)
+    if is_const {
+        let _ = vm.envs[env_id].consts.insert(move key)
+    }
+}
+
+fn env_get(vm: Vm, env_id: u64, name: str) -> Option<JsValue> {
+    let cur = Option.Some(env_id)
+    while cur is .Some(id) {
+        if id >= vm.envs.len() {
+            break
+        }
+        let v = vm.envs[id].vars.get_cloned_str(name)
+        if v is .Some(_) {
+            return v
+        }
+        cur = vm.envs[id].parent
+    }
+    .None
+}
+
+fn env_set(mut vm: Vm, env_id: u64, move name: str, move val: JsValue) -> Option<Flow> {
+    let cur = Option.Some(env_id)
+    while cur is .Some(id) {
+        if id >= vm.envs.len() {
+            break
+        }
+        if vm.envs[id].vars.contains(name) {
+            if vm.envs[id].consts.contains(name) {
+                return .Some(.Throw(.Str("TypeError: Assignment to constant variable.")))
+            }
+            vm.envs[id].vars.insert(move name, move val)
+            return .None
+        }
+        cur = vm.envs[id].parent
+    }
+    // Sloppy-mode global assignment
+    vm.envs[vm.global_env].vars.insert(move name, move val)
+    .None
+}
+
+fn hoist_func_decls(mut vm: Vm, stmt_ids: [u64], env_id: u64) {
+    let i = 0u64
+    while i < stmt_ids.len() {
+        let sid = stmt_ids[i]
+        if sid < vm.ast_stmts.len() {
+            let s = vm.ast_stmts[sid].clone()
+            if s is .FuncDecl { name, params, rest_param, body } {
+                let fid = alloc_func(mut vm, JsFunc {
+                    name: name.clone(),
+                    env_id: env_id,
+                    params: move params,
+                    rest_param: move rest_param,
+                    body: body,
+                    is_arrow: false,
+                    bound_this: .Undefined,
+                    props: Map.new(),
+                })
+                env_define(mut vm, env_id, move name, .Function(fid), false)
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn exec_stmt(mut vm: Vm, sid: u64, env_id: u64) -> Flow {
+    let tick = step_tick(mut vm)
+    if tick is .Some(f) {
+        return f
+    }
+    if sid >= vm.ast_stmts.len() {
+        return .Normal(.Undefined)
+    }
+    let stmt = vm.ast_stmts[sid].clone()
+    match stmt {
+        .Empty => .Normal(.Undefined),
+        .Expr(eid) => eval_expr(mut vm, eid, env_id),
+        .Block(stmts) => {
+            let child_env = alloc_env(mut vm, .Some(env_id))
+            hoist_func_decls(mut vm, stmts, child_env)
+            let last = JsValue.Undefined
+            let i = 0u64
+            while i < stmts.len() {
+                match exec_stmt(mut vm, stmts[i], child_env) {
+                    .Normal(v) => { last = move v },
+                    other => { return other },
+                }
+                i = i + 1u64
+            }
+            .Normal(move last)
+        },
+        .VarDecl { kind, decls } => {
+            let is_const = kind == .Const
+            let target_env = if kind == .Var { vm.global_env } else { env_id }
+            let i = 0u64
+            while i < decls.len() {
+                let d = decls[i].clone()
+                let val = if d.init is .Some(ie) {
+                    match eval_expr(mut vm, ie, env_id) {
+                        .Normal(v) => move v,
+                        other => { return other },
+                    }
+                } else {
+                    JsValue.Undefined
+                }
+                if d.pattern_kind == 1u8 {
+                    let j = 0u64
+                    while j < d.pattern_names.len() {
+                        let pn = d.pattern_names[j].clone()
+                        if pn.len() > 0u64 {
+                            let elem = if val is .Array(aid) {
+                                if aid < vm.arrays.len() && j < vm.arrays[aid].len() {
+                                    vm.arrays[aid][j].clone()
+                                } else {
+                                    JsValue.Undefined
+                                }
+                            } else {
+                                JsValue.Undefined
+                            }
+                            env_define(mut vm, target_env, move pn, move elem, is_const)
+                        }
+                        j = j + 1u64
+                    }
+                } else if d.pattern_kind == 2u8 {
+                    let j = 0u64
+                    while j < d.pattern_names.len() {
+                        let pn = d.pattern_names[j].clone()
+                        let prop = get_property(mut vm, val, pn)
+                        env_define(mut vm, target_env, move pn, move prop, is_const)
+                        j = j + 1u64
+                    }
+                } else {
+                    env_define(mut vm, target_env, move d.name, move val, is_const)
+                }
+                i = i + 1u64
+            }
+            .Normal(.Undefined)
+        },
+        .FuncDecl { .. } => {
+            // Already hoisted in enclosing block/program
+            .Normal(.Undefined)
+        },
+        .If { cond, then_s, else_s } => {
+            let cv = match eval_expr(mut vm, cond, env_id) {
+                .Normal(v) => move v,
+                other => { return other },
+            }
+            if value_to_bool(cv) {
+                exec_stmt(mut vm, then_s, env_id)
+            } else if else_s is .Some(es) {
+                exec_stmt(mut vm, es, env_id)
+            } else {
+                .Normal(.Undefined)
+            }
+        },
+        .While { cond, body } => {
+            let last = JsValue.Undefined
+            while true {
+                let cv = match eval_expr(mut vm, cond, env_id) {
+                    .Normal(v) => move v,
+                    other => { return other },
+                }
+                if !value_to_bool(cv) {
+                    break
+                }
+                match exec_stmt(mut vm, body, env_id) {
+                    .Normal(v) => { last = move v },
+                    .Break => { break },
+                    .Continue => { continue },
+                    other => { return other },
+                }
+            }
+            .Normal(move last)
+        },
+        .DoWhile { body, cond } => {
+            let last = JsValue.Undefined
+            while true {
+                match exec_stmt(mut vm, body, env_id) {
+                    .Normal(v) => { last = move v },
+                    .Break => { break },
+                    .Continue => {},
+                    other => { return other },
+                }
+                let cv = match eval_expr(mut vm, cond, env_id) {
+                    .Normal(v) => move v,
+                    other => { return other },
+                }
+                if !value_to_bool(cv) {
+                    break
+                }
+            }
+            .Normal(move last)
+        },
+        .For { init, cond, update, body } => {
+            let loop_env = alloc_env(mut vm, .Some(env_id))
+            if init is .Some(is) {
+                match exec_stmt(mut vm, is, loop_env) {
+                    .Normal(_) => {},
+                    other => { return other },
+                }
+            }
+            let last = JsValue.Undefined
+            while true {
+                if cond is .Some(ce) {
+                    let cv = match eval_expr(mut vm, ce, loop_env) {
+                        .Normal(v) => move v,
+                        other => { return other },
+                    }
+                    if !value_to_bool(cv) {
+                        break
+                    }
+                }
+                match exec_stmt(mut vm, body, loop_env) {
+                    .Normal(v) => { last = move v },
+                    .Break => { break },
+                    .Continue => {},
+                    other => { return other },
+                }
+                if update is .Some(ue) {
+                    match eval_expr(mut vm, ue, loop_env) {
+                        .Normal(_) => {},
+                        other => { return other },
+                    }
+                }
+            }
+            .Normal(move last)
+        },
+        .ForOf { kind, var_name, iterable, body } => {
+            let iter_val = match eval_expr(mut vm, iterable, env_id) {
+                .Normal(v) => move v,
+                other => { return other },
+            }
+            let items = Vec.new()
+            match iter_val {
+                .Array(aid) => {
+                    if aid < vm.arrays.len() {
+                        items = vm.arrays[aid].clone()
+                    }
+                },
+                .Str(s) => {
+                    let chars = str_split_chars(s)
+                    let ci = 0u64
+                    while ci < chars.len() {
+                        items.push(.Str(chars[ci].clone()))
+                        ci = ci + 1u64
+                    }
+                },
+                _ => {
+                    return .Throw(.Str("TypeError: value is not iterable"))
+                },
+            }
+            let is_const = kind == .Const
+            let last = JsValue.Undefined
+            let i = 0u64
+            while i < items.len() {
+                let iter_env = alloc_env(mut vm, .Some(env_id))
+                env_define(mut vm, iter_env, var_name.clone(), items[i].clone(), is_const)
+                match exec_stmt(mut vm, body, iter_env) {
+                    .Normal(v) => { last = move v },
+                    .Break => { break },
+                    .Continue => {},
+                    other => { return other },
+                }
+                i = i + 1u64
+            }
+            .Normal(move last)
+        },
+        .ForIn { kind, var_name, obj, body } => {
+            let oval = match eval_expr(mut vm, obj, env_id) {
+                .Normal(v) => move v,
+                other => { return other },
+            }
+            let keys = get_enumerable_keys(vm, oval)
+            let is_const = kind == .Const
+            let last = JsValue.Undefined
+            let i = 0u64
+            while i < keys.len() {
+                let iter_env = alloc_env(mut vm, .Some(env_id))
+                env_define(mut vm, iter_env, var_name.clone(), .Str(keys[i].clone()), is_const)
+                match exec_stmt(mut vm, body, iter_env) {
+                    .Normal(v) => { last = move v },
+                    .Break => { break },
+                    .Continue => {},
+                    other => { return other },
+                }
+                i = i + 1u64
+            }
+            .Normal(move last)
+        },
+        .Switch { disc, cases } => {
+            let dval = match eval_expr(mut vm, disc, env_id) {
+                .Normal(v) => move v,
+                other => { return other },
+            }
+            let matched = false
+            let default_idx: Option<u64> = .None
+            let start_idx: Option<u64> = .None
+            let i = 0u64
+            while i < cases.len() {
+                let c = cases[i].clone()
+                if c.test_expr is .Some(te) {
+                    let tv = match eval_expr(mut vm, te, env_id) {
+                        .Normal(v) => move v,
+                        other => { return other },
+                    }
+                    if js_strict_eq(dval, tv) {
+                        start_idx = .Some(i)
+                        matched = true
+                        break
+                    }
+                } else if default_idx is .None {
+                    default_idx = .Some(i)
+                }
+                i = i + 1u64
+            }
+            if !matched {
+                start_idx = default_idx
+            }
+            let last = JsValue.Undefined
+            if start_idx is .Some(si) {
+                let ci = si
+                let done = false
+                while ci < cases.len() && !done {
+                    let body = cases[ci].body.clone()
+                    let bi = 0u64
+                    while bi < body.len() {
+                        match exec_stmt(mut vm, body[bi], env_id) {
+                            .Normal(v) => { last = move v },
+                            .Break => {
+                                done = true
+                                break
+                            },
+                            other => { return other },
+                        }
+                        bi = bi + 1u64
+                    }
+                    ci = ci + 1u64
+                }
+            }
+            .Normal(move last)
+        },
+        .Return(opt) => {
+            if opt is .Some(eid) {
+                match eval_expr(mut vm, eid, env_id) {
+                    .Normal(v) => .Return(move v),
+                    other => other,
+                }
+            } else {
+                .Return(.Undefined)
+            }
+        },
+        .Break => .Break,
+        .Continue => .Continue,
+        .Throw(eid) => {
+            match eval_expr(mut vm, eid, env_id) {
+                .Normal(v) => .Throw(move v),
+                other => other,
+            }
+        },
+        .Try { body, catch_param, catch_body, finally_body } => {
+            let initial = exec_stmt(mut vm, body, env_id)
+            let res = match initial {
+                .Throw(err) => {
+                    if vm.step_exceeded {
+                        return .Throw(err.clone())
+                    }
+                    if catch_body is .Some(cb) {
+                        let cenv = alloc_env(mut vm, .Some(env_id))
+                        if catch_param is .Some(cp) {
+                            env_define(mut vm, cenv, cp.clone(), err.clone(), false)
+                        }
+                        exec_stmt(mut vm, cb, cenv)
+                    } else {
+                        .Throw(err.clone())
+                    }
+                },
+                other => other,
+            }
+            if finally_body is .Some(fb) {
+                let fres = exec_stmt(mut vm, fb, env_id)
+                if !(fres is .Normal(_)) {
+                    return fres
+                }
+            }
+            res
+        },
+    }
+}
+
+pub fn eval_expr(mut vm: Vm, eid: u64, env_id: u64) -> Flow {
+    let tick = step_tick(mut vm)
+    if tick is .Some(f) {
+        return f
+    }
+    if eid >= vm.ast_exprs.len() {
+        return .Normal(.Undefined)
+    }
+    let expr = vm.ast_exprs[eid].clone()
+    match expr {
+        .Undefined => .Normal(.Undefined),
+        .Null => .Normal(.Null),
+        .Bool(b) => .Normal(.Bool(b)),
+        .Number(n) => .Normal(.Number(n)),
+        .Str(s) => .Normal(.Str(move s)),
+        .Regex { pattern, flags } => {
+            let oid = alloc_object(mut vm)
+            vm.objects[oid].props.insert("source", .Str(move pattern))
+            vm.objects[oid].props.insert("flags", .Str(move flags))
+            .Normal(.Object(oid))
+        },
+        .This => {
+            if vm.this_stack.len() > 0u64 {
+                .Normal(vm.this_stack[vm.this_stack.len() - 1u64].clone())
+            } else {
+                .Normal(.Undefined)
+            }
+        },
+        .Ident(name) => {
+            let v = env_get(vm, env_id, name)
+            if v is .Some(val) {
+                .Normal(move val)
+            } else {
+                .Throw(.Str("ReferenceError: ${name} is not defined"))
+            }
+        },
+        .Array(elems) => {
+            let out = Vec.new()
+            let i = 0u64
+            while i < elems.len() {
+                let el = elems[i]
+                let v = match eval_expr(mut vm, el.expr, env_id) {
+                    .Normal(val) => move val,
+                    other => { return other },
+                }
+                if el.is_spread {
+                    if v is .Array(aid) {
+                        if aid < vm.arrays.len() {
+                            let src = vm.arrays[aid].clone()
+                            let j = 0u64
+                            while j < src.len() {
+                                out.push(src[j].clone())
+                                j = j + 1u64
+                            }
+                        }
+                    } else if v is .Str(s) {
+                        let chars = str_split_chars(s)
+                        let j = 0u64
+                        while j < chars.len() {
+                            out.push(.Str(chars[j].clone()))
+                            j = j + 1u64
+                        }
+                    }
+                } else {
+                    out.push(move v)
+                }
+                i = i + 1u64
+            }
+            let aid = alloc_array(mut vm, move out)
+            .Normal(.Array(aid))
+        },
+        .Object(props) => {
+            let oid = alloc_object(mut vm)
+            let i = 0u64
+            while i < props.len() {
+                let pr = props[i].clone()
+                let v = match eval_expr(mut vm, pr.value, env_id) {
+                    .Normal(val) => move val,
+                    other => { return other },
+                }
+                if pr.is_spread {
+                    copy_object_props(mut vm, oid, v)
+                } else {
+                    let key = if pr.key_expr is .Some(ke) {
+                        let kv = match eval_expr(mut vm, ke, env_id) {
+                            .Normal(val) => move val,
+                            other => { return other },
+                        }
+                        value_to_string(vm, kv)
+                    } else {
+                        move pr.key
+                    }
+                    vm.objects[oid].props.insert(move key, move v)
+                }
+                i = i + 1u64
+            }
+            .Normal(.Object(oid))
+        },
+        .Template { parts, exprs } => {
+            let out = ""
+            let i = 0u64
+            while i < parts.len() {
+                out.push(parts[i])
+                if i < exprs.len() {
+                    let v = match eval_expr(mut vm, exprs[i], env_id) {
+                        .Normal(val) => move val,
+                        other => { return other },
+                    }
+                    out.push(value_to_string(vm, v))
+                }
+                i = i + 1u64
+            }
+            .Normal(.Str(move out))
+        },
+        .Function { name, params, rest_param, body, is_arrow } => {
+            let bt = if is_arrow && vm.this_stack.len() > 0u64 {
+                vm.this_stack[vm.this_stack.len() - 1u64].clone()
+            } else {
+                JsValue.Undefined
+            }
+            let fid = alloc_func(mut vm, JsFunc {
+                name: move name,
+                env_id: env_id,
+                params: move params,
+                rest_param: move rest_param,
+                body: body,
+                is_arrow: is_arrow,
+                bound_this: move bt,
+                props: Map.new(),
+            })
+            .Normal(.Function(fid))
+        },
+        .Unary { op, arg } => {
+            if op == .Typeof {
+                // typeof undeclared_var must return "undefined", not throw!
+                if arg < vm.ast_exprs.len() {
+                    let ae = vm.ast_exprs[arg].clone()
+                    if ae is .Ident(name) {
+                        let vopt = env_get(vm, env_id, name)
+                        if vopt is .Some(val) {
+                            return .Normal(.Str(value_typeof(val)))
+                        }
+                        return .Normal(.Str("undefined"))
+                    }
+                }
+                let v = match eval_expr(mut vm, arg, env_id) {
+                    .Normal(val) => move val,
+                    other => { return other },
+                }
+                return .Normal(.Str(value_typeof(v)))
+            }
+            if op == .Delete {
+                let _ = eval_expr(mut vm, arg, env_id)
+                return .Normal(.Bool(true))
+            }
+            let v = match eval_expr(mut vm, arg, env_id) {
+                .Normal(val) => move val,
+                other => { return other },
+            }
+            match op {
+                .Not => .Normal(.Bool(!value_to_bool(v))),
+                .Neg => .Normal(.Number(-value_to_number(v))),
+                .Pos => .Normal(.Number(value_to_number(v))),
+                .BitNot => {
+                    let n = value_to_i64_clamp(v)
+                    .Normal(.Number((n ^ -1i64).to_f64()))
+                },
+                .Void => .Normal(.Undefined),
+                _ => .Normal(.Undefined),
+            }
+        },
+        .Update { op_inc, prefix, arg } => {
+            let delta = if op_inc { 1.0f64 } else { -1.0f64 }
+            let cur = match eval_expr(mut vm, arg, env_id) {
+                .Normal(val) => move val,
+                other => { return other },
+            }
+            let old_n = value_to_number(cur)
+            let new_n = old_n + delta
+            let err = assign_target(mut vm, arg, .Number(new_n), env_id)
+            if err is .Some(f) {
+                return f
+            }
+            .Normal(.Number(if prefix { new_n } else { old_n }))
+        },
+        .Binary { op, left, right } => {
+            let lv = match eval_expr(mut vm, left, env_id) {
+                .Normal(val) => move val,
+                other => { return other },
+            }
+            let rv = match eval_expr(mut vm, right, env_id) {
+                .Normal(val) => move val,
+                other => { return other },
+            }
+            eval_binary(mut vm, op, lv, rv)
+        },
+        .Logical { op, left, right } => {
+            let lv = match eval_expr(mut vm, left, env_id) {
+                .Normal(val) => move val,
+                other => { return other },
+            }
+            match op {
+                .And => {
+                    if !value_to_bool(lv) {
+                        .Normal(move lv)
+                    } else {
+                        eval_expr(mut vm, right, env_id)
+                    }
+                },
+                .Or => {
+                    if value_to_bool(lv) {
+                        .Normal(move lv)
+                    } else {
+                        eval_expr(mut vm, right, env_id)
+                    }
+                },
+                .Nullish => {
+                    if !is_nullish(lv) {
+                        .Normal(move lv)
+                    } else {
+                        eval_expr(mut vm, right, env_id)
+                    }
+                },
+            }
+        },
+        .Ternary { cond, then_expr, else_expr } => {
+            let cv = match eval_expr(mut vm, cond, env_id) {
+                .Normal(val) => move val,
+                other => { return other },
+            }
+            if value_to_bool(cv) {
+                eval_expr(mut vm, then_expr, env_id)
+            } else {
+                eval_expr(mut vm, else_expr, env_id)
+            }
+        },
+        .Assign { op, target, value } => {
+            let rhs = match eval_expr(mut vm, value, env_id) {
+                .Normal(val) => move val,
+                other => { return other },
+            }
+            let new_val = if op == .Assign {
+                move rhs
+            } else {
+                let lhs = match eval_expr(mut vm, target, env_id) {
+                    .Normal(val) => move val,
+                    other => { return other },
+                }
+                match op {
+                    .AddAssign => {
+                        match eval_binary(mut vm, .Add, lhs, rhs) {
+                            .Normal(v) => move v,
+                            other => { return other },
+                        }
+                    },
+                    .SubAssign => JsValue.Number(value_to_number(lhs) - value_to_number(rhs)),
+                    .MulAssign => JsValue.Number(value_to_number(lhs) * value_to_number(rhs)),
+                    .DivAssign => JsValue.Number(value_to_number(lhs) / value_to_number(rhs)),
+                    .ModAssign => JsValue.Number(value_to_number(lhs) % value_to_number(rhs)),
+                    _ => move rhs,
+                }
+            }
+            let err = assign_target(mut vm, target, new_val.clone(), env_id)
+            if err is .Some(f) {
+                return f
+            }
+            .Normal(move new_val)
+        },
+        .Member { obj, prop, optional } => {
+            let ov = match eval_expr(mut vm, obj, env_id) {
+                .Normal(val) => move val,
+                other => { return other },
+            }
+            if optional && is_nullish(ov) {
+                return .Normal(.Undefined)
+            }
+            .Normal(get_property(mut vm, ov, prop))
+        },
+        .Index { obj, key, optional } => {
+            let ov = match eval_expr(mut vm, obj, env_id) {
+                .Normal(val) => move val,
+                other => { return other },
+            }
+            if optional && is_nullish(ov) {
+                return .Normal(.Undefined)
+            }
+            let kv = match eval_expr(mut vm, key, env_id) {
+                .Normal(val) => move val,
+                other => { return other },
+            }
+            let kstr = value_to_string(vm, kv)
+            .Normal(get_property(mut vm, ov, kstr))
+        },
+        .Call { callee, args, optional } => {
+            eval_call_expr(mut vm, callee, args, optional, env_id)
+        },
+        .New { callee, args } => {
+            let cv = match eval_expr(mut vm, callee, env_id) {
+                .Normal(val) => move val,
+                other => { return other },
+            }
+            let evaled = match eval_arg_list(mut vm, args, env_id) {
+                .Ok(a) => move a,
+                .Err(f) => { return f },
+            }
+            match cv {
+                .Function(fid) => {
+                    let inst = alloc_object(mut vm)
+                    let res = call_js_func(mut vm, fid, .Object(inst), move evaled)
+                    match res {
+                        .Normal(v) => {
+                            if v is .Object(_) || v is .Array(_) {
+                                .Normal(move v)
+                            } else {
+                                .Normal(.Object(inst))
+                            }
+                        },
+                        .Throw(e) => .Throw(move e),
+                        _ => .Normal(.Object(inst)),
+                    }
+                },
+                .NativeFn(nid) => call_native_fn(mut vm, nid, .Undefined, move evaled),
+                _ => .Throw(.Str("TypeError: constructor is not a function")),
+            }
+        },
+        .Sequence(items) => {
+            let last = JsValue.Undefined
+            let i = 0u64
+            while i < items.len() {
+                match eval_expr(mut vm, items[i], env_id) {
+                    .Normal(v) => { last = move v },
+                    other => { return other },
+                }
+                i = i + 1u64
+            }
+            .Normal(move last)
+        },
+    }
+}
+
+fn eval_arg_list(mut vm: Vm, args: [ArrayElemAst], env_id: u64) -> Result<Vec<JsValue>, Flow> {
+    let out = Vec.new()
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        let v = match eval_expr(mut vm, a.expr, env_id) {
+            .Normal(val) => move val,
+            other => { return .Err(other) },
+        }
+        if a.is_spread {
+            if v is .Array(aid) {
+                if aid < vm.arrays.len() {
+                    let src = vm.arrays[aid].clone()
+                    let j = 0u64
+                    while j < src.len() {
+                        out.push(src[j].clone())
+                        j = j + 1u64
+                    }
+                }
+            }
+        } else {
+            out.push(move v)
+        }
+        i = i + 1u64
+    }
+    .Ok(move out)
+}
+
+fn eval_binary(mut vm: Vm, op: BinOp, lv: JsValue, rv: JsValue) -> Flow {
+    match op {
+        .Add => {
+            if lv is .Str(_) || rv is .Str(_) {
+                let s = value_to_string(vm, lv)
+                s.push(value_to_string(vm, rv))
+                .Normal(.Str(move s))
+            } else {
+                .Normal(.Number(value_to_number(lv) + value_to_number(rv)))
+            }
+        },
+        .Sub => .Normal(.Number(value_to_number(lv) - value_to_number(rv))),
+        .Mul => .Normal(.Number(value_to_number(lv) * value_to_number(rv))),
+        .Div => .Normal(.Number(value_to_number(lv) / value_to_number(rv))),
+        .Mod => .Normal(.Number(value_to_number(lv) % value_to_number(rv))),
+        .Pow => .Normal(.Number(std.f64.pow(value_to_number(lv), value_to_number(rv)))),
+        .StrictEq => .Normal(.Bool(js_strict_eq(lv, rv))),
+        .StrictNe => .Normal(.Bool(!js_strict_eq(lv, rv))),
+        .Eq => .Normal(.Bool(js_loose_eq(lv, rv))),
+        .Ne => .Normal(.Bool(!js_loose_eq(lv, rv))),
+        .Lt => {
+            match (lv, rv) {
+                (.Str(a), .Str(b)) => .Normal(.Bool(std.text.cmp(a, b) == .Less)),
+                _ => {
+                    let x = value_to_number(lv)
+                    let y = value_to_number(rv)
+                    .Normal(.Bool(x < y))
+                },
+            }
+        },
+        .Le => {
+            match (lv, rv) {
+                (.Str(a), .Str(b)) => .Normal(.Bool(std.text.cmp(a, b) != .Greater)),
+                _ => .Normal(.Bool(value_to_number(lv) <= value_to_number(rv))),
+            }
+        },
+        .Gt => {
+            match (lv, rv) {
+                (.Str(a), .Str(b)) => .Normal(.Bool(std.text.cmp(a, b) == .Greater)),
+                _ => .Normal(.Bool(value_to_number(lv) > value_to_number(rv))),
+            }
+        },
+        .Ge => {
+            match (lv, rv) {
+                (.Str(a), .Str(b)) => .Normal(.Bool(std.text.cmp(a, b) != .Less)),
+                _ => .Normal(.Bool(value_to_number(lv) >= value_to_number(rv))),
+            }
+        },
+        .BitAnd => .Normal(.Number((value_to_i64_clamp(lv) & value_to_i64_clamp(rv)).to_f64())),
+        .BitOr => .Normal(.Number((value_to_i64_clamp(lv) | value_to_i64_clamp(rv)).to_f64())),
+        .BitXor => .Normal(.Number((value_to_i64_clamp(lv) ^ value_to_i64_clamp(rv)).to_f64())),
+        .Shl => {
+            let sh = (value_to_i64_clamp(rv) & 31i64)
+            .Normal(.Number((value_to_i64_clamp(lv) << sh).to_f64()))
+        },
+        .Shr => {
+            let sh = (value_to_i64_clamp(rv) & 31i64)
+            .Normal(.Number((value_to_i64_clamp(lv) >> sh).to_f64()))
+        },
+        .Ushr => {
+            let sh = (value_to_i64_clamp(rv) & 31i64).to_u64()
+            let u = (value_to_i64_clamp(lv).to_u32()) >> sh.to_u32()
+            .Normal(.Number(u.to_f64()))
+        },
+        .In => {
+            let key = value_to_string(vm, lv)
+            let has = match rv {
+                .Object(oid) => oid < vm.objects.len() && vm.objects[oid].props.contains(key),
+                .Array(aid) => {
+                    if aid < vm.arrays.len() {
+                        let idx = parse_array_index(key)
+                        idx is .Some(n) && n < vm.arrays[aid].len()
+                    } else {
+                        false
+                    }
+                },
+                _ => false,
+            }
+            .Normal(.Bool(has))
+        },
+        .InstanceOf => .Normal(.Bool(false)),
+    }
+}
+
+fn assign_target(mut vm: Vm, target_id: u64, move val: JsValue, env_id: u64) -> Option<Flow> {
+    if target_id >= vm.ast_exprs.len() {
+        return .Some(.Throw(.Str("ReferenceError: Invalid assignment target")))
+    }
+    let target = vm.ast_exprs[target_id].clone()
+    match target {
+        .Ident(name) => env_set(mut vm, env_id, move name, move val),
+        .Member { obj, prop, optional } => {
+            if optional {
+                return .Some(.Throw(.Str("SyntaxError: Invalid left-hand side in assignment")))
+            }
+            let ov = match eval_expr(mut vm, obj, env_id) {
+                .Normal(v) => move v,
+                other => { return .Some(other) },
+            }
+            set_property(mut vm, ov, prop, move val)
+            .None
+        },
+        .Index { obj, key, optional } => {
+            if optional {
+                return .Some(.Throw(.Str("SyntaxError: Invalid left-hand side in assignment")))
+            }
+            let ov = match eval_expr(mut vm, obj, env_id) {
+                .Normal(v) => move v,
+                other => { return .Some(other) },
+            }
+            let kv = match eval_expr(mut vm, key, env_id) {
+                .Normal(v) => move v,
+                other => { return .Some(other) },
+            }
+            let kstr = value_to_string(vm, kv)
+            set_property(mut vm, ov, kstr, move val)
+            .None
+        },
+        _ => .Some(.Throw(.Str("ReferenceError: Invalid left-hand side in assignment"))),
+    }
+}
+
+pub fn parse_array_index(key: str) -> Option<u64> {
+    if key.len() == 0u64 {
+        return .None
+    }
+    let i = 0u64
+    while i < key.len() {
+        if !std.text.is_ascii_digit(key.byte(i)) {
+            return .None
+        }
+        i = i + 1u64
+    }
+    try {
+        .Some(std.text.parse_u64(key)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn copy_object_props(mut vm: Vm, target_oid: u64, src: JsValue) {
+    if target_oid >= vm.objects.len() {
+        return
+    }
+    if src is .Object(sid) {
+        if sid < vm.objects.len() {
+            let keys = vm.objects[sid].props.keys()
+            let i = 0u64
+            while i < keys.len() {
+                let k = keys[i].clone()
+                if vm.objects[sid].props.get_cloned_str(k) is .Some(v) {
+                    vm.objects[target_oid].props.insert(move k, move v)
+                }
+                i = i + 1u64
+            }
+        }
+    }
+}
+
+pub fn get_enumerable_keys(vm: Vm, oval: JsValue) -> Vec<str> {
+    let out = Vec.new()
+    match oval {
+        .Object(oid) => {
+            if oid < vm.objects.len() {
+                return vm.objects[oid].props.keys()
+            }
+        },
+        .Array(aid) => {
+            if aid < vm.arrays.len() {
+                let i = 0u64
+                while i < vm.arrays[aid].len() {
+                    let s = ""
+                    std.text.push_u64(mut s, i)
+                    out.push(move s)
+                    i = i + 1u64
+                }
+            }
+        },
+        .Str(s) => {
+            let n = str_char_count(s)
+            let i = 0u64
+            while i < n {
+                let k = ""
+                std.text.push_u64(mut k, i)
+                out.push(move k)
+                i = i + 1u64
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn get_property(mut vm: Vm, obj: JsValue, prop: str) -> JsValue {
+    match obj {
+        .Object(oid) => {
+            if oid >= vm.objects.len() {
+                return .Undefined
+            }
+            // Check if this is a DOM style proxy object
+            if vm.style_obj_to_node.get_cloned(oid) is .Some(nid) {
+                if vm.dom_styles.get_view(nid) is .Some(smap) {
+                    if smap.get_cloned_str(prop) is .Some(sval) {
+                        return .Str(move sval)
+                    }
+                }
+                return .Str("")
+            }
+            let cur = Option.Some(oid)
+            while cur is .Some(id) {
+                if id >= vm.objects.len() {
+                    break
+                }
+                if vm.objects[id].props.get_cloned_str(prop) is .Some(v) {
+                    return v
+                }
+                cur = vm.objects[id].proto
+            }
+            .Undefined
+        },
+        .Array(aid) => {
+            if aid >= vm.arrays.len() {
+                return .Undefined
+            }
+            if prop == "length" {
+                return .Number(vm.arrays[aid].len().to_f64())
+            }
+            if parse_array_index(prop) is .Some(idx) {
+                if idx < vm.arrays[aid].len() {
+                    return vm.arrays[aid][idx].clone()
+                }
+            }
+            .Undefined
+        },
+        .Str(s) => {
+            if prop == "length" {
+                return .Number(str_char_count(s).to_f64())
+            }
+            if parse_array_index(prop) is .Some(idx) {
+                let ch = str_char_at(s, idx.to_i64())
+                if ch.len() > 0u64 {
+                    return .Str(move ch)
+                }
+            }
+            .Undefined
+        },
+        .Function(fid) => {
+            if fid >= vm.funcs.len() {
+                return .Undefined
+            }
+            if prop == "name" {
+                return .Str(vm.funcs[fid].name.clone())
+            }
+            if prop == "length" {
+                return .Number(vm.funcs[fid].params.len().to_f64())
+            }
+            if vm.funcs[fid].props.get_cloned_str(prop) is .Some(v) {
+                return v
+            }
+            .Undefined
+        },
+        .DomDocument => {
+            if prop == "title" {
+                return .Str(vm.dom_title.clone())
+            }
+            if prop == "body" {
+                let i = 0u64
+                while i < vm.dom_nodes.len() {
+                    if std.text.ascii_lower_str(vm.dom_nodes[i].tag) == "body" {
+                        return .DomElement(vm.dom_nodes[i].id)
+                    }
+                    i = i + 1u64
+                }
+                return .Null
+            }
+            .Undefined
+        },
+        .DomElement(nid) => get_dom_element_prop(mut vm, nid, prop),
+        _ => .Undefined,
+    }
+}
+
+pub fn set_property(mut vm: Vm, obj: JsValue, prop: str, move val: JsValue) {
+    match obj {
+        .Object(oid) => {
+            if oid >= vm.objects.len() {
+                return
+            }
+            if vm.style_obj_to_node.get_cloned(oid) is .Some(nid) {
+                let sval = value_to_string(vm, val)
+                if !vm.dom_styles.contains(nid) {
+                    vm.dom_styles.insert(nid, Map.new())
+                }
+                if vm.dom_styles.contains(nid) {
+                    let smap = vm.dom_styles.remove(nid)
+                    if smap is .Some(m) {
+                        m.insert(prop.clone(), sval.clone())
+                        vm.dom_styles.insert(nid, move m)
+                    }
+                }
+                vm.dom_ops.push(.SetStyle { node: nid, prop: prop.clone(), value: move sval })
+                return
+            }
+            vm.objects[oid].props.insert(prop.clone(), move val)
+        },
+        .Array(aid) => {
+            if aid >= vm.arrays.len() {
+                return
+            }
+            if prop == "length" {
+                let n = std.num.max(value_to_i64_clamp(val), 0i64).to_u64()
+                while vm.arrays[aid].len() > n {
+                    let _ = try { vm.arrays[aid].pop()? } catch { NotFound { .. } => .Undefined }
+                }
+                while vm.arrays[aid].len() < n {
+                    vm.arrays[aid].push(.Undefined)
+                }
+                return
+            }
+            if parse_array_index(prop) is .Some(idx) {
+                while vm.arrays[aid].len() <= idx {
+                    vm.arrays[aid].push(.Undefined)
+                }
+                vm.arrays[aid][idx] = move val
+            }
+        },
+        .Function(fid) => {
+            if fid < vm.funcs.len() {
+                vm.funcs[fid].props.insert(prop.clone(), move val)
+            }
+        },
+        .DomDocument => {
+            if prop == "title" {
+                let t = value_to_string(vm, val)
+                vm.dom_title = t.clone()
+                vm.dom_ops.push(.SetTitle(move t))
+            }
+        },
+        .DomElement(nid) => set_dom_element_prop(mut vm, nid, prop, move val),
+        _ => {},
+    }
+}
+
+fn eval_call_expr(mut vm: Vm, callee_id: u64, args: [ArrayElemAst], optional: bool, env_id: u64) -> Flow {
+    if callee_id >= vm.ast_exprs.len() {
+        return .Throw(.Str("TypeError: invalid call"))
+    }
+    let ce = vm.ast_exprs[callee_id].clone()
+    // Fast method dispatch for obj.method(...) and obj[method](...)
+    if ce is .Member { obj, prop, optional: mem_opt } {
+        let recv = match eval_expr(mut vm, obj, env_id) {
+            .Normal(v) => move v,
+            other => { return other },
+        }
+        if (mem_opt || optional) && is_nullish(recv) {
+            return .Normal(.Undefined)
+        }
+        let evaled = match eval_arg_list(mut vm, args, env_id) {
+            .Ok(a) => move a,
+            .Err(f) => { return f },
+        }
+        return call_method(mut vm, move recv, prop, move evaled)
+    }
+    if ce is .Index { obj, key, optional: mem_opt } {
+        let recv = match eval_expr(mut vm, obj, env_id) {
+            .Normal(v) => move v,
+            other => { return other },
+        }
+        if (mem_opt || optional) && is_nullish(recv) {
+            return .Normal(.Undefined)
+        }
+        let kv = match eval_expr(mut vm, key, env_id) {
+            .Normal(v) => move v,
+            other => { return other },
+        }
+        let prop = value_to_string(vm, kv)
+        let evaled = match eval_arg_list(mut vm, args, env_id) {
+            .Ok(a) => move a,
+            .Err(f) => { return f },
+        }
+        return call_method(mut vm, move recv, prop, move evaled)
+    }
+    let cv = match eval_expr(mut vm, callee_id, env_id) {
+        .Normal(v) => move v,
+        other => { return other },
+    }
+    if optional && is_nullish(cv) {
+        return .Normal(.Undefined)
+    }
+    let evaled = match eval_arg_list(mut vm, args, env_id) {
+        .Ok(a) => move a,
+        .Err(f) => { return f },
+    }
+    call_value(mut vm, cv, .Undefined, move evaled)
+}
+
+pub fn call_value(mut vm: Vm, callee: JsValue, move this_val: JsValue, move args: Vec<JsValue>) -> Flow {
+    match callee {
+        .Function(fid) => call_js_func(mut vm, fid, move this_val, move args),
+        .NativeFn(nid) => call_native_fn(mut vm, nid, move this_val, move args),
+        _ => .Throw(.Str("TypeError: value is not a function")),
+    }
+}
+
+pub fn call_js_func(mut vm: Vm, fid: u64, move this_val: JsValue, move args: Vec<JsValue>) -> Flow {
+    if fid >= vm.funcs.len() {
+        return .Throw(.Str("TypeError: invalid function"))
+    }
+    if vm.call_depth >= vm.max_call_depth {
+        return .Throw(.Str("RangeError: Maximum call stack size exceeded"))
+    }
+    let f = vm.funcs[fid].clone()
+    let fenv = alloc_env(mut vm, .Some(f.env_id))
+    let i = 0u64
+    while i < f.params.len() {
+        let pr = f.params[i].clone()
+        let arg_val = if i < args.len() {
+            args[i].clone()
+        } else {
+            JsValue.Undefined
+        }
+        if arg_val is .Undefined {
+            if pr.default_expr is .Some(de) {
+                match eval_expr(mut vm, de, fenv) {
+                    .Normal(v) => { arg_val = move v },
+                    other => { return other },
+                }
+            }
+        }
+        env_define(mut vm, fenv, move pr.name, move arg_val, false)
+        i = i + 1u64
+    }
+    if f.rest_param is .Some(rname) {
+        let rest_items = Vec.new()
+        let ri = f.params.len()
+        while ri < args.len() {
+            rest_items.push(args[ri].clone())
+            ri = ri + 1u64
+        }
+        let raid = alloc_array(mut vm, move rest_items)
+        env_define(mut vm, fenv, move rname, .Array(raid), false)
+    }
+    let eff_this = if f.is_arrow { move f.bound_this } else { move this_val }
+    vm.this_stack.push(move eff_this)
+    vm.call_depth = vm.call_depth + 1u64
+    let res = exec_stmt(mut vm, f.body, fenv)
+    vm.call_depth = vm.call_depth - 1u64
+    let _ = try { vm.this_stack.pop()? } catch { NotFound { .. } => .Undefined }
+    match res {
+        .Return(v) => .Normal(move v),
+        .Throw(e) => .Throw(move e),
+        _ => .Normal(.Undefined),
+    }
+}

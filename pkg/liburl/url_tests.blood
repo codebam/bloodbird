@@ -1,0 +1,218 @@
+/// Unit tests for `liburl` ported from Ladybird Tests/LibURL/TestURL.cpp.
+namespace liburl;
+
+priv fn parses_ok(input: str) -> bool {
+    try {
+        let _ = parse(input)?
+        true
+    } catch {
+        UrlError { .. } => false,
+    }
+}
+
+test "basic URLs" {
+    let u1 = parse("http://www.serenityos.org")?
+    assert u1.scheme == "http"
+    assert u1.host == "www.serenityos.org"
+    assert port_or_default(u1) == 80u16
+    assert serialize_path(u1) == "/"
+    assert u1.query.is_none()
+    assert u1.fragment.is_none()
+
+    let u2 = parse("https://www.serenityos.org/index.html")?
+    assert u2.scheme == "https"
+    assert u2.host == "www.serenityos.org"
+    assert port_or_default(u2) == 443u16
+    assert serialize_path(u2) == "/index.html"
+    assert u2.query.is_none()
+    assert u2.fragment.is_none()
+
+    let u3 = parse("https://localhost:1234/~anon/test/page.html")?
+    assert u3.scheme == "https"
+    assert u3.host == "localhost"
+    assert port_or_default(u3) == 1234u16
+    assert serialize_path(u3) == "/~anon/test/page.html"
+
+    let u4 = parse("http://www.serenityos.org/index.html?#")?
+    assert serialize_path(u4) == "/index.html"
+    assert u4.query == Option.Some("")
+    assert u4.fragment == Option.Some("")
+
+    let u5 = parse("http://www.serenityos.org/index.html?foo=1&bar=2&baz=/?#frag/ment?test#")?
+    assert u5.query == Option.Some("foo=1&bar=2&baz=/?")
+    assert u5.fragment == Option.Some("frag/ment?test#")
+}
+
+test "port magnitudes and validation" {
+    let ports = [8080u16, 32767u16, 32768u16, 40000u16, 65535u16]
+    for p in ports {
+        let u = parse("http://example.com:$p/")?
+        assert port_or_default(u) == p
+        assert serialize(u) == "http://example.com:$p/"
+    }
+    assert serialize(parse("http://www.serenityos.org:0/")?) == "http://www.serenityos.org:0/"
+    assert serialize(parse("http://www.serenityos.org:80/")?) == "http://www.serenityos.org/"
+    assert serialize(parse("http://www.serenityos.org:81/")?) == "http://www.serenityos.org:81/"
+    assert serialize(parse("https://www.serenityos.org:443/foo/bar.html?query#fragment")?) == "https://www.serenityos.org/foo/bar.html?query#fragment"
+    assert !parses_ok("http://example.com:65536/")
+    assert !parses_ok("http://example.com:123456789/")
+    assert port_or_default(parse("http://example.com:8086")?) == 8086u16
+}
+
+test "bad URLs rejected" {
+    assert !parses_ok("http//serenityos.org")
+    assert !parses_ok("serenityos.org")
+    assert !parses_ok("://serenityos.org")
+    assert !parses_ok("://:80")
+    assert !parses_ok("http://serenityos.org:80:80/")
+    assert !parses_ok("http://serenityos.org:80:80")
+    assert !parses_ok("http://serenityos.org:abc")
+    assert !parses_ok("http://serenityos.org:abc:80")
+    assert !parses_ok("http://serenityos.org:abc:80/")
+    assert !parses_ok("https://[oops]/index.html")
+    assert !parses_ok("https://127..0.0.1")
+    assert !parses_ok("http://9111111111")
+    assert !parses_ok("http://example%25.com")
+    assert !parses_ok("ws::@@@@@@@@")
+}
+
+test "whitespace and case normalization" {
+    assert serialize(parse("   https://foo.com/")?) == "https://foo.com/"
+    assert serialize(parse("https://foo.com/   ")?) == "https://foo.com/"
+    assert serialize(parse("      https://foo.com/   ")?) == "https://foo.com/"
+    let u = parse("HTTP://EXAMPLE.COM:80/INDEX.HTML#FRAGMENT")?
+    assert u.scheme == "http"
+    assert u.host == "example.com"
+    assert serialize(u) == "http://example.com/INDEX.HTML#FRAGMENT"
+    assert serialize(parse("hTtP://eXaMpLe.CoM:80/iNdEx.HtMl#fRaGmEnT")?) == "http://example.com/iNdEx.HtMl#fRaGmEnT"
+}
+
+test "IPv6 and IPv4 hosts" {
+    let v1 = parse("http://[::1]/index.html")?
+    assert v1.host == "[::1]"
+    assert serialize(v1) == "http://[::1]/index.html"
+
+    let v2 = parse("http://[0:f:0:0:f:f:0:0]/index.html")?
+    assert v2.host == "[0:f::f:f:0:0]"
+    assert serialize(v2) == "http://[0:f::f:f:0:0]/index.html"
+
+    let v3 = parse("https://[2001:0db8:85a3:0000:0000:8a2e:0370:7334]/index.html")?
+    assert v3.host == "[2001:db8:85a3::8a2e:370:7334]"
+    assert serialize(v3) == "https://[2001:db8:85a3::8a2e:370:7334]/index.html"
+
+    assert parse("http://127.0.0.1/index.html")?.host == "127.0.0.1"
+    assert parse("http://0x.0x.0")?.host == "0.0.0.0"
+    assert parse("http://256")?.host == "0.0.1.0"
+    assert parse("http://888888888")?.host == "52.251.94.56"
+}
+
+test "username and password" {
+    let u1 = parse("http://username:password@test.com/index.html")?
+    assert u1.host == "test.com"
+    assert u1.username == "username"
+    assert u1.password == "password"
+    assert serialize(u1) == "http://username:password@test.com/index.html"
+
+    let u2 = parse("http://username%21%24%25:password%21%24%25@test.com/index.html")?
+    assert u2.username == "username%21%24%25"
+    assert u2.password == "password%21%24%25"
+    assert percent_decode(u2.username) == "username!$%"
+    assert percent_decode(u2.password) == "password!$%"
+}
+
+test "file, about, data, and mailto URLs" {
+    let f1 = parse("file://courage/my/file")?
+    assert f1.scheme == "file"
+    assert f1.host == "courage"
+    assert port_or_default(f1) == 0u16
+    assert serialize_path(f1) == "/my/file"
+    assert serialize(f1) == "file://courage/my/file"
+
+    let f2 = parse("file://localhost/my/file")?
+    assert f2.host == ""
+    assert serialize(f2) == "file:///my/file"
+
+    let f3 = parse("file:///")?
+    assert serialize_path(f3) == "/"
+
+    let f4 = parse("file:///my/file/test%23file.txt")?
+    assert serialize_path(f4) == "/my/file/test%23file.txt"
+    assert percent_decode(serialize_path(f4)) == "/my/file/test#file.txt"
+
+    let ab = parse("about:blank")?
+    assert ab.scheme == "about"
+    assert ab.cannot_be_a_base
+    assert serialize_path(ab) == "blank"
+    assert serialize(ab) == "about:blank"
+
+    let al = parse("about:bloodbird")?
+    assert serialize(al) == "about:bloodbird"
+    assert serialize_path(al) == "bloodbird"
+
+    let du = parse("data:text/html,<h1>Hi</h1>")?
+    assert du.scheme == "data"
+    assert du.cannot_be_a_base
+    assert serialize_path(du) == "text/html,<h1>Hi</h1>"
+
+    let m = parse("mailto:mail@example.com?subject=test")?
+    assert m.scheme == "mailto"
+    assert serialize_path(m) == "mail@example.com"
+    assert m.query == Option.Some("subject=test")
+    assert serialize(m) == "mailto:mail@example.com?subject=test"
+}
+
+test "relative resolution and dot segments" {
+    assert serialize(parse_with_base("c/", parse("http://a/b/")?)?) == "http://a/b/c/"
+    assert serialize(parse_with_base("c", parse("http://a/b/")?)?) == "http://a/b/c"
+    assert serialize(parse_with_base("c/", parse("http://a/b")?)?) == "http://a/c/"
+    assert serialize(parse_with_base("c", parse("http://a/b")?)?) == "http://a/c"
+    assert serialize(parse_with_base("/static/foo.js", parse("https://vkoskiv.com/index.html")?)?) == "https://vkoskiv.com/static/foo.js"
+    assert serialize(parse_with_base("/static/foo.js", parse("file:///home/vkoskiv/test/index.html")?)?) == "file:///static/foo.js"
+    assert serialize(parse_with_base("static/foo.js", parse("file:///home/vkoskiv/test/index.html")?)?) == "file:///home/vkoskiv/test/static/foo.js"
+    assert serialize(parse_with_base("js/app.js", parse("file:///home/index.html")?)?) == "file:///home/js/app.js"
+    assert serialize(parse_with_base("//cdn.example.com/app.js", parse("https://example.com/index.html")?)?) == "https://cdn.example.com/app.js"
+    assert serialize(parse_with_base("?x=1", parse("https://example.com/a/b?old#f")?)?) == "https://example.com/a/b?x=1"
+    assert serialize(parse_with_base("#new", parse("https://example.com/a/b?x=1#old")?)?) == "https://example.com/a/b?x=1#new"
+    assert serialize(parse_with_base("", parse("https://foo.com/")?)?) == "https://foo.com/"
+    assert serialize(parse_with_base("../index.html#fragment", parse("http://serenityos.org/index.html#fragment")?)?) == "http://serenityos.org/index.html#fragment"
+    assert serialize(parse("https://example.com/a/b/../c/./d")?) == "https://example.com/a/c/d"
+}
+
+test "percent encoding, decoding, and unicode" {
+    assert percent_encode("a-z_0.9~") == "a-z_0.9~"
+    assert percent_encode("hello world/a?b=c") == "hello%20world%2Fa%3Fb%3Dc"
+    assert percent_decode("hello%20world%2Fa%3Fb%3Dc") == "hello world/a?b=c"
+    assert percent_decode("100%ZZ") == "100%ZZ"
+
+    let u = parse("http://example.com/_ünicöde_téxt_©")?
+    assert serialize_path(u) == "/_%C3%BCnic%C3%B6de_t%C3%A9xt_%C2%A9"
+    assert percent_decode(serialize_path(u)) == "/_ünicöde_téxt_©"
+
+    let q = parse("http://example.com/?utf8=✓")?
+    assert q.query == Option.Some("utf8=%E2%9C%93")
+
+    let f = parse("http://example.com/#✓")?
+    assert f.fragment == Option.Some("%E2%9C%93")
+
+    assert serialize(parse("http://example.com/index.html")?) == serialize(parse("http://ex%61mple.com/index.html")?)
+}
+
+test "origins and is_special" {
+    assert is_special("http")
+    assert is_special("https")
+    assert is_special("ws")
+    assert is_special("wss")
+    assert is_special("ftp")
+    assert is_special("file")
+    assert !is_special("about")
+    assert !is_special("data")
+
+    assert origin(parse("https://www.ladybird.org/path")?) == "https://www.ladybird.org"
+    assert origin(parse("https://www.ladybird.org:443/path")?) == "https://www.ladybird.org"
+    assert origin(parse("https://www.ladybird.org:8443/path")?) == "https://www.ladybird.org:8443"
+    assert origin(parse("http://www.ladybird.org:80/")?) == "http://www.ladybird.org"
+    assert origin(parse("http://[::1]:8080/")?) == "http://[::1]:8080"
+    assert origin(parse("file:///tmp/a.txt")?) == "null"
+    assert origin(parse("about:blank")?) == "null"
+    assert origin(parse("data:text/plain,hi")?) == "null"
+}

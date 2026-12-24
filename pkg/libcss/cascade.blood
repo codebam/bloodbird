@@ -1,0 +1,1499 @@
+namespace libcss;
+
+// CSS selector matching, custom properties, shorthand expansion, cascade, and inheritance.
+
+@derive(Copy, Eq)
+enum Combinator {
+    Descendant
+    Child
+    Adjacent
+    GeneralSibling
+}
+
+@derive(Copy, Eq)
+enum AttrOp {
+    Exists
+    Eq
+    WordMatch
+    Prefix
+    Suffix
+    Contains
+}
+
+struct AttrSel {
+    name: str
+    op: AttrOp
+    value: str
+}
+
+struct CompoundSelector {
+    tag: Option<str>
+    id: Option<str>
+    classes: Vec<str>
+    attrs: Vec<AttrSel>
+    pseudos: Vec<str>
+    invalid: bool
+}
+
+struct ComplexSelector {
+    parts: Vec<CompoundSelector>
+    combinators: Vec<Combinator>
+}
+
+fn empty_compound() -> CompoundSelector {
+    CompoundSelector {
+        tag: .None
+        id: .None
+        classes: Vec.new()
+        attrs: Vec.new()
+        pseudos: Vec.new()
+        invalid: false
+    }
+}
+
+fn parse_attr_selector(raw: str) -> Option<AttrSel> {
+    let s = trim_ascii(raw)
+    if s.is_empty() {
+        return .None
+    }
+    let n = s.len()
+    let name_end = loop (i: u64 = 0u64) {
+        if i >= n { break n }
+        let b = s.byte(i)
+        if !is_ident_char(b) && b != 58u8 {
+            break i
+        }
+        continue(i + 1u64)
+    }
+    let name = ascii_lower(substr_safe(s, 0u64, name_end))
+    if name.is_empty() {
+        return .None
+    }
+    let rest = trim_ascii(substr_safe(s, name_end, n))
+    if rest.is_empty() {
+        return .Some(AttrSel { name: move name, op: .Exists, value: "" })
+    }
+    if rest.starts_with("~=") {
+        return .Some(AttrSel { name: move name, op: .WordMatch, value: strip_quotes(substr_safe(rest, 2u64, rest.len())) })
+    }
+    if rest.starts_with("^=") {
+        return .Some(AttrSel { name: move name, op: .Prefix, value: strip_quotes(substr_safe(rest, 2u64, rest.len())) })
+    }
+    if rest.starts_with("$=") {
+        return .Some(AttrSel { name: move name, op: .Suffix, value: strip_quotes(substr_safe(rest, 2u64, rest.len())) })
+    }
+    if rest.starts_with("*=") {
+        return .Some(AttrSel { name: move name, op: .Contains, value: strip_quotes(substr_safe(rest, 2u64, rest.len())) })
+    }
+    if rest.starts_with("=") {
+        return .Some(AttrSel { name: move name, op: .Eq, value: strip_quotes(substr_safe(rest, 1u64, rest.len())) })
+    }
+    .None
+}
+
+fn parse_compound(raw: str) -> CompoundSelector {
+    let s = trim_ascii(raw)
+    let out = empty_compound()
+    let n = s.len()
+    if n == 0u64 {
+        out.invalid = true
+        return out
+    }
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        let b = s.byte(i)
+        if b == 42u8 {
+            // Universal selector *
+            continue(i + 1u64)
+        }
+        if b == 35u8 {
+            // #id
+            let end = skip_ident(s, i + 1u64)
+            if end == i + 1u64 {
+                out.invalid = true
+                break
+            }
+            out.id = .Some(substr_safe(s, i + 1u64, end))
+            continue(end)
+        }
+        if b == 46u8 {
+            // .class
+            let end = skip_ident(s, i + 1u64)
+            if end == i + 1u64 {
+                out.invalid = true
+                break
+            }
+            out.classes.push(substr_safe(s, i + 1u64, end))
+            continue(end)
+        }
+        if b == 91u8 {
+            // [attr...]
+            let close = find_matching_bracket(s, i)
+            if close >= n {
+                out.invalid = true
+                break
+            }
+            let inner = substr_safe(s, i + 1u64, close)
+            if parse_attr_selector(inner) is .Some(asel) {
+                out.attrs.push(move asel)
+            } else {
+                out.invalid = true
+                break
+            }
+            continue(close + 1u64)
+        }
+        if b == 58u8 {
+            // Pseudo-element ::foo cannot match element directly for our purposes
+            if i + 1u64 < n && s.byte(i + 1u64) == 58u8 {
+                out.invalid = true
+                break
+            }
+            let end = skip_ident(s, i + 1u64)
+            if end < n && s.byte(end) == 40u8 {
+                let close = find_matching_paren(s, end)
+                if close >= n {
+                    out.invalid = true
+                    break
+                }
+                let p = substr_safe(s, i + 1u64, close + 1u64)
+                out.pseudos.push(move p)
+                continue(close + 1u64)
+            }
+            let name = ascii_lower(substr_safe(s, i + 1u64, end))
+            if name.is_empty() {
+                out.invalid = true
+                break
+            }
+            out.pseudos.push(move name)
+            continue(end)
+        }
+        if is_ident_start(b) {
+            let end = skip_ident(s, i)
+            out.tag = .Some(ascii_lower(substr_safe(s, i, end)))
+            continue(end)
+        }
+        out.invalid = true
+        break
+    }
+    out
+}
+
+fn parse_complex_selector(raw: str) -> Option<ComplexSelector> {
+    let s = trim_ascii(raw)
+    if s.is_empty() {
+        return .None
+    }
+    let n = s.len()
+    let parts: Vec<CompoundSelector> = Vec.new()
+    let combinators: Vec<Combinator> = Vec.new()
+    let i = 0u64
+    let pending_ws = false
+    let cur_start = 0u64
+    let in_part = false
+    loop (idx: u64 = i, ws: bool = pending_ws, st: u64 = cur_start, ip: bool = in_part, q: u8 = 0u8, pd: u64 = 0u64, bd: u64 = 0u64) {
+        if idx >= n {
+            if ip {
+                let comp = parse_compound(substr_safe(s, st, n))
+                if comp.invalid {
+                    return .None
+                }
+                parts.push(move comp)
+            }
+            break
+        }
+        let b = s.byte(idx)
+        if q != 0u8 {
+            if b == 92u8 && idx + 1u64 < n {
+                continue(idx + 2u64, ws, st, ip, q, pd, bd)
+            }
+            if b == q {
+                continue(idx + 1u64, ws, st, ip, 0u8, pd, bd)
+            }
+            continue(idx + 1u64, ws, st, ip, q, pd, bd)
+        }
+        if b == 34u8 || b == 39u8 {
+            let nst = if ip { st } else { idx }
+            continue(idx + 1u64, ws, nst, true, b, pd, bd)
+        }
+        if b == 40u8 {
+            let nst = if ip { st } else { idx }
+            continue(idx + 1u64, ws, nst, true, 0u8, pd + 1u64, bd)
+        }
+        if b == 41u8 {
+            let npd = if pd > 0u64 { pd - 1u64 } else { 0u64 }
+            continue(idx + 1u64, ws, st, ip, 0u8, npd, bd)
+        }
+        if b == 91u8 {
+            let nst = if ip { st } else { idx }
+            continue(idx + 1u64, ws, nst, true, 0u8, pd, bd + 1u64)
+        }
+        if b == 93u8 {
+            let nbd = if bd > 0u64 { bd - 1u64 } else { 0u64 }
+            continue(idx + 1u64, ws, st, ip, 0u8, pd, nbd)
+        }
+        if pd == 0u64 && bd == 0u64 {
+            if b == 62u8 || b == 43u8 || b == 126u8 {
+                if ip {
+                    let comp = parse_compound(substr_safe(s, st, idx))
+                    if comp.invalid {
+                        return .None
+                    }
+                    parts.push(move comp)
+                }
+                if parts.is_empty() {
+                    return .None
+                }
+                let comb = if b == 62u8 {
+                    Combinator.Child
+                } else if b == 43u8 {
+                    Combinator.Adjacent
+                } else {
+                    Combinator.GeneralSibling
+                }
+                combinators.push(comb)
+                continue(idx + 1u64, false, idx + 1u64, false, 0u8, 0u64, 0u64)
+            }
+            if is_ascii_ws(b) {
+                if ip {
+                    let comp = parse_compound(substr_safe(s, st, idx))
+                    if comp.invalid {
+                        return .None
+                    }
+                    parts.push(move comp)
+                    continue(idx + 1u64, true, idx + 1u64, false, 0u8, 0u64, 0u64)
+                }
+                continue(idx + 1u64, ws, idx + 1u64, false, 0u8, 0u64, 0u64)
+            }
+            if !ip {
+                if ws && !parts.is_empty() {
+                    combinators.push(Combinator.Descendant)
+                }
+                continue(idx + 1u64, false, idx, true, 0u8, 0u64, 0u64)
+            }
+        }
+        continue(idx + 1u64, ws, st, ip, 0u8, pd, bd)
+    }
+    if parts.is_empty() {
+        return .None
+    }
+    if parts.len() != combinators.len() + 1u64 {
+        return .None
+    }
+    .Some(ComplexSelector {
+        parts: move parts
+        combinators: move combinators
+    })
+}
+
+fn find_node_index(doc: libhtml.Document, id: u64) -> Option<u64> {
+    let n = doc.nodes.len()
+    if id < n && doc.nodes[id].id == id {
+        return .Some(id)
+    }
+    loop (i: u64 = 0u64) {
+        if i >= n { break .None }
+        if doc.nodes[i].id == id { break .Some(i) }
+        continue(i + 1u64)
+    }
+}
+
+fn is_element(doc: libhtml.Document, id: u64) -> bool {
+    if find_node_index(doc, id) is .Some(idx) {
+        return doc.nodes[idx].kind is .Element
+    }
+    false
+}
+
+fn node_tag_lower(doc: libhtml.Document, id: u64) -> str {
+    if find_node_index(doc, id) is .Some(idx) {
+        return ascii_lower(doc.nodes[idx].tag)
+    }
+    ""
+}
+
+fn get_parent_id(doc: libhtml.Document, id: u64) -> Option<u64> {
+    if find_node_index(doc, id) is .Some(idx) {
+        return doc.nodes[idx].parent
+    }
+    .None
+}
+
+fn prev_element_sibling(doc: libhtml.Document, id: u64) -> Option<u64> {
+    let .Some(pid) = get_parent_id(doc, id) else { return .None }
+    let .Some(pidx) = find_node_index(doc, pid) else { return .None }
+    let last_elem: Option<u64> = .None
+    for cid in doc.nodes[pidx].children {
+        if cid == id {
+            return last_elem
+        }
+        if is_element(doc, cid) {
+            last_elem = .Some(cid)
+        }
+    }
+    .None
+}
+
+fn is_first_element_child(doc: libhtml.Document, id: u64) -> bool {
+    prev_element_sibling(doc, id).is_none()
+}
+
+fn is_last_element_child(doc: libhtml.Document, id: u64) -> bool {
+    let .Some(pid) = get_parent_id(doc, id) else { return false }
+    let .Some(pidx) = find_node_index(doc, pid) else { return false }
+    let seen = false
+    for cid in doc.nodes[pidx].children {
+        if cid == id {
+            seen = true
+            continue
+        }
+        if seen && is_element(doc, cid) {
+            return false
+        }
+    }
+    seen
+}
+
+fn attr_contains_word(attr_val: str, word: str) -> bool {
+    if word.is_empty() {
+        return false
+    }
+    let parts = split_ascii_ws(attr_val)
+    for p in parts {
+        if p == word {
+            return true
+        }
+    }
+    false
+}
+
+fn matches_attr(doc: libhtml.Document, node_id: u64, sel: AttrSel) -> bool {
+    let .Some(val) = libhtml.Document.get_attribute(doc, node_id, sel.name) else {
+        return false
+    }
+    match sel.op {
+        .Exists => true
+        .Eq => val == sel.value
+        .WordMatch => attr_contains_word(val, sel.value)
+        .Prefix => !sel.value.is_empty() && val.starts_with(sel.value)
+        .Suffix => !sel.value.is_empty() && val.ends_with(sel.value)
+        .Contains => !sel.value.is_empty() && val.contains(sel.value)
+    }
+}
+
+fn matches_pseudo(doc: libhtml.Document, node_id: u64, root_elem_id: Option<u64>, pseudo: str) -> bool {
+    let low = ascii_lower(pseudo)
+    if low == "root" {
+        if root_elem_id is .Some(rid) {
+            return rid == node_id
+        }
+        return false
+    }
+    if low == "first-child" {
+        return is_first_element_child(doc, node_id)
+    }
+    if low == "last-child" {
+        return is_last_element_child(doc, node_id)
+    }
+    if low == "link" {
+        let tag = node_tag_lower(doc, node_id)
+        if tag == "a" || tag == "area" {
+            return libhtml.Document.get_attribute(doc, node_id, "href").is_some()
+        }
+        return false
+    }
+    if low == "hover" || low == "active" || low == "focus" || low == "visited" {
+        return false
+    }
+    if low.starts_with("not(") && pseudo.ends_with(")") {
+        let inner = substr_safe(pseudo, 4u64, pseudo.len() - 1u64)
+        let items = split_top_level(inner, 44u8)
+        for item in items {
+            if matches_selector(doc, node_id, root_elem_id, item) {
+                return false
+            }
+        }
+        return true
+    }
+    if low.starts_with("is(") && pseudo.ends_with(")") {
+        let inner = substr_safe(pseudo, 3u64, pseudo.len() - 1u64)
+        let items = split_top_level(inner, 44u8)
+        for item in items {
+            if matches_selector(doc, node_id, root_elem_id, item) {
+                return true
+            }
+        }
+        return false
+    }
+    if low.starts_with("where(") && pseudo.ends_with(")") {
+        let inner = substr_safe(pseudo, 6u64, pseudo.len() - 1u64)
+        let items = split_top_level(inner, 44u8)
+        for item in items {
+            if matches_selector(doc, node_id, root_elem_id, item) {
+                return true
+            }
+        }
+        return false
+    }
+    false
+}
+
+fn matches_compound(doc: libhtml.Document, node_id: u64, root_elem_id: Option<u64>, comp: CompoundSelector) -> bool {
+    if comp.invalid {
+        return false
+    }
+    let .Some(idx) = find_node_index(doc, node_id) else {
+        return false
+    }
+    if !(doc.nodes[idx].kind is .Element) {
+        return false
+    }
+    if comp.tag is .Some(t) {
+        if ascii_lower(doc.nodes[idx].tag) != t {
+            return false
+        }
+    }
+    if comp.id is .Some(want_id) {
+        let .Some(have_id) = libhtml.Document.get_attribute(doc, node_id, "id") else {
+            return false
+        }
+        if have_id != want_id {
+            return false
+        }
+    }
+    if !comp.classes.is_empty() {
+        let .Some(cls_attr) = libhtml.Document.get_attribute(doc, node_id, "class") else {
+            return false
+        }
+        for c in comp.classes {
+            if !attr_contains_word(cls_attr, c) {
+                return false
+            }
+        }
+    }
+    for asel in comp.attrs {
+        if !matches_attr(doc, node_id, asel) {
+            return false
+        }
+    }
+    for p in comp.pseudos {
+        if !matches_pseudo(doc, node_id, root_elem_id, p) {
+            return false
+        }
+    }
+    true
+}
+
+fn matches_complex_at(
+    doc: libhtml.Document,
+    sel: ComplexSelector,
+    part_idx: u64,
+    node_id: u64,
+    root_elem_id: Option<u64>
+) -> bool {
+    if !matches_compound(doc, node_id, root_elem_id, sel.parts[part_idx]) {
+        return false
+    }
+    if part_idx == 0u64 {
+        return true
+    }
+    let comb = sel.combinators[part_idx - 1u64]
+    let next_part = part_idx - 1u64
+    match comb {
+        .Child => {
+            let .Some(pid) = get_parent_id(doc, node_id) else { return false }
+            if !is_element(doc, pid) {
+                return false
+            }
+            matches_complex_at(doc, sel, next_part, pid, root_elem_id)
+        }
+        .Descendant => {
+            loop (cur: Option<u64> = get_parent_id(doc, node_id)) {
+                let .Some(pid) = cur else { break false }
+                if is_element(doc, pid) && matches_complex_at(doc, sel, next_part, pid, root_elem_id) {
+                    break true
+                }
+                continue(get_parent_id(doc, pid))
+            }
+        }
+        .Adjacent => {
+            let .Some(sib) = prev_element_sibling(doc, node_id) else { return false }
+            matches_complex_at(doc, sel, next_part, sib, root_elem_id)
+        }
+        .GeneralSibling => {
+            loop (cur: Option<u64> = prev_element_sibling(doc, node_id)) {
+                let .Some(sib) = cur else { break false }
+                if matches_complex_at(doc, sel, next_part, sib, root_elem_id) {
+                    break true
+                }
+                continue(prev_element_sibling(doc, sib))
+            }
+        }
+    }
+}
+
+fn matches_selector(doc: libhtml.Document, node_id: u64, root_elem_id: Option<u64>, raw: str) -> bool {
+    let .Some(sel) = parse_complex_selector(raw) else {
+        return false
+    }
+    let last = sel.parts.len() - 1u64
+    matches_complex_at(doc, sel, last, node_id, root_elem_id)
+}
+
+// ---------- CSS custom properties var(--name, fallback) ----------
+
+fn resolve_var_expr(raw: str, vars: Map<str, str>, depth: u32) -> str {
+    if depth >= 16u32 {
+        return raw.clone()
+    }
+    if !raw.contains("var(") && !raw.contains("VAR(") {
+        return raw.clone()
+    }
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        if i + 4u64 <= n {
+            let head = ascii_lower(substr_safe(raw, i, i + 4u64))
+            if head == "var(" {
+                let close = find_matching_paren(raw, i + 3u64)
+                if close < n {
+                    let inner = substr_safe(raw, i + 4u64, close)
+                    let comma = find_char_top_level(inner, 44u8)
+                    let var_name = if comma is .Some(cpos) {
+                        trim_ascii(substr_safe(inner, 0u64, cpos))
+                    } else {
+                        trim_ascii(inner)
+                    }
+                    let fallback = if comma is .Some(cpos) {
+                        trim_ascii(substr_safe(inner, cpos + 1u64, inner.len()))
+                    } else {
+                        ""
+                    }
+                    let resolved = if vars.lookup(var_name) is .Some(v) {
+                        resolve_var_expr(v, vars, depth + 1u32)
+                    } else if !fallback.is_empty() {
+                        resolve_var_expr(fallback, vars, depth + 1u32)
+                    } else {
+                        ""
+                    }
+                    out.push_str(resolved)
+                    continue(close + 1u64)
+                }
+            }
+        }
+        out.push_byte(raw.byte(i))
+        continue(i + 1u64)
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => raw.clone()
+    }
+}
+
+// ---------- Length and value parsing ----------
+
+fn parse_length_val(raw: str, font_size: f64, root_font_size: f64, viewport_w: f64, viewport_h: f64) -> Option<Length> {
+    let s = ascii_lower(trim_ascii(raw))
+    if s.is_empty() {
+        return .None
+    }
+    if s == "auto" {
+        return .Some(Length.auto())
+    }
+    if s == "0" {
+        return .Some(Length.px(0.0f64))
+    }
+    if s.ends_with("px") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 2u64)) else { return .None }
+        return .Some(Length.px(v))
+    }
+    if s.ends_with("rem") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 3u64)) else { return .None }
+        return .Some(Length.px(v * root_font_size))
+    }
+    if s.ends_with("em") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 2u64)) else { return .None }
+        return .Some(Length.px(v * font_size))
+    }
+    if s.ends_with("vw") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 2u64)) else { return .None }
+        return .Some(Length.px(v * viewport_w / 100.0f64))
+    }
+    if s.ends_with("vh") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 2u64)) else { return .None }
+        return .Some(Length.px(v * viewport_h / 100.0f64))
+    }
+    if s.ends_with("pt") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 2u64)) else { return .None }
+        return .Some(Length.px(v * 4.0f64 / 3.0f64))
+    }
+    if s.ends_with("%") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 1u64)) else { return .None }
+        return .Some(Length.percent(v))
+    }
+    if parse_f64_opt(s) is .Some(v) {
+        return .Some(Length.px(v))
+    }
+    .None
+}
+
+fn parse_px_edge(raw: str, font_size: f64, root_font_size: f64, viewport_w: f64, viewport_h: f64) -> Option<f64> {
+    let s = ascii_lower(trim_ascii(raw))
+    if s == "thin" { return .Some(1.0f64) }
+    if s == "medium" { return .Some(3.0f64) }
+    if s == "thick" { return .Some(5.0f64) }
+    if s == "none" { return .Some(0.0f64) }
+    if parse_length_val(s, font_size, root_font_size, viewport_w, viewport_h) is .Some(len) {
+        if len.unit is .Px {
+            return .Some(len.value)
+        }
+        if len.unit is .Percent {
+            return .Some(0.0f64)
+        }
+    }
+    .None
+}
+
+fn is_border_style_kw(s: str) -> bool {
+    let low = ascii_lower(s)
+    low == "none" || low == "hidden" || low == "dotted" || low == "dashed"
+        || low == "solid" || low == "double" || low == "groove" || low == "ridge"
+        || low == "inset" || low == "outset"
+}
+
+fn is_border_width_token(s: str) -> bool {
+    let low = ascii_lower(trim_ascii(s))
+    if low == "thin" || low == "medium" || low == "thick" || low == "0" {
+        return true
+    }
+    if low.is_empty() {
+        return false
+    }
+    let b = low.byte(0u64)
+    is_ascii_digit(b) || b == 46u8 || b == 43u8 || b == 45u8
+}
+
+fn parse_font_weight_kw(s: str, parent_weight: u16) -> Option<u16> {
+    let low = ascii_lower(trim_ascii(s))
+    if low == "normal" { return .Some(400u16) }
+    if low == "bold" { return .Some(700u16) }
+    if low == "bolder" {
+        if parent_weight < 400u16 { return .Some(400u16) }
+        if parent_weight < 600u16 { return .Some(700u16) }
+        return .Some(900u16)
+    }
+    if low == "lighter" {
+        if parent_weight >= 700u16 { return .Some(400u16) }
+        return .Some(100u16)
+    }
+    if parse_f64_opt(low) is .Some(v) {
+        let clamped = clamp_f64(v, 100.0f64, 900.0f64)
+        return .Some(clamped.to_u16())
+    }
+    .None
+}
+
+// ---------- Shorthand expansion ----------
+
+fn push_expanded(mut out: Vec<Declaration>, prop: str, val: str, important: bool) {
+    out.push(Declaration { property: prop.clone(), value: val.clone(), important })
+}
+
+fn expand_box_4(mut out: Vec<Declaration>, prefix: str, val: str, important: bool) {
+    let toks = split_ascii_ws(val)
+    let n = toks.len()
+    if n == 0u64 {
+        return
+    }
+    let t = toks[0u64].clone()
+    let r = if n >= 2u64 { toks[1u64].clone() } else { t.clone() }
+    let b = if n >= 3u64 { toks[2u64].clone() } else { t.clone() }
+    let l = if n >= 4u64 { toks[3u64].clone() } else { r.clone() }
+    push_expanded(mut out, "${prefix}-top", t, important)
+    push_expanded(mut out, "${prefix}-right", r, important)
+    push_expanded(mut out, "${prefix}-bottom", b, important)
+    push_expanded(mut out, "${prefix}-left", l, important)
+}
+
+fn expand_border_side(mut out: Vec<Declaration>, side: str, val: str, important: bool) {
+    let low = ascii_lower(trim_ascii(val))
+    if low == "none" || low == "0" {
+        push_expanded(mut out, "border-${side}-width", "0px", important)
+        return
+    }
+    let toks = split_ascii_ws(val)
+    for tok in toks {
+        let t = ascii_lower(tok)
+        if t == "none" || t == "hidden" {
+            push_expanded(mut out, "border-${side}-width", "0px", important)
+            continue
+        }
+        if is_border_style_kw(t) {
+            continue
+        }
+        if parse_color(tok).is_some() {
+            push_expanded(mut out, "border-color", tok, important)
+            continue
+        }
+        if is_border_width_token(t) {
+            push_expanded(mut out, "border-${side}-width", tok, important)
+            continue
+        }
+        if t.starts_with("var(") {
+            push_expanded(mut out, "border-var-${side}", tok, important)
+        }
+    }
+}
+
+fn expand_declaration(decl: Declaration, mut out: Vec<Declaration>) {
+    let prop = decl.property.clone()
+    let val = trim_ascii(decl.value)
+    let imp = decl.important
+    if prop.starts_with("--") {
+        out.push(decl.clone())
+        return
+    }
+    if prop == "margin" {
+        expand_box_4(mut out, "margin", val, imp)
+        return
+    }
+    if prop == "padding" {
+        expand_box_4(mut out, "padding", val, imp)
+        return
+    }
+    if prop == "border-width" {
+        let toks = split_ascii_ws(val)
+        let n = toks.len()
+        if n > 0u64 {
+            let t = toks[0u64].clone()
+            let r = if n >= 2u64 { toks[1u64].clone() } else { t.clone() }
+            let b = if n >= 3u64 { toks[2u64].clone() } else { t.clone() }
+            let l = if n >= 4u64 { toks[3u64].clone() } else { r.clone() }
+            push_expanded(mut out, "border-top-width", t, imp)
+            push_expanded(mut out, "border-right-width", r, imp)
+            push_expanded(mut out, "border-bottom-width", b, imp)
+            push_expanded(mut out, "border-left-width", l, imp)
+        }
+        return
+    }
+    if prop == "border" {
+        let low = ascii_lower(val)
+        if low == "none" || low == "0" {
+            push_expanded(mut out, "border-top-width", "0px", imp)
+            push_expanded(mut out, "border-right-width", "0px", imp)
+            push_expanded(mut out, "border-bottom-width", "0px", imp)
+            push_expanded(mut out, "border-left-width", "0px", imp)
+            return
+        }
+        let toks = split_ascii_ws(val)
+        let has_width = false
+        for tok in toks {
+            let t = ascii_lower(tok)
+            if t == "none" || t == "hidden" {
+                push_expanded(mut out, "border-top-width", "0px", imp)
+                push_expanded(mut out, "border-right-width", "0px", imp)
+                push_expanded(mut out, "border-bottom-width", "0px", imp)
+                push_expanded(mut out, "border-left-width", "0px", imp)
+                has_width = true
+                continue
+            }
+            if is_border_style_kw(t) {
+                continue
+            }
+            if parse_color(tok).is_some() {
+                push_expanded(mut out, "border-color", tok, imp)
+                continue
+            }
+            if is_border_width_token(t) {
+                push_expanded(mut out, "border-top-width", tok, imp)
+                push_expanded(mut out, "border-right-width", tok, imp)
+                push_expanded(mut out, "border-bottom-width", tok, imp)
+                push_expanded(mut out, "border-left-width", tok, imp)
+                has_width = true
+                continue
+            }
+            if t.starts_with("var(") {
+                push_expanded(mut out, "border-var-all", tok, imp)
+            }
+        }
+        if !has_width && toks.len() > 0u64 {
+            // Bare `border: solid` defaults to medium (3px) in CSS; keep 0 if none/hidden already handled.
+        }
+        return
+    }
+    if prop == "border-top" {
+        expand_border_side(mut out, "top", val, imp)
+        return
+    }
+    if prop == "border-right" {
+        expand_border_side(mut out, "right", val, imp)
+        return
+    }
+    if prop == "border-bottom" {
+        expand_border_side(mut out, "bottom", val, imp)
+        return
+    }
+    if prop == "border-left" {
+        expand_border_side(mut out, "left", val, imp)
+        return
+    }
+    if prop == "background" {
+        let low = ascii_lower(val)
+        if low == "none" || low == "transparent" {
+            push_expanded(mut out, "background-color", "transparent", imp)
+            return
+        }
+        if parse_color(val).is_some() || ascii_lower(val).starts_with("var(") {
+            push_expanded(mut out, "background-color", val, imp)
+            return
+        }
+        let toks = split_ascii_ws(val)
+        for tok in toks {
+            if parse_color(tok).is_some() || ascii_lower(tok).starts_with("var(") {
+                push_expanded(mut out, "background-color", tok, imp)
+                return
+            }
+        }
+        return
+    }
+    if prop == "font" {
+        let toks = split_ascii_ws(val)
+        let fam_start = 0u64
+        let saw_size = false
+        for idx in 0..toks.len() {
+            let tok = toks[idx]
+            let low = ascii_lower(tok)
+            if !saw_size {
+                if low == "italic" || low == "oblique" {
+                    push_expanded(mut out, "font-style", "italic", imp)
+                    continue
+                }
+                if low == "bold" || low == "bolder" || low == "lighter" {
+                    push_expanded(mut out, "font-weight", low, imp)
+                    continue
+                }
+                if low == "normal" {
+                    continue
+                }
+                let first_b = if tok.len() > 0u64 { tok.byte(0u64) } else { 0u8 }
+                if is_ascii_digit(first_b) {
+                    let slash = find_byte_from(tok, 47u8, 0u64)
+                    if slash is .Some(sp) {
+                        let fs = substr_safe(tok, 0u64, sp)
+                        let lh = substr_safe(tok, sp + 1u64, tok.len())
+                        push_expanded(mut out, "font-size", fs, imp)
+                        push_expanded(mut out, "line-height", lh, imp)
+                    } else {
+                        push_expanded(mut out, "font-size", tok, imp)
+                    }
+                    saw_size = true
+                    fam_start = idx + 1u64
+                    continue
+                }
+            }
+        }
+        if saw_size && fam_start < toks.len() {
+            let fam_parts: Vec<str> = Vec.new()
+            for j in fam_start..toks.len() {
+                fam_parts.push(toks[j].clone())
+            }
+            push_expanded(mut out, "font-family", std.text.join(fam_parts, " "), imp)
+        }
+        return
+    }
+    if prop == "flex" {
+        let toks = split_ascii_ws(val)
+        if toks.len() >= 1u64 {
+            let first = ascii_lower(toks[0u64])
+            if first == "none" {
+                push_expanded(mut out, "flex-grow", "0", imp)
+                return
+            }
+            if first == "auto" {
+                push_expanded(mut out, "flex-grow", "1", imp)
+                return
+            }
+            if parse_f64_opt(first).is_some() {
+                push_expanded(mut out, "flex-grow", first, imp)
+                return
+            }
+        }
+        return
+    }
+    out.push(Declaration { property: move prop, value: move val, important: imp })
+}
+
+// ---------- Cascade entries ----------
+
+struct MatchedDecl {
+    property: str
+    value: str
+    priority: (u8, u32, u32, u32, u64)
+}
+
+fn cascade_rank(important: bool, origin: u8) -> u8 {
+    // origin: 0 = UA, 1 = author, 2 = inline
+    if important {
+        if origin == 0u8 { return 5u8 }
+        if origin == 2u8 { return 4u8 }
+        return 3u8
+    }
+    origin
+}
+
+fn priority_ge(a: (u8, u32, u32, u32, u64), b: (u8, u32, u32, u32, u64)) -> bool {
+    if a.0 != b.0 { return a.0 > b.0 }
+    if a.1 != b.1 { return a.1 > b.1 }
+    if a.2 != b.2 { return a.2 > b.2 }
+    if a.3 != b.3 { return a.3 > b.3 }
+    a.4 >= b.4
+}
+
+fn record_winner(mut winners: Map<str, MatchedDecl>, move decl: MatchedDecl) {
+    if winners.get_view(decl.property) is .Some(existing) {
+        if !priority_ge(decl.priority, existing.priority) {
+            return
+        }
+    }
+    let key = decl.property.clone()
+    winners.insert(move key, move decl)
+}
+
+fn collect_sheet_matches(
+    doc: libhtml.Document,
+    node_id: u64,
+    root_elem_id: Option<u64>,
+    sheet: Stylesheet,
+    origin: u8,
+    order_in: u64,
+    mut winners: Map<str, MatchedDecl>
+) -> u64 {
+    let order = order_in
+    for rule in sheet.rules {
+        let best_spec: Option<(u32, u32, u32)> = .None
+        for sel in rule.selectors {
+            if matches_selector(doc, node_id, root_elem_id, sel) {
+                let sp = specificity(sel)
+                if best_spec is .Some(prev) {
+                    best_spec = .Some(max_spec(prev, sp))
+                } else {
+                    best_spec = .Some(sp)
+                }
+            }
+        }
+        if best_spec is .Some(sp) {
+            for raw_decl in rule.declarations {
+                let expanded: Vec<Declaration> = Vec.new()
+                expand_declaration(raw_decl, mut expanded)
+                for d in expanded {
+                    let rank = cascade_rank(d.important, origin)
+                    let prio = (rank, sp.0, sp.1, sp.2, order)
+                    order = order + 1u64
+                    record_winner(mut winners, MatchedDecl {
+                        property: move d.property
+                        value: move d.value
+                        priority: prio
+                    })
+                }
+            }
+        }
+    }
+    order
+}
+
+fn apply_declaration(
+    mut style: ComputedStyle,
+    prop: str,
+    val: str,
+    parent_font_size: f64,
+    parent_font_weight: u16,
+    root_font_size: f64,
+    viewport_w: f64,
+    viewport_h: f64
+) {
+    let low = ascii_lower(trim_ascii(val))
+    match prop {
+        "display" => {
+            match low {
+                "block" => { style.display = .Block }
+                "inline" => { style.display = .Inline }
+                "inline-block" => { style.display = .InlineBlock }
+                "flex" => { style.display = .Flex }
+                "inline-flex" => { style.display = .InlineFlex }
+                "none" => { style.display = .None }
+                "list-item" => { style.display = .ListItem }
+                "table" => { style.display = .Table }
+                "table-row" => { style.display = .TableRow }
+                "table-cell" => { style.display = .TableCell }
+                _ => {}
+            }
+        }
+        "position" => {
+            match low {
+                "static" => { style.position = .Static }
+                "relative" => { style.position = .Relative }
+                "absolute" => { style.position = .Absolute }
+                "fixed" => { style.position = .Fixed }
+                _ => {}
+            }
+        }
+        "width" => {
+            if parse_length_val(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(l) {
+                style.width = l
+            }
+        }
+        "height" => {
+            if parse_length_val(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(l) {
+                style.height = l
+            }
+        }
+        "min-width" => {
+            if parse_length_val(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(l) {
+                style.min_width = l
+            }
+        }
+        "max-width" => {
+            if low == "none" {
+                style.max_width = Length.auto()
+            } else if parse_length_val(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(l) {
+                style.max_width = l
+            }
+        }
+        "min-height" => {
+            if parse_length_val(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(l) {
+                style.min_height = l
+            }
+        }
+        "margin-top" => {
+            if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.margin.top = v
+            }
+        }
+        "margin-right" => {
+            if low == "auto" {
+                style.margin_right_auto = true
+                style.margin.right = 0.0f64
+            } else if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.margin_right_auto = false
+                style.margin.right = v
+            }
+        }
+        "margin-bottom" => {
+            if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.margin.bottom = v
+            }
+        }
+        "margin-left" => {
+            if low == "auto" {
+                style.margin_left_auto = true
+                style.margin.left = 0.0f64
+            } else if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.margin_left_auto = false
+                style.margin.left = v
+            }
+        }
+        "padding-top" => {
+            if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.padding.top = max_f64(v, 0.0f64)
+            }
+        }
+        "padding-right" => {
+            if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.padding.right = max_f64(v, 0.0f64)
+            }
+        }
+        "padding-bottom" => {
+            if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.padding.bottom = max_f64(v, 0.0f64)
+            }
+        }
+        "padding-left" => {
+            if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.padding.left = max_f64(v, 0.0f64)
+            }
+        }
+        "border-top-width" => {
+            if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.border_width.top = max_f64(v, 0.0f64)
+            }
+        }
+        "border-right-width" => {
+            if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.border_width.right = max_f64(v, 0.0f64)
+            }
+        }
+        "border-bottom-width" => {
+            if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.border_width.bottom = max_f64(v, 0.0f64)
+            }
+        }
+        "border-left-width" => {
+            if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.border_width.left = max_f64(v, 0.0f64)
+            }
+        }
+        "border-color" => {
+            if parse_color(val) is .Some(c) {
+                style.border_color = c
+            }
+        }
+        "border-var-all" => {
+            if parse_color(val) is .Some(c) {
+                style.border_color = c
+            } else if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                let w = max_f64(v, 0.0f64)
+                style.border_width = Edges.all(w)
+            }
+        }
+        "border-var-top" => {
+            if parse_color(val) is .Some(c) {
+                style.border_color = c
+            } else if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.border_width.top = max_f64(v, 0.0f64)
+            }
+        }
+        "border-var-right" => {
+            if parse_color(val) is .Some(c) {
+                style.border_color = c
+            } else if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.border_width.right = max_f64(v, 0.0f64)
+            }
+        }
+        "border-var-bottom" => {
+            if parse_color(val) is .Some(c) {
+                style.border_color = c
+            } else if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.border_width.bottom = max_f64(v, 0.0f64)
+            }
+        }
+        "border-var-left" => {
+            if parse_color(val) is .Some(c) {
+                style.border_color = c
+            } else if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.border_width.left = max_f64(v, 0.0f64)
+            }
+        }
+        "border-radius" => {
+            if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.border_radius = max_f64(v, 0.0f64)
+            }
+        }
+        "color" => {
+            if parse_color(val) is .Some(c) {
+                style.color = c
+            }
+        }
+        "background-color" => {
+            if parse_color(val) is .Some(c) {
+                style.background_color = c
+            }
+        }
+        "font-size" => {
+            if low == "smaller" {
+                style.font_size = parent_font_size * 0.8333f64
+            } else if low == "larger" {
+                style.font_size = parent_font_size * 1.2f64
+            } else if parse_length_val(val, parent_font_size, root_font_size, viewport_w, viewport_h) is .Some(l) {
+                if l.unit is .Px {
+                    style.font_size = max_f64(l.value, 0.0f64)
+                } else if l.unit is .Percent {
+                    style.font_size = max_f64(parent_font_size * l.value / 100.0f64, 0.0f64)
+                }
+            }
+        }
+        "font-weight" => {
+            if parse_font_weight_kw(val, parent_font_weight) is .Some(w) {
+                style.font_weight = w
+            }
+        }
+        "font-style" => {
+            if low == "italic" || low == "oblique" {
+                style.font_style = .Italic
+            } else if low == "normal" {
+                style.font_style = .Normal
+            }
+        }
+        "font-family" => {
+            let trimmed = strip_quotes(val)
+            if !trimmed.is_empty() {
+                style.font_family = move trimmed
+            }
+        }
+        "line-height" => {
+            if low == "normal" {
+                style.line_height = 1.2f64
+            } else if parse_f64_opt(low) is .Some(v) {
+                style.line_height = max_f64(v, 0.0f64)
+            } else if parse_length_val(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(l) {
+                if l.unit is .Px && style.font_size > 0.0f64 {
+                    style.line_height = max_f64(l.value / style.font_size, 0.0f64)
+                } else if l.unit is .Percent {
+                    style.line_height = max_f64(l.value / 100.0f64, 0.0f64)
+                }
+            }
+        }
+        "text-align" => {
+            match low {
+                "left" => { style.text_align = .Left }
+                "start" => { style.text_align = .Left }
+                "center" => { style.text_align = .Center }
+                "right" => { style.text_align = .Right }
+                "end" => { style.text_align = .Right }
+                "justify" => { style.text_align = .Justify }
+                _ => {}
+            }
+        }
+        "text-decoration" => {
+            if low.contains("underline") {
+                style.text_decoration = .Underline
+            } else if low.contains("line-through") {
+                style.text_decoration = .LineThrough
+            } else if low == "none" {
+                style.text_decoration = .None
+            }
+        }
+        "text-decoration-line" => {
+            if low.contains("underline") {
+                style.text_decoration = .Underline
+            } else if low.contains("line-through") {
+                style.text_decoration = .LineThrough
+            } else if low == "none" {
+                style.text_decoration = .None
+            }
+        }
+        "flex-direction" => {
+            if low == "column" || low == "column-reverse" {
+                style.flex_direction = .Column
+            } else if low == "row" || low == "row-reverse" {
+                style.flex_direction = .Row
+            }
+        }
+        "justify-content" => {
+            match low {
+                "flex-start" => { style.justify_content = .FlexStart }
+                "start" => { style.justify_content = .FlexStart }
+                "center" => { style.justify_content = .Center }
+                "flex-end" => { style.justify_content = .FlexEnd }
+                "end" => { style.justify_content = .FlexEnd }
+                "space-between" => { style.justify_content = .SpaceBetween }
+                "space-around" => { style.justify_content = .SpaceAround }
+                _ => {}
+            }
+        }
+        "align-items" => {
+            match low {
+                "stretch" => { style.align_items = .Stretch }
+                "flex-start" => { style.align_items = .FlexStart }
+                "start" => { style.align_items = .FlexStart }
+                "center" => { style.align_items = .Center }
+                "flex-end" => { style.align_items = .FlexEnd }
+                "end" => { style.align_items = .FlexEnd }
+                _ => {}
+            }
+        }
+        "gap" => {
+            if parse_px_edge(val, style.font_size, root_font_size, viewport_w, viewport_h) is .Some(v) {
+                style.gap = max_f64(v, 0.0f64)
+            }
+        }
+        "flex-grow" => {
+            if parse_f64_opt(low) is .Some(v) {
+                style.flex_grow = max_f64(v, 0.0f64)
+            }
+        }
+        "white-space" => {
+            match low {
+                "normal" => { style.white_space = .Normal }
+                "pre" => { style.white_space = .Pre }
+                "nowrap" => { style.white_space = .Nowrap }
+                "pre-wrap" => { style.white_space = .PreWrap }
+                _ => {}
+            }
+        }
+        "overflow" => {
+            match low {
+                "visible" => { style.overflow = .Visible }
+                "hidden" => { style.overflow = .Hidden }
+                "scroll" => { style.overflow = .Scroll }
+                "auto" => { style.overflow = .Auto }
+                _ => {}
+            }
+        }
+        "opacity" => {
+            if parse_f64_opt(low) is .Some(v) {
+                style.opacity = clamp_f64(v, 0.0f64, 1.0f64)
+            }
+        }
+        "list-style-type" => {
+            style.list_style_type = move low
+        }
+        "list-style" => {
+            let toks = split_ascii_ws(low)
+            for tok in toks {
+                if tok == "none" || tok == "disc" || tok == "circle" || tok == "square" || tok == "decimal" {
+                    style.list_style_type = tok.clone()
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_root_element_id(doc: libhtml.Document) -> Option<u64> {
+    let .Some(ridx) = find_node_index(doc, doc.root) else {
+        return .None
+    }
+    if doc.nodes[ridx].kind is .Element {
+        return .Some(doc.nodes[ridx].id)
+    }
+    for cid in doc.nodes[ridx].children {
+        if is_element(doc, cid) {
+            return .Some(cid)
+        }
+    }
+    .None
+}
+
+fn resolve_node(
+    doc: libhtml.Document,
+    node_id: u64,
+    root_elem_id: Option<u64>,
+    ua_sheet: Stylesheet,
+    author_sheets: Vec<Stylesheet>,
+    viewport_w: f64,
+    viewport_h: f64,
+    parent_style: ComputedStyle,
+    parent_vars: Map<str, str>,
+    root_font_size: f64,
+    mut out: Map<u64, ComputedStyle>
+) {
+    let .Some(idx) = find_node_index(doc, node_id) else {
+        return
+    }
+    let kind = doc.nodes[idx].kind
+    if !(kind is .Element) {
+        let children = doc.nodes[idx].children.clone()
+        for cid in children {
+            resolve_node(
+                doc, cid, root_elem_id, ua_sheet, author_sheets,
+                viewport_w, viewport_h, parent_style, parent_vars,
+                root_font_size, mut out
+            )
+        }
+        return
+    }
+
+    let winners: Map<str, MatchedDecl> = Map.new()
+    let order = 0u64
+
+    // 1. UA stylesheet (origin = 0)
+    order = collect_sheet_matches(doc, node_id, root_elem_id, ua_sheet, 0u8, order, mut winners)
+
+    // 2. Author stylesheets (origin = 1)
+    for sheet in author_sheets {
+        order = collect_sheet_matches(doc, node_id, root_elem_id, sheet, 1u8, order, mut winners)
+    }
+
+    // 3. Inline style attribute (origin = 2)
+    if libhtml.Document.get_attribute(doc, node_id, "style") is .Some(inline_attr) {
+        let inline_decls = parse_inline_style(inline_attr)
+        for raw_decl in inline_decls {
+            let expanded: Vec<Declaration> = Vec.new()
+            expand_declaration(raw_decl, mut expanded)
+            for d in expanded {
+                let rank = cascade_rank(d.important, 2u8)
+                let prio = (rank, 0u32, 0u32, 0u32, order)
+                order = order + 1u64
+                record_winner(mut winners, MatchedDecl {
+                    property: move d.property
+                    value: move d.value
+                    priority: prio
+                })
+            }
+        }
+    }
+
+    // Merge custom properties (--*) on top of inherited parent vars (2-pass so same-element references work)
+    let elem_vars = parent_vars.clone()
+    winners.for_each { k, md =>
+        if k.starts_with("--") {
+            elem_vars.insert(k.clone(), md.value.clone())
+        }
+    }
+    let resolved_vars = elem_vars.clone()
+    winners.for_each { k, md =>
+        if k.starts_with("--") {
+            let val = resolve_var_expr(md.value, elem_vars, 0u32)
+            resolved_vars.insert(k.clone(), move val)
+        }
+    }
+    elem_vars = move resolved_vars
+
+    // Inherit inheritable properties from parent
+    let style = ComputedStyle.inherit_from(parent_style)
+    let parent_fs = parent_style.font_size
+    let parent_fw = parent_style.font_weight
+
+    // Apply font-size first so `em` on other properties uses this element's font-size
+    if winners.get_view("font-size") is .Some(fs_md) {
+        let resolved_fs = resolve_var_expr(fs_md.value, elem_vars, 0u32)
+        apply_declaration(mut style, "font-size", resolved_fs, parent_fs, parent_fw, root_font_size, viewport_w, viewport_h)
+    }
+
+    let eff_root_fs = if root_elem_id is .Some(rid) && rid == node_id {
+        style.font_size
+    } else {
+        root_font_size
+    }
+
+    // Apply all remaining winning declarations
+    winners.for_each { k, md =>
+        if k != "font-size" && !k.starts_with("--") {
+            let resolved = resolve_var_expr(md.value, elem_vars, 0u32)
+            apply_declaration(mut style, k, resolved, parent_fs, parent_fw, eff_root_fs, viewport_w, viewport_h)
+        }
+    }
+
+    // Default border-color follows currentColor unless explicitly specified (including via var()).
+    let has_border_color = winners.get_view("border-color").is_some()
+        || winners.get_view("border-var-all").is_some()
+        || winners.get_view("border-var-top").is_some()
+        || winners.get_view("border-var-right").is_some()
+        || winners.get_view("border-var-bottom").is_some()
+        || winners.get_view("border-var-left").is_some()
+    if !has_border_color {
+        style.border_color = style.color
+    }
+
+    let children = doc.nodes[idx].children.clone()
+    let style_for_children = style.clone()
+    out.insert(node_id, move style)
+
+    for cid in children {
+        resolve_node(
+            doc, cid, root_elem_id, ua_sheet, author_sheets,
+            viewport_w, viewport_h, style_for_children, elem_vars,
+            eff_root_fs, mut out
+        )
+    }
+}
+
+pub fn resolve_styles(
+    doc: libhtml.Document,
+    author_sheets: Vec<Stylesheet>,
+    viewport_w: f64,
+    viewport_h: f64
+) -> Map<u64, ComputedStyle> {
+    let ua_sheet = default_ua_stylesheet()
+    let root_elem_id = find_root_element_id(doc)
+    let out: Map<u64, ComputedStyle> = Map.new()
+    let initial_style = ComputedStyle.default()
+    let initial_vars: Map<str, str> = Map.new()
+    resolve_node(
+        doc, doc.root, root_elem_id, ua_sheet, author_sheets,
+        viewport_w, viewport_h, initial_style, initial_vars,
+        16.0f64, mut out
+    )
+    out
+}

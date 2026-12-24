@@ -1,0 +1,364 @@
+namespace libhtml;
+
+// ASCII character helpers and HTML entity decoding.
+
+const B_TAB: u8 = 9u8
+const B_LF: u8 = 10u8
+const B_FF: u8 = 12u8
+const B_CR: u8 = 13u8
+const B_SPACE: u8 = 32u8
+const B_BANG: u8 = 33u8
+const B_DQUOTE: u8 = 34u8
+const B_HASH: u8 = 35u8
+const B_AMP: u8 = 38u8
+const B_SQUOTE: u8 = 39u8
+const B_HYPHEN: u8 = 45u8
+const B_SLASH: u8 = 47u8
+const B_0: u8 = 48u8
+const B_9: u8 = 57u8
+const B_SEMI: u8 = 59u8
+const B_LT: u8 = 60u8
+const B_EQ: u8 = 61u8
+const B_GT: u8 = 62u8
+const B_QMARK: u8 = 63u8
+const B_UPPER_A: u8 = 65u8
+const B_UPPER_F: u8 = 70u8
+const B_UPPER_X: u8 = 88u8
+const B_UPPER_Z: u8 = 90u8
+const B_BACKSLASH: u8 = 92u8
+const B_LOWER_A: u8 = 97u8
+const B_LOWER_F: u8 = 102u8
+const B_LOWER_X: u8 = 120u8
+const B_LOWER_Z: u8 = 122u8
+
+fn is_ascii_whitespace(b: u8) -> bool {
+    b == B_SPACE || b == B_TAB || b == B_LF || b == B_CR || b == B_FF
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= B_UPPER_A && b <= B_UPPER_Z) || (b >= B_LOWER_A && b <= B_LOWER_Z)
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= B_0 && b <= B_9
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= B_UPPER_A && b <= B_UPPER_Z {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => {
+            // Fall back to keeping valid ASCII bytes and replacing non-ASCII bytes with U+FFFD.
+            let safe = std.bytes.Bytes.with_capacity(b.len())
+            let raw = b.view_of()
+            for i in 0u64..raw.len() {
+                let ch = raw[i]
+                if ch < 0x80u8 {
+                    safe.push_byte(ch)
+                } else {
+                    push_utf8_codepoint(mut safe, 0xFFFDu32)
+                }
+            }
+            try {
+                safe.to_str()?
+            } catch {
+                std.Malformed { .. } => "\u{FFFD}"
+            }
+        }
+    }
+}
+
+fn push_str_range(mut out: std.bytes.Bytes, s: str, start: u64, end: u64) {
+    let lim = std.num.min(end, s.len())
+    for i in start..lim {
+        out.push_byte(s.byte(i))
+    }
+}
+
+fn ascii_to_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    bytes_to_str(out)
+}
+
+fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn ascii_starts_with_ignore_case(s: str, pos: u64, prefix: str) -> bool {
+    if pos + prefix.len() > s.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if ascii_lower_byte(s.byte(pos + i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn ascii_contains_ignore_case(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 {
+        return true
+    }
+    if needle.len() > hay.len() {
+        return false
+    }
+    let last = hay.len() - needle.len()
+    for i in 0u64..=last {
+        if ascii_starts_with_ignore_case(hay, i, needle) {
+            return true
+        }
+    }
+    false
+}
+
+fn ascii_trim(s: str) -> str {
+    let len = s.len()
+    let start = loop (i: u64 = 0u64) {
+        if i >= len || !is_ascii_whitespace(s.byte(i)) {
+            break i
+        }
+        continue(i + 1u64)
+    }
+    let end = loop (j: u64 = len) {
+        if j <= start || !is_ascii_whitespace(s.byte(j - 1u64)) {
+            break j
+        }
+        continue(j - 1u64)
+    }
+    if start == end {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    push_str_range(mut out, s, start, end)
+    bytes_to_str(out)
+}
+
+fn is_all_ascii_whitespace(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if !is_ascii_whitespace(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+fn split_ascii_ws(s: str) -> Vec<str> {
+    let parts: Vec<str> = Vec.new()
+    let len = s.len()
+    loop (i: u64 = 0u64) {
+        let start = loop (j: u64 = i) {
+            if j >= len || !is_ascii_whitespace(s.byte(j)) {
+                break j
+            }
+            continue(j + 1u64)
+        }
+        if start >= len {
+            break
+        }
+        let end = loop (k: u64 = start) {
+            if k >= len || is_ascii_whitespace(s.byte(k)) {
+                break k
+            }
+            continue(k + 1u64)
+        }
+        let buf = std.bytes.Bytes.with_capacity(end - start)
+        push_str_range(mut buf, s, start, end)
+        parts.push(bytes_to_str(buf))
+        continue(end)
+    }
+    parts
+}
+
+fn hex_digit_value(b: u8) -> Option<u32> {
+    if b >= B_0 && b <= B_9 {
+        return .Some((b - B_0).to_u32())
+    }
+    if b >= B_LOWER_A && b <= B_LOWER_F {
+        return .Some((b - B_LOWER_A + 10u8).to_u32())
+    }
+    if b >= B_UPPER_A && b <= B_UPPER_F {
+        return .Some((b - B_UPPER_A + 10u8).to_u32())
+    }
+    .None
+}
+
+fn push_utf8_codepoint(mut out: std.bytes.Bytes, raw_cp: u32) {
+    let cp = if raw_cp == 0u32 || raw_cp > 0x10FFFFu32 || (raw_cp >= 0xD800u32 && raw_cp <= 0xDFFFu32) {
+        0xFFFDu32
+    } else {
+        raw_cp
+    }
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+fn lookup_named_entity(name: str) -> Option<u32> {
+    if name == "amp" { return .Some(38u32) }
+    if name == "lt" { return .Some(60u32) }
+    if name == "gt" { return .Some(62u32) }
+    if name == "quot" { return .Some(34u32) }
+    if name == "apos" { return .Some(39u32) }
+    if name == "nbsp" { return .Some(160u32) }
+    if name == "copy" { return .Some(169u32) }
+    if name == "mdash" { return .Some(8212u32) }
+    if name == "ndash" { return .Some(8211u32) }
+    if name == "hellip" { return .Some(8230u32) }
+    if name == "laquo" { return .Some(171u32) }
+    if name == "raquo" { return .Some(187u32) }
+    if name == "times" { return .Some(215u32) }
+    if name == "middot" { return .Some(183u32) }
+    if name == "bull" { return .Some(8226u32) }
+    if name == "rarr" { return .Some(8594u32) }
+    if name == "larr" { return .Some(8592u32) }
+    if name == "trade" { return .Some(8482u32) }
+    if name == "reg" { return .Some(174u32) }
+    if name == "euro" { return .Some(8364u32) }
+    if name == "pound" { return .Some(163u32) }
+    if name == "yen" { return .Some(165u32) }
+    if name == "deg" { return .Some(176u32) }
+    if name == "plusmn" { return .Some(177u32) }
+    .None
+}
+
+// Decode HTML5 named, decimal numeric, and hexadecimal numeric character references.
+pub fn decode_entities(s: str) -> str {
+    let len = s.len()
+    let has_amp = loop (i: u64 = 0u64) {
+        if i >= len { break false }
+        if s.byte(i) == B_AMP { break true }
+        continue(i + 1u64)
+    }
+    if !has_amp {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(len)
+    loop (i: u64 = 0u64) {
+        if i >= len {
+            break
+        }
+        let b = s.byte(i)
+        if b != B_AMP {
+            out.push_byte(b)
+            continue(i + 1u64)
+        }
+        // Look for semicolon within a reasonable window.
+        let max_scan = std.num.min(len, i + 32u64)
+        let semi = loop (j: u64 = i + 1u64) {
+            if j >= max_scan { break 0u64 }
+            let c = s.byte(j)
+            if c == B_SEMI { break j }
+            if c == B_AMP || is_ascii_whitespace(c) { break 0u64 }
+            continue(j + 1u64)
+        }
+        if semi == 0u64 || semi == i + 1u64 {
+            out.push_byte(B_AMP)
+            continue(i + 1u64)
+        }
+        let first = s.byte(i + 1u64)
+        if first == B_HASH {
+            if i + 2u64 >= semi {
+                out.push_byte(B_AMP)
+                continue(i + 1u64)
+            }
+            let second = s.byte(i + 2u64)
+            if second == B_LOWER_X || second == B_UPPER_X {
+                if i + 3u64 >= semi {
+                    out.push_byte(B_AMP)
+                    continue(i + 1u64)
+                }
+                let parsed = loop (k: u64 = i + 3u64, acc: u32 = 0u32, ok: bool = true) {
+                    if k >= semi { break (acc, ok) }
+                    match hex_digit_value(s.byte(k)) {
+                        .Some(d) => {
+                            let next = if acc <= 0x10FFFFu32 {
+                                acc * 16u32 + d
+                            } else {
+                                0x110000u32
+                            }
+                            continue(k + 1u64, next, ok)
+                        }
+                        .None => break (0u32, false),
+                    }
+                }
+                if parsed.1 {
+                    push_utf8_codepoint(mut out, parsed.0)
+                    continue(semi + 1u64)
+                }
+                out.push_byte(B_AMP)
+                continue(i + 1u64)
+            } else {
+                let parsed = loop (k: u64 = i + 2u64, acc: u32 = 0u32, ok: bool = true) {
+                    if k >= semi { break (acc, ok) }
+                    let d = s.byte(k)
+                    if is_ascii_digit(d) {
+                        let next = if acc <= 0x10FFFFu32 {
+                            acc * 10u32 + (d - B_0).to_u32()
+                        } else {
+                            0x110000u32
+                        }
+                        continue(k + 1u64, next, ok)
+                    }
+                    break (0u32, false)
+                }
+                if parsed.1 {
+                    push_utf8_codepoint(mut out, parsed.0)
+                    continue(semi + 1u64)
+                }
+                out.push_byte(B_AMP)
+                continue(i + 1u64)
+            }
+        } else {
+            let name_buf = std.bytes.Bytes.with_capacity(semi - (i + 1u64))
+            push_str_range(mut name_buf, s, i + 1u64, semi)
+            let name = bytes_to_str(name_buf)
+            match lookup_named_entity(name) {
+                .Some(cp) => {
+                    push_utf8_codepoint(mut out, cp)
+                    continue(semi + 1u64)
+                }
+                .None => {
+                    out.push_byte(B_AMP)
+                    continue(i + 1u64)
+                }
+            }
+        }
+    }
+    bytes_to_str(out)
+}

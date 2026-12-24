@@ -1,0 +1,344 @@
+namespace libjs;
+
+fn make_test_dom() -> Vec<DomNodeSnapshot> {
+    let nodes = Vec.new()
+    let html_n = DomNodeSnapshot.empty(1u64, "html")
+    html_n.children.push(2u64)
+    let body_n = DomNodeSnapshot.empty(2u64, "body")
+    body_n.parent = .Some(1u64)
+    body_n.children.push(3u64)
+    body_n.children.push(4u64)
+    body_n.children.push(5u64)
+    let h1_n = DomNodeSnapshot.empty(3u64, "h1")
+    h1_n.html_id = "title"
+    h1_n.classes = "header main"
+    h1_n.text = "Hello"
+    h1_n.attrs.insert("id", "title")
+    h1_n.attrs.insert("class", "header main")
+    h1_n.parent = .Some(2u64)
+    let p_n = DomNodeSnapshot.empty(4u64, "p")
+    p_n.classes = "note"
+    p_n.text = "World"
+    p_n.attrs.insert("class", "note")
+    p_n.parent = .Some(2u64)
+    let btn_n = DomNodeSnapshot.empty(5u64, "button")
+    btn_n.html_id = "btn"
+    btn_n.text = "Click"
+    btn_n.attrs.insert("id", "btn")
+    btn_n.parent = .Some(2u64)
+    nodes.push(move html_n)
+    nodes.push(move body_n)
+    nodes.push(move h1_n)
+    nodes.push(move p_n)
+    nodes.push(move btn_n)
+    nodes
+}
+
+test "arithmetic and precedence" {
+    let vm = Vm.new()
+    assert value_to_number(vm.eval("1 + 2 * 3")) == 7.0f64
+    assert vm.last_error is .None
+    assert value_to_number(vm.eval("(1 + 2) * 3")) == 9.0f64
+    assert value_to_number(vm.eval("10 - 3 - 2")) == 5.0f64
+    assert value_to_number(vm.eval("2 ** 3 ** 2")) == 512.0f64
+    assert value_to_number(vm.eval("17 % 5")) == 2.0f64
+    assert value_to_number(vm.eval("0x10 + 0b101 + 0o10")) == 29.0f64
+    assert value_to_string(vm, vm.eval("1 + 2 + '3'")) == "33"
+    assert value_to_number(vm.eval("'10' - 3")) == 7.0f64
+    assert value_to_number(vm.eval("let a = 5; a += 3; a *= 2; a -= 4; a / 3")) == 4.0f64
+    assert value_to_number(vm.eval("let x = 1; let y = x++ + ++x; y")) == 4.0f64
+    assert value_to_number(vm.eval("true ? 42 : 99")) == 42.0f64
+    assert value_to_number(vm.eval("false ? 42 : 99")) == 99.0f64
+}
+
+test "closures arrow functions and recursion" {
+    let vm = Vm.new()
+    let r = vm.eval(
+        "function makeCounter(start) {
+            let n = start;
+            return {
+                inc: () => { n = n + 1; return n; },
+                get: () => n
+            };
+        }
+        const c = makeCounter(10);
+        c.inc();
+        c.inc();
+        c.get();"
+    )
+    assert vm.last_error is .None
+    assert value_to_number(r) == 12.0f64
+
+    let fib = vm.eval(
+        "function fib(n) {
+            if (n <= 1) return n;
+            return fib(n - 1) + fib(n - 2);
+        }
+        fib(10);"
+    )
+    assert vm.last_error is .None
+    assert value_to_number(fib) == 55.0f64
+
+    let arr_fn = vm.eval("const double = x => x * 2; const add = (a, b = 5) => a + b; add(double(3))")
+    assert vm.last_error is .None
+    assert value_to_number(arr_fn) == 11.0f64
+}
+
+test "hoisting and multi-declarator" {
+    let vm = Vm.new()
+    let r = vm.eval("let a = 1, b = 2, c = greet(a + b); function greet(n) { return n * 10; } c;")
+    assert vm.last_error is .None
+    assert value_to_number(r) == 30.0f64
+}
+
+test "loops for while do-while for-of for-in switch" {
+    let vm = Vm.new()
+    let s1 = vm.eval("let s = 0; for (let i = 0; i < 10; i++) { if (i === 5) continue; if (i === 8) break; s += i; } s;")
+    assert vm.last_error is .None
+    // 0+1+2+3+4+6+7 = 23
+    assert value_to_number(s1) == 23.0f64
+
+    let s2 = vm.eval("let w = 0, i = 1; while (i <= 5) { w += i; i++; } w;")
+    assert value_to_number(s2) == 15.0f64
+
+    let s3 = vm.eval("let d = 0; do { d += 1; } while (d < 3); d;")
+    assert value_to_number(s3) == 3.0f64
+
+    let s4 = vm.eval("let sum = 0; for (const x of [10, 20, 30]) { sum += x; } sum;")
+    assert value_to_number(s4) == 60.0f64
+
+    let s5 = vm.eval("const obj = { a: 1, b: 2, c: 3 }; let keys = []; for (const k in obj) { keys.push(k); } keys.join(',');")
+    assert value_to_string(vm, s5) == "a,b,c"
+
+    let s6 = vm.eval("function sw(x) { switch (x) { case 1: return 'one'; case 2: return 'two'; default: return 'other'; } } sw(2) + '-' + sw(9);")
+    assert value_to_string(vm, s6) == "two-other"
+}
+
+test "try catch finally and throw" {
+    let vm = Vm.new()
+    let r = vm.eval(
+        "let log = [];
+        try {
+            log.push('a');
+            throw 'boom';
+            log.push('never');
+        } catch (e) {
+            log.push('caught:' + e);
+        } finally {
+            log.push('fin');
+        }
+        log.join('|');"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, r) == "a|caught:boom|fin"
+
+    // Uncaught error sets last_error without crashing
+    let _ = vm.eval("throw 'fatal';")
+    assert vm.last_error is .Some(_)
+    let _ = vm.eval("1 +")
+    assert vm.last_error is .Some(_)
+}
+
+test "objects and arrays methods" {
+    let vm = Vm.new()
+    let r = vm.eval(
+        "const nums = [1, 2, 3, 4, 5];
+        const evens = nums.filter(x => x % 2 === 0);
+        const doubled = evens.map(x => x * 10);
+        const total = doubled.reduce((acc, x) => acc + x, 0);
+        const more = [...evens, 6];
+        `$${total}:$${more.join('-')}:$${nums.includes(3)}:$${nums.indexOf(4)}`;"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, r) == "60:2-4-6:true:3"
+
+    let r2 = vm.eval(
+        "let a = [1, 2, 3];
+        a.push(4);
+        let p = a.pop();
+        let sh = a.shift();
+        a.unshift(9);
+        a.reverse();
+        `$${p}|$${sh}|$${a.join(',')}|$${Array.isArray(a)}|$${Array.isArray({})}`;"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, r2) == "4|1|3,2,9|true|false"
+
+    let r3 = vm.eval(
+        "const o1 = { a: 1, b: 2 };
+        const o2 = Object.assign({}, o1, { b: 20, c: 3 });
+        const ks = Object.keys(o2).join(',');
+        const vs = Object.values(o2).join(',');
+        const f = [5, 12, 8].find(x => x > 10);
+        const sm = [1, 2, 3].some(x => x > 2);
+        const ev = [2, 4, 6].every(x => x % 2 === 0);
+        `$${ks}|$${vs}|$${f}|$${sm}|$${ev}`;"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, r3) == "a,b,c|1,20,3|12|true|true"
+}
+
+test "strings and template literals" {
+    let vm = Vm.new()
+    let r = vm.eval(
+        "const name = '  BloodBird  ';
+        const t = name.trim();
+        const parts = 'a,b,c'.split(',');
+        const rep = 'foo bar foo'.replace('foo', 'baz');
+        const repAll = 'foo bar foo'.replaceAll('foo', 'baz');
+        `$${t.toLowerCase()}|$${t.toUpperCase()}|$${t.slice(0, 5)}|$${t.indexOf('Bird')}|$${t.includes('Blood')}|$${t.startsWith('Bl')}|$${t.endsWith('rd')}|$${parts.length}|$${rep}|$${repAll}|$${'5'.padStart(3, '0')}|$${'ab'.repeat(3)}`;"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, r) == "bloodbird|BLOODBIRD|Blood|5|true|true|true|3|baz bar foo|baz bar baz|005|ababab"
+
+    let r2 = vm.eval("`hello $${1 + 2} $${`nested $${'!'}`}`")
+    assert vm.last_error is .None
+    assert value_to_string(vm, r2) == "hello 3 nested !"
+
+    let r3 = vm.eval("`$${'abc'.charAt(1)}|$${'A'.charCodeAt(0)}|$${'ababa'.lastIndexOf('ba')}`")
+    assert vm.last_error is .None
+    assert value_to_string(vm, r3) == "b|65|3"
+}
+
+test "math json typeof short-circuit and globals" {
+    let vm = Vm.new()
+    let m = vm.eval(
+        "`$${Math.floor(3.7)}|$${Math.ceil(3.2)}|$${Math.round(3.5)}|$${Math.abs(-5)}|$${Math.min(3, 1, 2)}|$${Math.max(3, 1, 2)}|$${Math.sqrt(16)}|$${Math.pow(2, 5)}|$${Math.trunc(-2.9)}`"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, m) == "3|4|4|5|1|3|4|32|-2"
+
+    let j = vm.eval(
+        "const o = { a: 1, b: 'hi', c: [true, null, 2.5] };
+        const s = JSON.stringify(o);
+        const p = JSON.parse(s);
+        `$${s}|$${p.a}|$${p.b}|$${p.c[0]}|$${p.c[2]}`;"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, j) == "{\"a\":1,\"b\":\"hi\",\"c\":[true,null,2.5]}|1|hi|true|2.5"
+
+    let ty = vm.eval(
+        "`$${typeof 1}|$${typeof 'a'}|$${typeof true}|$${typeof undefined}|$${typeof null}|$${typeof {}}|$${typeof []}|$${typeof (() => {})}|$${typeof neverDeclared}`"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, ty) == "number|string|boolean|undefined|object|object|object|function|undefined"
+
+    let sc = vm.eval(
+        "let side = 0;
+        function bump() { side++; return 99; }
+        const a = false && bump();
+        const b = true || bump();
+        const c = 0 ?? bump();
+        const d = null ?? 42;
+        const e = undefined ?? 7;
+        `$${a}|$${b}|$${c}|$${d}|$${e}|$${side}`;"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, sc) == "false|true|0|42|7|0"
+
+    let gl = vm.eval(
+        "`$${parseInt('42px', 10)}|$${parseInt('ff', 16)}|$${parseFloat('3.14xyz')}|$${isNaN(NaN)}|$${isFinite(Infinity)}|$${Number('7')}|$${String(9)}|$${Boolean(0)}`"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, gl) == "42|255|3.14|true|false|7|9|false"
+}
+
+test "console log and comments" {
+    let vm = Vm.new()
+    let _ = vm.eval(
+        "// line comment
+        /* block
+           comment */
+        console.log('hi', 42);
+        console.warn('careful');
+        console.error('oops');
+        console.info('ok');"
+    )
+    assert vm.last_error is .None
+    assert vm.console_log.len() == 4u64
+    assert vm.console_log[0u64] == "hi 42"
+    assert vm.console_log[1u64] == "careful"
+    assert vm.console_log[2u64] == "oops"
+    assert vm.console_log[3u64] == "ok"
+}
+
+test "dom operations and click handler" {
+    let vm = Vm.new()
+    vm.load_dom(move make_test_dom(), "Initial")
+    let r = vm.eval(
+        "document.title = 'Updated';
+        const h1 = document.getElementById('title');
+        const oldText = h1.textContent;
+        h1.textContent = 'New Heading';
+        h1.setAttribute('data-role', 'hero');
+        h1.style.color = 'red';
+        h1.classList.add('active');
+        h1.classList.remove('main');
+        const hasActive = h1.classList.contains('active');
+        const hasMain = h1.classList.contains('main');
+
+        const div = document.createElement('div');
+        div.id = 'added';
+        div.textContent = 'child text';
+        document.body.appendChild(div);
+
+        const found = document.querySelector('#added');
+        const notes = document.querySelectorAll('.note');
+
+        let clicks = 0;
+        const btn = document.getElementById('btn');
+        btn.addEventListener('click', (e) => {
+            clicks += 1;
+            h1.textContent = 'Clicked ' + clicks;
+        });
+
+        `$${document.title}|$${oldText}|$${h1.textContent}|$${h1.getAttribute('data-role')}|$${h1.style.color}|$${hasActive}|$${hasMain}|$${h1.tagName}|$${found.textContent}|$${notes.length}`;"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, r) == "Updated|Hello|New Heading|hero|red|true|false|H1|child text|1"
+    assert vm.dom_title == "Updated"
+    assert vm.click_handlers.len() == 1u64
+
+    // Trigger click twice
+    vm.call_click(5u64)
+    vm.call_click(5u64)
+    let after = vm.eval("document.getElementById('title').textContent")
+    assert vm.last_error is .None
+    assert value_to_string(vm, after) == "Clicked 2"
+
+    let ops = vm.take_dom_ops()
+    assert ops.len() >= 6u64
+    assert vm.dom_ops.len() == 0u64
+}
+
+test "step limit infinite loop protection" {
+    let vm = Vm.new()
+    vm.step_limit = 500u64
+    let _ = vm.eval("while (true) {}")
+    assert vm.last_error is .Some(_)
+    assert vm.step_exceeded
+
+    // try/catch must NOT swallow step limit errors
+    let vm2 = Vm.new()
+    vm2.step_limit = 500u64
+    let _ = vm2.eval("try { while (true) {} } catch (e) {}")
+    assert vm2.last_error is .Some(_)
+    assert vm2.step_exceeded
+}
+
+test "value conversions" {
+    let vm = Vm.new()
+    assert !value_to_bool(.Undefined)
+    assert !value_to_bool(.Null)
+    assert !value_to_bool(.Bool(false))
+    assert !value_to_bool(.Number(0.0f64))
+    assert !value_to_bool(.Str(""))
+    assert value_to_bool(.Number(1.0f64))
+    assert value_to_bool(.Str("x"))
+    assert value_to_number(.Bool(true)) == 1.0f64
+    assert value_to_number(.Null) == 0.0f64
+    assert std.f64.is_nan(value_to_number(.Undefined))
+    assert value_to_string(vm, .Null) == "null"
+    assert value_to_string(vm, .Undefined) == "undefined"
+    assert value_to_string(vm, .Bool(true)) == "true"
+}

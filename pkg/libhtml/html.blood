@@ -1,0 +1,938 @@
+namespace libhtml;
+
+// Arena DOM, HTML5 tree builder, query helpers, and DOM dump.
+
+pub struct Attr {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(Copy, Eq)
+pub enum NodeKind {
+    Document,
+    Doctype,
+    Element,
+    Text,
+    Comment,
+}
+
+pub struct DomNode {
+    pub id: u64,
+    pub kind: NodeKind,
+    pub tag: str,
+    pub text: str,
+    pub attrs: Vec<Attr>,
+    pub parent: Option<u64>,
+    pub children: Vec<u64>,
+}
+
+pub struct Document {
+    pub nodes: Vec<DomNode>,
+    pub root: u64,
+    pub doctype: str,
+    pub quirks_mode: bool,
+}
+
+pub fn Document.new() -> Document {
+    let nodes: Vec<DomNode> = Vec.new()
+    let root_node = DomNode {
+        id: 0u64,
+        kind: .Document,
+        tag: "#document",
+        text: "",
+        attrs: Vec.new(),
+        parent: .None,
+        children: Vec.new(),
+    }
+    nodes.push(move root_node)
+    Document {
+        nodes,
+        root: 0u64,
+        doctype: "",
+        quirks_mode: false,
+    }
+}
+
+pub fn Document.create_element(mut doc: Document, tag: str) -> u64 {
+    let id = doc.nodes.len()
+    let node = DomNode {
+        id,
+        kind: .Element,
+        tag: ascii_to_lower(tag),
+        text: "",
+        attrs: Vec.new(),
+        parent: .None,
+        children: Vec.new(),
+    }
+    doc.nodes.push(move node)
+    id
+}
+
+pub fn Document.create_text(mut doc: Document, text: str) -> u64 {
+    let id = doc.nodes.len()
+    let node = DomNode {
+        id,
+        kind: .Text,
+        tag: "#text",
+        text: text.clone(),
+        attrs: Vec.new(),
+        parent: .None,
+        children: Vec.new(),
+    }
+    doc.nodes.push(move node)
+    id
+}
+
+pub fn Document.create_comment(mut doc: Document, text: str) -> u64 {
+    let id = doc.nodes.len()
+    let node = DomNode {
+        id,
+        kind: .Comment,
+        tag: "#comment",
+        text: text.clone(),
+        attrs: Vec.new(),
+        parent: .None,
+        children: Vec.new(),
+    }
+    doc.nodes.push(move node)
+    id
+}
+
+fn create_doctype(mut doc: Document, name: str, raw: str) -> u64 {
+    let id = doc.nodes.len()
+    let node = DomNode {
+        id,
+        kind: .Doctype,
+        tag: name.clone(),
+        text: raw.clone(),
+        attrs: Vec.new(),
+        parent: .None,
+        children: Vec.new(),
+    }
+    doc.nodes.push(move node)
+    id
+}
+
+pub fn Document.remove_child(mut doc: Document, parent: u64, child: u64) {
+    if parent >= doc.nodes.len() {
+        return
+    }
+    let kept: Vec<u64> = Vec.new()
+    for cid in doc.nodes[parent].children {
+        if cid != child {
+            kept.push(cid)
+        }
+    }
+    doc.nodes[parent].children = kept
+    if child < doc.nodes.len() {
+        if doc.nodes[child].parent is .Some(p) {
+            if p == parent {
+                doc.nodes[child].parent = .None
+            }
+        }
+    }
+}
+
+pub fn Document.append_child(mut doc: Document, parent: u64, child: u64) {
+    if parent >= doc.nodes.len() || child >= doc.nodes.len() || parent == child {
+        return
+    }
+    let old_parent = doc.nodes[child].parent
+    if old_parent is .Some(op) {
+        doc.remove_child(op, child)
+    }
+    doc.nodes[child].parent = .Some(parent)
+    doc.nodes[parent].children.push(child)
+}
+
+pub fn Document.get_attribute(doc: Document, id: u64, name: str) -> Option<str> {
+    if id >= doc.nodes.len() {
+        return .None
+    }
+    for attr in doc.nodes[id].attrs {
+        if ascii_eq_ignore_case(attr.name, name) {
+            return .Some(attr.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Document.set_attribute(mut doc: Document, id: u64, name: str, value: str) {
+    if id >= doc.nodes.len() {
+        return
+    }
+    for attr in mut doc.nodes[id].attrs {
+        if ascii_eq_ignore_case(attr.name, name) {
+            attr.value = value.clone()
+            return
+        }
+    }
+    doc.nodes[id].attrs.push(Attr {
+        name: ascii_to_lower(name),
+        value: value.clone(),
+    })
+}
+
+pub fn Document.has_attribute(doc: Document, id: u64, name: str) -> bool {
+    doc.get_attribute(id, name).is_some()
+}
+
+fn collect_text(doc: Document, id: u64, mut out: std.bytes.Bytes) {
+    if id >= doc.nodes.len() {
+        return
+    }
+    let stack: Vec<u64> = Vec.new()
+    stack.push(id)
+    loop {
+        if stack.len() == 0u64 {
+            break
+        }
+        let last = stack.len() - 1u64
+        let cur = stack[last]
+        stack.truncate(last)
+        if cur >= doc.nodes.len() {
+            continue
+        }
+        match doc.nodes[cur].kind {
+            .Text => out.push_str(doc.nodes[cur].text),
+            _ => {
+                let clen = doc.nodes[cur].children.len()
+                loop (i: u64 = clen) {
+                    if i == 0u64 {
+                        break
+                    }
+                    let idx = i - 1u64
+                    stack.push(doc.nodes[cur].children[idx])
+                    continue(idx)
+                }
+            }
+        }
+    }
+}
+
+pub fn Document.text_content(doc: Document, id: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    collect_text(doc, id, mut out)
+    bytes_to_str(out)
+}
+
+pub fn Document.set_text_content(mut doc: Document, id: u64, text: str) {
+    if id >= doc.nodes.len() {
+        return
+    }
+    let old_children = doc.nodes[id].children.clone()
+    for cid in old_children {
+        if cid < doc.nodes.len() {
+            doc.nodes[cid].parent = .None
+        }
+    }
+    doc.nodes[id].children.clear()
+    let tnode = doc.create_text(text)
+    doc.append_child(id, tnode)
+}
+
+fn collect_elements_preorder(doc: Document, start: u64) -> Vec<u64> {
+    let result: Vec<u64> = Vec.new()
+    if start >= doc.nodes.len() {
+        return result
+    }
+    let stack: Vec<u64> = Vec.new()
+    stack.push(start)
+    loop {
+        if stack.len() == 0u64 {
+            break
+        }
+        let last = stack.len() - 1u64
+        let cur = stack[last]
+        stack.truncate(last)
+        if cur >= doc.nodes.len() {
+            continue
+        }
+        if doc.nodes[cur].kind == .Element {
+            result.push(cur)
+        }
+        let clen = doc.nodes[cur].children.len()
+        loop (i: u64 = clen) {
+            if i == 0u64 {
+                break
+            }
+            let idx = i - 1u64
+            stack.push(doc.nodes[cur].children[idx])
+            continue(idx)
+        }
+    }
+    result
+}
+
+pub fn Document.get_element_by_id(doc: Document, target_id: str) -> Option<u64> {
+    let elems = collect_elements_preorder(doc, doc.root)
+    for id in elems {
+        if doc.get_attribute(id, "id") is .Some(v) {
+            if v == target_id {
+                return .Some(id)
+            }
+        }
+    }
+    .None
+}
+
+pub fn Document.get_elements_by_tag_name(doc: Document, tag: str) -> Vec<u64> {
+    let matched: Vec<u64> = Vec.new()
+    let elems = collect_elements_preorder(doc, doc.root)
+    for id in elems {
+        if ascii_eq_ignore_case(doc.nodes[id].tag, tag) {
+            matched.push(id)
+        }
+    }
+    matched
+}
+
+pub fn Document.get_elements_by_class_name(doc: Document, cls: str) -> Vec<u64> {
+    let matched: Vec<u64> = Vec.new()
+    if cls.len() == 0u64 {
+        return matched
+    }
+    let elems = collect_elements_preorder(doc, doc.root)
+    for id in elems {
+        if doc.get_attribute(id, "class") is .Some(raw) {
+            let classes = split_ascii_ws(raw)
+            let found = loop (i: u64 = 0u64) {
+                if i >= classes.len() { break false }
+                if classes[i] == cls { break true }
+                continue(i + 1u64)
+            }
+            if found {
+                matched.push(id)
+            }
+        }
+    }
+    matched
+}
+
+pub fn Document.document_element(doc: Document) -> Option<u64> {
+    if doc.root >= doc.nodes.len() {
+        return .None
+    }
+    for cid in doc.nodes[doc.root].children {
+        if cid < doc.nodes.len() && doc.nodes[cid].kind == .Element {
+            return .Some(cid)
+        }
+    }
+    .None
+}
+
+pub fn Document.head(doc: Document) -> Option<u64> {
+    let .Some(de) = doc.document_element() else { return .None }
+    for cid in doc.nodes[de].children {
+        if cid < doc.nodes.len() && doc.nodes[cid].kind == .Element && ascii_eq_ignore_case(doc.nodes[cid].tag, "head") {
+            return .Some(cid)
+        }
+    }
+    .None
+}
+
+pub fn Document.body(doc: Document) -> Option<u64> {
+    let .Some(de) = doc.document_element() else { return .None }
+    for cid in doc.nodes[de].children {
+        if cid < doc.nodes.len() && doc.nodes[cid].kind == .Element && ascii_eq_ignore_case(doc.nodes[cid].tag, "body") {
+            return .Some(cid)
+        }
+    }
+    .None
+}
+
+pub fn Document.title(doc: Document) -> str {
+    let elems = collect_elements_preorder(doc, doc.root)
+    for id in elems {
+        if ascii_eq_ignore_case(doc.nodes[id].tag, "title") {
+            return doc.text_content(id)
+        }
+    }
+    ""
+}
+
+pub fn Document.inline_styles(doc: Document) -> Vec<str> {
+    let result: Vec<str> = Vec.new()
+    let elems = collect_elements_preorder(doc, doc.root)
+    for id in elems {
+        if ascii_eq_ignore_case(doc.nodes[id].tag, "style") {
+            result.push(doc.text_content(id))
+        }
+    }
+    result
+}
+
+pub fn Document.stylesheet_links(doc: Document) -> Vec<str> {
+    let result: Vec<str> = Vec.new()
+    let elems = collect_elements_preorder(doc, doc.root)
+    for id in elems {
+        if ascii_eq_ignore_case(doc.nodes[id].tag, "link") {
+            if doc.get_attribute(id, "rel") is .Some(rel) {
+                let rels = split_ascii_ws(rel)
+                let is_sheet = loop (i: u64 = 0u64) {
+                    if i >= rels.len() { break false }
+                    if ascii_eq_ignore_case(rels[i], "stylesheet") { break true }
+                    continue(i + 1u64)
+                }
+                if is_sheet {
+                    if doc.get_attribute(id, "href") is .Some(href) {
+                        if href.len() > 0u64 {
+                            result.push(href)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+pub fn Document.inline_scripts(doc: Document) -> Vec<str> {
+    let result: Vec<str> = Vec.new()
+    let elems = collect_elements_preorder(doc, doc.root)
+    for id in elems {
+        if ascii_eq_ignore_case(doc.nodes[id].tag, "script") && !doc.has_attribute(id, "src") {
+            result.push(doc.text_content(id))
+        }
+    }
+    result
+}
+
+pub fn Document.external_scripts(doc: Document) -> Vec<str> {
+    let result: Vec<str> = Vec.new()
+    let elems = collect_elements_preorder(doc, doc.root)
+    for id in elems {
+        if ascii_eq_ignore_case(doc.nodes[id].tag, "script") {
+            if doc.get_attribute(id, "src") is .Some(src) {
+                result.push(src)
+            }
+        }
+    }
+    result
+}
+
+// --- Tree Builder ---
+
+fn is_void_element(tag: str) -> bool {
+    tag == "area" || tag == "base" || tag == "br" || tag == "col"
+        || tag == "embed" || tag == "hr" || tag == "img" || tag == "input"
+        || tag == "link" || tag == "meta" || tag == "param" || tag == "source"
+        || tag == "track" || tag == "wbr"
+}
+
+fn is_head_element(tag: str) -> bool {
+    tag == "title" || tag == "meta" || tag == "link" || tag == "style"
+        || tag == "base" || tag == "script"
+}
+
+fn is_p_closing_tag(tag: str) -> bool {
+    tag == "address" || tag == "article" || tag == "aside" || tag == "blockquote"
+        || tag == "details" || tag == "dialog" || tag == "div" || tag == "dl"
+        || tag == "fieldset" || tag == "figcaption" || tag == "figure" || tag == "footer"
+        || tag == "form" || tag == "h1" || tag == "h2" || tag == "h3"
+        || tag == "h4" || tag == "h5" || tag == "h6" || tag == "header"
+        || tag == "hgroup" || tag == "hr" || tag == "main" || tag == "nav"
+        || tag == "ol" || tag == "p" || tag == "pre" || tag == "section"
+        || tag == "table" || tag == "ul"
+}
+
+fn is_heading_tag(tag: str) -> bool {
+    tag == "h1" || tag == "h2" || tag == "h3"
+        || tag == "h4" || tag == "h5" || tag == "h6"
+}
+
+struct TreeBuilder {
+    doc: Document,
+    open: Vec<u64>,
+    saw_doctype: bool,
+    html_id: Option<u64>,
+    head_id: Option<u64>,
+    body_id: Option<u64>,
+}
+
+fn top_open(b: TreeBuilder) -> Option<u64> {
+    if b.open.len() == 0u64 {
+        return .None
+    }
+    .Some(b.open[b.open.len() - 1u64])
+}
+
+fn is_open_id(b: TreeBuilder, target: u64) -> bool {
+    for id in b.open {
+        if id == target {
+            return true
+        }
+    }
+    false
+}
+
+fn ensure_html(mut b: TreeBuilder) -> u64 {
+    if b.html_id is .Some(id) {
+        return id
+    }
+    let id = b.doc.create_element("html")
+    b.doc.append_child(b.doc.root, id)
+    b.html_id = .Some(id)
+    b.open.push(id)
+    id
+}
+
+fn ensure_head(mut b: TreeBuilder) -> u64 {
+    if b.head_id is .Some(id) {
+        return id
+    }
+    let hid = ensure_html(mut b)
+    let id = b.doc.create_element("head")
+    b.doc.append_child(hid, id)
+    b.head_id = .Some(id)
+    b.open.push(id)
+    id
+}
+
+fn pop_through_id(mut b: TreeBuilder, target: u64) {
+    loop {
+        if b.open.len() == 0u64 {
+            break
+        }
+        let last = b.open.len() - 1u64
+        let popped = b.open[last]
+        b.open.truncate(last)
+        if popped == target {
+            break
+        }
+    }
+}
+
+fn ensure_body(mut b: TreeBuilder) -> u64 {
+    if b.body_id is .Some(id) {
+        return id
+    }
+    let _head = ensure_head(mut b)
+    if b.head_id is .Some(hid) {
+        if is_open_id(b, hid) {
+            pop_through_id(mut b, hid)
+        }
+    }
+    let html = ensure_html(mut b)
+    let id = b.doc.create_element("body")
+    b.doc.append_child(html, id)
+    b.body_id = .Some(id)
+    b.open.push(id)
+    id
+}
+
+fn find_open_tag_scoped(b: TreeBuilder, tag: str, stop_kind: u8) -> Option<u64> {
+    // stop_kind: 0 = general (stop at html/body/table/td/th),
+    //            1 = list (stop at ul/ol/table/td/th/body/html),
+    //            2 = dl (stop at dl/table/td/th/body/html),
+    //            3 = table_cell (stop at tr/thead/tbody/tfoot/table/body/html),
+    //            4 = table_row (stop at thead/tbody/tfoot/table/body/html),
+    //            5 = table_section (stop at table/body/html),
+    //            6 = end_tag_general (stop at html/body),
+    //            7 = end_tag_table (stop at table/body/html),
+    //            8 = any (no stop)
+    loop (i: u64 = b.open.len()) {
+        if i == 0u64 {
+            break .None
+        }
+        let idx = i - 1u64
+        let id = b.open[idx]
+        let t = b.doc.nodes[id].tag
+        if t == tag {
+            break .Some(id)
+        }
+        let stop = match stop_kind {
+            0u8 => t == "html" || t == "body" || t == "table" || t == "td" || t == "th",
+            1u8 => t == "ul" || t == "ol" || t == "table" || t == "td" || t == "th" || t == "body" || t == "html",
+            2u8 => t == "dl" || t == "table" || t == "td" || t == "th" || t == "body" || t == "html",
+            3u8 => t == "tr" || t == "thead" || t == "tbody" || t == "tfoot" || t == "table" || t == "body" || t == "html",
+            4u8 => t == "thead" || t == "tbody" || t == "tfoot" || t == "table" || t == "body" || t == "html",
+            5u8 => t == "table" || t == "body" || t == "html",
+            6u8 => t == "html" || t == "body",
+            7u8 => t == "table" || t == "body" || t == "html",
+            _ => false,
+        }
+        if stop {
+            break .None
+        }
+        continue(idx)
+    }
+}
+
+fn close_if_open_scoped(mut b: TreeBuilder, tag: str, stop_kind: u8) {
+    if find_open_tag_scoped(b, tag, stop_kind) is .Some(id) {
+        pop_through_id(mut b, id)
+    }
+}
+
+fn apply_attrs(mut b: TreeBuilder, id: u64, attrs: Vec<Attr>) {
+    for attr in attrs {
+        b.doc.set_attribute(id, attr.name, attr.value)
+    }
+}
+
+fn handle_start_tag(mut b: TreeBuilder, name: str, attrs: Vec<Attr>, self_closing: bool) {
+    if name == "html" {
+        let id = ensure_html(mut b)
+        for attr in attrs {
+            if !b.doc.has_attribute(id, attr.name) {
+                b.doc.set_attribute(id, attr.name, attr.value)
+            }
+        }
+        return
+    }
+    if name == "head" {
+        let id = ensure_head(mut b)
+        for attr in attrs {
+            if !b.doc.has_attribute(id, attr.name) {
+                b.doc.set_attribute(id, attr.name, attr.value)
+            }
+        }
+        return
+    }
+    if name == "body" {
+        let id = ensure_body(mut b)
+        for attr in attrs {
+            if !b.doc.has_attribute(id, attr.name) {
+                b.doc.set_attribute(id, attr.name, attr.value)
+            }
+        }
+        return
+    }
+
+    // Route head metadata elements into <head> when seen before <body>.
+    if b.body_id.is_none() && is_head_element(name) {
+        let hid = ensure_head(mut b)
+        let html_root = b.html_id ?? 0u64
+        let head_open = is_open_id(b, hid)
+        let parent = match top_open(b) {
+            .Some(t) => if head_open && t != html_root { t } else { hid },
+            _ => hid,
+        }
+        let id = b.doc.create_element(name)
+        apply_attrs(mut b, id, attrs)
+        b.doc.append_child(parent, id)
+        if !is_void_element(name) && !self_closing {
+            b.open.push(id)
+        }
+        return
+    }
+
+    // Any non-head element before <body> implicitly opens <body>.
+    if b.body_id.is_none() {
+        let _body = ensure_body(mut b)
+    }
+
+    // Auto-closing rules per WHATWG HTML5.
+    if is_p_closing_tag(name) {
+        close_if_open_scoped(mut b, "p", 0u8)
+    }
+    if is_heading_tag(name) {
+        if top_open(b) is .Some(top) {
+            if is_heading_tag(b.doc.nodes[top].tag) {
+                pop_through_id(mut b, top)
+            }
+        }
+    }
+    if name == "li" {
+        close_if_open_scoped(mut b, "li", 1u8)
+    }
+    if name == "dt" || name == "dd" {
+        close_if_open_scoped(mut b, "dt", 2u8)
+        close_if_open_scoped(mut b, "dd", 2u8)
+    }
+    if name == "td" || name == "th" {
+        close_if_open_scoped(mut b, "td", 3u8)
+        close_if_open_scoped(mut b, "th", 3u8)
+    }
+    if name == "tr" {
+        close_if_open_scoped(mut b, "td", 4u8)
+        close_if_open_scoped(mut b, "th", 4u8)
+        close_if_open_scoped(mut b, "tr", 4u8)
+    }
+    if name == "thead" || name == "tbody" || name == "tfoot" {
+        close_if_open_scoped(mut b, "td", 5u8)
+        close_if_open_scoped(mut b, "th", 5u8)
+        close_if_open_scoped(mut b, "tr", 5u8)
+        close_if_open_scoped(mut b, "thead", 5u8)
+        close_if_open_scoped(mut b, "tbody", 5u8)
+        close_if_open_scoped(mut b, "tfoot", 5u8)
+    }
+    if name == "option" {
+        if find_open_tag_scoped(b, "select", 0u8) is .Some(_) {
+            close_if_open_scoped(mut b, "option", 0u8)
+        }
+    }
+
+    let parent = match top_open(b) {
+        .Some(p) => p,
+        .None => ensure_body(mut b),
+    }
+    let id = b.doc.create_element(name)
+    apply_attrs(mut b, id, attrs)
+    b.doc.append_child(parent, id)
+    if !is_void_element(name) && !self_closing {
+        b.open.push(id)
+    }
+}
+
+fn handle_end_tag(mut b: TreeBuilder, name: str) {
+    if name == "html" {
+        if b.html_id is .Some(id) {
+            if is_open_id(b, id) {
+                pop_through_id(mut b, id)
+            }
+        }
+        return
+    }
+    if name == "head" {
+        if b.head_id is .Some(id) {
+            if is_open_id(b, id) {
+                pop_through_id(mut b, id)
+            }
+        }
+        return
+    }
+    if name == "body" {
+        if b.body_id is .Some(id) {
+            if is_open_id(b, id) {
+                pop_through_id(mut b, id)
+            }
+        }
+        return
+    }
+    // Closing a head element after </head> was already popped is a no-op.
+    if name == "p" {
+        close_if_open_scoped(mut b, "p", 0u8)
+        return
+    }
+    if name == "li" {
+        close_if_open_scoped(mut b, "li", 1u8)
+        return
+    }
+    if name == "dt" || name == "dd" {
+        close_if_open_scoped(mut b, name, 2u8)
+        return
+    }
+    if name == "td" || name == "th" {
+        close_if_open_scoped(mut b, name, 3u8)
+        return
+    }
+    if name == "tr" {
+        close_if_open_scoped(mut b, name, 4u8)
+        return
+    }
+    if name == "thead" || name == "tbody" || name == "tfoot" {
+        close_if_open_scoped(mut b, name, 5u8)
+        return
+    }
+    if name == "table" {
+        close_if_open_scoped(mut b, name, 7u8)
+        return
+    }
+    // If closing a head element while head is open (e.g. </title>, </style>, </script>), allow matching it.
+    if b.body_id.is_none() && is_head_element(name) {
+        if find_open_tag_scoped(b, name, 8u8) is .Some(id) {
+            pop_through_id(mut b, id)
+        }
+        return
+    }
+    close_if_open_scoped(mut b, name, 6u8)
+}
+
+fn append_text_merged(mut b: TreeBuilder, parent: u64, data: str) {
+    let clen = b.doc.nodes[parent].children.len()
+    if clen > 0u64 {
+        let last = b.doc.nodes[parent].children[clen - 1u64]
+        if b.doc.nodes[last].kind == .Text {
+            b.doc.nodes[last].text.push(data)
+            return
+        }
+    }
+    let tn = b.doc.create_text(data)
+    b.doc.append_child(parent, tn)
+}
+
+fn handle_character(mut b: TreeBuilder, data: str) {
+    if data.len() == 0u64 {
+        return
+    }
+    let ws_only = is_all_ascii_whitespace(data)
+    if b.body_id.is_none() {
+        if top_open(b) is .Some(top) {
+            let ttag = b.doc.nodes[top].tag
+            if ttag != "html" && ttag != "head" {
+                // Inside <title>, <style>, <script>, etc. in <head>.
+                append_text_merged(mut b, top, data)
+                return
+            }
+        }
+        if ws_only {
+            return
+        }
+        let body = ensure_body(mut b)
+        append_text_merged(mut b, body, data)
+        return
+    }
+    let parent = match top_open(b) {
+        .Some(t) => t,
+        .None => b.body_id.unwrap_or(b.doc.root),
+    }
+    if ws_only && (parent == b.doc.root || b.doc.nodes[parent].tag == "html") {
+        return
+    }
+    append_text_merged(mut b, parent, data)
+}
+
+fn handle_comment(mut b: TreeBuilder, data: str) {
+    let parent = match top_open(b) {
+        .Some(t) => t,
+        .None => b.doc.root,
+    }
+    let cn = b.doc.create_comment(data)
+    b.doc.append_child(parent, cn)
+}
+
+pub fn parse(html: str) -> Document {
+    let tokens = tokenize(html)
+    let b = TreeBuilder {
+        doc: Document.new(),
+        open: Vec.new(),
+        saw_doctype: false,
+        html_id: .None,
+        head_id: .None,
+        body_id: .None,
+    }
+    for tok in tokens {
+        match tok {
+            .Doctype { name, raw, quirks } => {
+                if !b.saw_doctype {
+                    b.saw_doctype = true
+                    b.doc.doctype = name.clone()
+                    b.doc.quirks_mode = quirks
+                    let dt = create_doctype(mut b.doc, name, raw)
+                    b.doc.append_child(b.doc.root, dt)
+                }
+            }
+            .StartTag { name, attrs, self_closing } => {
+                handle_start_tag(mut b, name, attrs, self_closing)
+            }
+            .EndTag { name } => {
+                handle_end_tag(mut b, name)
+            }
+            .Character { data } => {
+                handle_character(mut b, data)
+            }
+            .Comment { data } => {
+                handle_comment(mut b, data)
+            }
+        }
+    }
+    if !b.saw_doctype {
+        b.doc.quirks_mode = true
+    }
+    if b.body_id.is_none() {
+        let _body = ensure_body(mut b)
+    }
+    b.doc
+}
+
+// --- DOM Dump ---
+
+fn push_escaped_text(mut out: std.bytes.Bytes, s: str) {
+    for i in 0u64..s.len() {
+        let ch = s.byte(i)
+        if ch == B_LF {
+            out.push_byte(B_BACKSLASH)
+            out.push_byte(110u8)
+        } else if ch == B_CR {
+            out.push_byte(B_BACKSLASH)
+            out.push_byte(114u8)
+        } else if ch == B_TAB {
+            out.push_byte(B_BACKSLASH)
+            out.push_byte(116u8)
+        } else if ch == B_DQUOTE {
+            out.push_byte(B_BACKSLASH)
+            out.push_byte(B_DQUOTE)
+        } else if ch == B_BACKSLASH {
+            out.push_byte(B_BACKSLASH)
+            out.push_byte(B_BACKSLASH)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+}
+
+pub fn dump_dom(doc: Document) -> str {
+    let out = std.bytes.Bytes.new()
+    if doc.root >= doc.nodes.len() {
+        return ""
+    }
+    let id_stack: Vec<u64> = Vec.new()
+    let depth_stack: Vec<u64> = Vec.new()
+    id_stack.push(doc.root)
+    depth_stack.push(0u64)
+    loop {
+        if id_stack.len() == 0u64 {
+            break
+        }
+        let last = id_stack.len() - 1u64
+        let id = id_stack[last]
+        let depth = depth_stack[last]
+        id_stack.truncate(last)
+        depth_stack.truncate(last)
+        if id >= doc.nodes.len() {
+            continue
+        }
+        for _d in 0u64..depth {
+            out.push_str("  ")
+        }
+        match doc.nodes[id].kind {
+            .Document => out.push_str("#document\n"),
+            .Doctype => {
+                out.push_str("<!DOCTYPE ")
+                if doc.nodes[id].text.len() > 0u64 {
+                    out.push_str(doc.nodes[id].text)
+                } else if doc.nodes[id].tag.len() > 0u64 {
+                    out.push_str(doc.nodes[id].tag)
+                } else {
+                    out.push_str("html")
+                }
+                out.push_str(">\n")
+            }
+            .Element => {
+                out.push_byte(B_LT)
+                out.push_str(doc.nodes[id].tag)
+                for attr in doc.nodes[id].attrs {
+                    out.push_byte(B_SPACE)
+                    out.push_str(attr.name)
+                    out.push_str("=\"")
+                    out.push_str(attr.value)
+                    out.push_byte(B_DQUOTE)
+                }
+                out.push_str(">\n")
+            }
+            .Text => {
+                out.push_str("#text \"")
+                push_escaped_text(mut out, doc.nodes[id].text)
+                out.push_str("\"\n")
+            }
+            .Comment => {
+                out.push_str("<!--")
+                out.push_str(doc.nodes[id].text)
+                out.push_str("-->\n")
+            }
+        }
+        let clen = doc.nodes[id].children.len()
+        loop (i: u64 = clen) {
+            if i == 0u64 {
+                break
+            }
+            let idx = i - 1u64
+            id_stack.push(doc.nodes[id].children[idx])
+            depth_stack.push(depth + 1u64)
+            continue(idx)
+        }
+    }
+    bytes_to_str(out)
+}

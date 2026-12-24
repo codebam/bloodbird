@@ -1,0 +1,124 @@
+/// Unit tests for `libhttp` covering local schemes, MIME inference, headers, and error handling.
+namespace libhttp;
+
+priv fn fetch_fails(url_str: str) -> bool
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    try {
+        let _ = fetch_url(url_str)?
+        false
+    } catch {
+        HttpError { .. } => true,
+    }
+}
+
+test "about:blank and about:bloodbird" {
+    provide { std.sys.Host } {
+        let blank = fetch_url("about:blank")?
+        assert blank.status == 200u16
+        assert blank.final_url == "about:blank"
+        assert blank.content_type == "text/html; charset=utf-8"
+        assert response_text(blank) == ""
+
+        let home = fetch_url("about:bloodbird")?
+        assert home.status == 200u16
+        assert home.final_url == "about:bloodbird"
+        assert home.content_type == "text/html; charset=utf-8"
+        let html = response_text(home)
+        assert html.contains("Bloodbird")
+        assert html.contains("f21f436b6a953110deb17e322426bbfcdf0adbcb")
+        assert html.contains("https://example.com")
+        assert html.contains("about:blank")
+        assert html.contains("liburl")
+        assert html.contains("libhttp")
+
+        assert fetch_fails("about:nonexistent")
+    }
+}
+
+test "data URLs plain, percent-encoded, and base64" {
+    provide { std.sys.Host } {
+        let r1 = fetch_url("data:,Hello%2C%20World%21")?
+        assert r1.status == 200u16
+        assert r1.content_type == "text/plain;charset=US-ASCII"
+        assert response_text(r1) == "Hello, World!"
+
+        let r2 = fetch_url("data:text/html;charset=utf-8,<h1>Hi</h1>")?
+        assert r2.content_type == "text/html;charset=utf-8"
+        assert response_text(r2) == "<h1>Hi</h1>"
+
+        let r3 = fetch_url("data:text/plain;base64,SGVsbG8sIEJsb29kYmlyZCE=")?
+        assert r3.content_type == "text/plain"
+        assert response_text(r3) == "Hello, Bloodbird!"
+
+        let r4 = fetch_url("data:;base64,SGk=")?
+        assert r4.content_type == "text/plain;charset=US-ASCII"
+        assert response_text(r4) == "Hi"
+
+        assert fetch_fails("data:text/plain")
+        assert fetch_fails("data:text/plain;base64,***not-base64***")
+    }
+}
+
+test "file URL with TempDir and MIME inference" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bloodbird-http-")?
+        defer dir.close() ?? ()
+        let html_path = std.path.join(dir.path(), "index.html")
+        let css_path = std.path.join(dir.path(), "style.css")
+        std.sys.Fs.write(html_path, std.bytes.of_str("<!doctype html><h1>File OK</h1>"))?
+        std.sys.Fs.write(css_path, std.bytes.of_str("body { color: red; }"))?
+
+        let r_html = fetch_url("file://$html_path")?
+        assert r_html.status == 200u16
+        assert r_html.content_type == "text/html; charset=utf-8"
+        assert response_text(r_html) == "<!doctype html><h1>File OK</h1>"
+
+        let r_css = fetch_url("file://$css_path")?
+        assert r_css.content_type == "text/css; charset=utf-8"
+        assert response_text(r_css) == "body { color: red; }"
+
+        let missing_path = std.path.join(dir.path(), "missing.html")
+        assert fetch_fails("file://$missing_path")
+        assert fetch_fails("file://remote.example/etc/passwd")
+    }
+}
+
+test "MIME inference table" {
+    assert infer_mime_type("/a/b.html") == "text/html; charset=utf-8"
+    assert infer_mime_type("/a/b.HTM") == "text/html; charset=utf-8"
+    assert infer_mime_type("/a/b.css") == "text/css; charset=utf-8"
+    assert infer_mime_type("/a/b.js") == "text/javascript; charset=utf-8"
+    assert infer_mime_type("/a/b.json") == "application/json; charset=utf-8"
+    assert infer_mime_type("/a/b.svg") == "image/svg+xml"
+    assert infer_mime_type("/a/b.png") == "image/png"
+    assert infer_mime_type("/a/b.jpg") == "image/jpeg"
+    assert infer_mime_type("/a/b.jpeg") == "image/jpeg"
+    assert infer_mime_type("/a/b.gif") == "image/gif"
+    assert infer_mime_type("/a/b.webp") == "image/webp"
+    assert infer_mime_type("/a/b.txt") == "text/plain; charset=utf-8"
+    assert infer_mime_type("/a/b.bin") == "application/octet-stream"
+}
+
+test "header lookup is case-insensitive" {
+    let r = Response {
+        status: 200u16,
+        final_url: "https://example.com/",
+        content_type: "text/html",
+        headers: [
+            Header { name: "Content-Type", value: "text/html" },
+            Header { name: "X-Custom-Header", value: "abc" },
+        ],
+        body: [],
+    }
+    assert header_value(r, "content-type") == Option.Some("text/html")
+    assert header_value(r, "CONTENT-TYPE") == Option.Some("text/html")
+    assert header_value(r, "x-custom-header") == Option.Some("abc")
+    assert header_value(r, "X-Missing").is_none()
+}
+
+test "invalid URL and unsupported scheme errors" {
+    provide { std.sys.Host } {
+        assert fetch_fails("not-a-url")
+        assert fetch_fails("ftp://example.com/file")
+    }
+}

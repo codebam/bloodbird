@@ -1,0 +1,374 @@
+namespace libcss;
+
+// CSS stylesheet, declaration, comment, and @media parser.
+
+pub fn strip_css_comments(css: str) -> str {
+    let n = css.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    loop (i: u64 = 0u64, q: u8 = 0u8) {
+        if i >= n {
+            break
+        }
+        let b = css.byte(i)
+        if q != 0u8 {
+            out.push_byte(b)
+            if b == 92u8 && i + 1u64 < n {
+                out.push_byte(css.byte(i + 1u64))
+                continue(i + 2u64, q)
+            }
+            if b == q {
+                continue(i + 1u64, 0u8)
+            }
+            continue(i + 1u64, q)
+        }
+        if b == 34u8 || b == 39u8 {
+            out.push_byte(b)
+            continue(i + 1u64, b)
+        }
+        if b == 47u8 && i + 1u64 < n && css.byte(i + 1u64) == 42u8 {
+            // Skip until closing */
+            let close = loop (j: u64 = i + 2u64) {
+                if j + 1u64 >= n { break n }
+                if css.byte(j) == 42u8 && css.byte(j + 1u64) == 47u8 {
+                    break j + 2u64
+                }
+                continue(j + 1u64)
+            }
+            out.push_byte(32u8)
+            continue(close, 0u8)
+        }
+        out.push_byte(b)
+        continue(i + 1u64, 0u8)
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => css.clone()
+    }
+}
+
+fn find_matching_brace(s: str, open_idx: u64) -> u64 {
+    let n = s.len()
+    loop (i: u64 = open_idx + 1u64, depth: u64 = 1u64, q: u8 = 0u8) {
+        if i >= n { break n }
+        let b = s.byte(i)
+        if q != 0u8 {
+            if b == 92u8 && i + 1u64 < n {
+                continue(i + 2u64, depth, q)
+            }
+            if b == q {
+                continue(i + 1u64, depth, 0u8)
+            }
+            continue(i + 1u64, depth, q)
+        }
+        if b == 34u8 || b == 39u8 {
+            continue(i + 1u64, depth, b)
+        }
+        if b == 123u8 {
+            continue(i + 1u64, depth + 1u64, 0u8)
+        }
+        if b == 125u8 {
+            if depth <= 1u64 { break i }
+            continue(i + 1u64, depth - 1u64, 0u8)
+        }
+        continue(i + 1u64, depth, 0u8)
+    }
+}
+
+fn find_block_or_semi(s: str, start: u64) -> (u64, u8) {
+    let n = s.len()
+    loop (i: u64 = start, q: u8 = 0u8, pd: u64 = 0u64) {
+        if i >= n { break (n, 0u8) }
+        let b = s.byte(i)
+        if q != 0u8 {
+            if b == 92u8 && i + 1u64 < n {
+                continue(i + 2u64, q, pd)
+            }
+            if b == q {
+                continue(i + 1u64, 0u8, pd)
+            }
+            continue(i + 1u64, q, pd)
+        }
+        if b == 34u8 || b == 39u8 {
+            continue(i + 1u64, b, pd)
+        }
+        if b == 40u8 {
+            continue(i + 1u64, 0u8, pd + 1u64)
+        }
+        if b == 41u8 {
+            let npd = if pd > 0u64 { pd - 1u64 } else { 0u64 }
+            continue(i + 1u64, 0u8, npd)
+        }
+        if pd == 0u64 && (b == 123u8 || b == 59u8) {
+            break (i, b)
+        }
+        continue(i + 1u64, 0u8, pd)
+    }
+}
+
+fn split_important(raw: str) -> (str, bool) {
+    let v = trim_ascii(raw)
+    let n = v.len()
+    // Walk backwards from end looking for "important" then optional ws then '!'
+    let low = ascii_lower(v)
+    if low.ends_with("important") {
+        let before_imp = n - 9u64
+        let j = loop (k: u64 = before_imp) {
+            if k == 0u64 { break 0u64 }
+            if !is_ascii_ws(v.byte(k - 1u64)) { break k }
+            continue(k - 1u64)
+        }
+        if j > 0u64 && v.byte(j - 1u64) == 33u8 {
+            return (trim_ascii(substr_safe(v, 0u64, j - 1u64)), true)
+        }
+    }
+    (v, false)
+}
+
+pub fn parse_inline_style(style_attr: str) -> Vec<Declaration> {
+    let cleaned = strip_css_comments(style_attr)
+    let decls: Vec<Declaration> = Vec.new()
+    let parts = split_top_level(cleaned, 59u8)
+    for part in parts {
+        let item = trim_ascii(part)
+        if item.is_empty() {
+            continue
+        }
+        let colon = find_char_top_level(item, 58u8)
+        if colon is .Some(pos) {
+            let raw_prop = trim_ascii(substr_safe(item, 0u64, pos))
+            if raw_prop.is_empty() {
+                continue
+            }
+            // Custom properties (--foo) are case-sensitive.
+            let prop = if raw_prop.starts_with("--") {
+                raw_prop
+            } else {
+                ascii_lower(raw_prop)
+            }
+            let raw_val = substr_safe(item, pos + 1u64, item.len())
+            let (val, imp) = split_important(raw_val)
+            if !val.is_empty() {
+                decls.push(Declaration {
+                    property: move prop
+                    value: move val
+                    important: imp
+                })
+            }
+        }
+    }
+    decls
+}
+
+fn parse_media_length_px(raw: str, viewport_w: f64, viewport_h: f64) -> Option<f64> {
+    let s = ascii_lower(trim_ascii(raw))
+    if s.is_empty() {
+        return .None
+    }
+    if s.ends_with("px") {
+        return parse_f64_opt(substr_safe(s, 0u64, s.len() - 2u64))
+    }
+    if s.ends_with("rem") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 3u64)) else { return .None }
+        return .Some(v * 16.0f64)
+    }
+    if s.ends_with("em") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 2u64)) else { return .None }
+        return .Some(v * 16.0f64)
+    }
+    if s.ends_with("vw") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 2u64)) else { return .None }
+        return .Some(v * viewport_w / 100.0f64)
+    }
+    if s.ends_with("vh") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 2u64)) else { return .None }
+        return .Some(v * viewport_h / 100.0f64)
+    }
+    if s == "0" {
+        return .Some(0.0f64)
+    }
+    parse_f64_opt(s)
+}
+
+fn eval_media_feature(expr: str, viewport_w: f64, viewport_h: f64, dark_mode: bool) -> bool {
+    let s = trim_ascii(expr)
+    let colon = find_byte_from(s, 58u8, 0u64)
+    if colon is .Some(pos) {
+        let feat = ascii_lower(trim_ascii(substr_safe(s, 0u64, pos)))
+        let val = ascii_lower(trim_ascii(substr_safe(s, pos + 1u64, s.len())))
+        if feat == "min-width" {
+            if parse_media_length_px(val, viewport_w, viewport_h) is .Some(px) {
+                return viewport_w >= px
+            }
+            return false
+        }
+        if feat == "max-width" {
+            if parse_media_length_px(val, viewport_w, viewport_h) is .Some(px) {
+                return viewport_w <= px
+            }
+            return false
+        }
+        if feat == "min-height" {
+            if parse_media_length_px(val, viewport_w, viewport_h) is .Some(px) {
+                return viewport_h >= px
+            }
+            return false
+        }
+        if feat == "max-height" {
+            if parse_media_length_px(val, viewport_w, viewport_h) is .Some(px) {
+                return viewport_h <= px
+            }
+            return false
+        }
+        if feat == "prefers-color-scheme" {
+            if val == "dark" {
+                return dark_mode
+            }
+            if val == "light" {
+                return !dark_mode
+            }
+            return false
+        }
+        if feat == "orientation" {
+            if val == "landscape" {
+                return viewport_w >= viewport_h
+            }
+            if val == "portrait" {
+                return viewport_h > viewport_w
+            }
+            return false
+        }
+        return false
+    }
+    false
+}
+
+fn eval_single_media_query(raw: str, viewport_w: f64, viewport_h: f64, dark_mode: bool) -> bool {
+    let q = ascii_lower(trim_ascii(raw))
+    if q.is_empty() {
+        return true
+    }
+    let tokens = split_ascii_ws(q)
+    let negated = false
+    let ok = true
+    for raw_tok in tokens {
+        let tok = trim_ascii(raw_tok)
+        if tok.is_empty() || tok == "and" || tok == "only" {
+            continue
+        }
+        if tok == "not" {
+            negated = !negated
+            continue
+        }
+        if tok == "screen" || tok == "all" {
+            continue
+        }
+        if tok == "print" || tok == "speech" {
+            ok = false
+            continue
+        }
+        if tok.starts_with("(") && tok.ends_with(")") {
+            let inner = substr_safe(tok, 1u64, tok.len() - 1u64)
+            if !eval_media_feature(inner, viewport_w, viewport_h, dark_mode) {
+                ok = false
+            }
+            continue
+        }
+        // Unknown media type -> false
+        ok = false
+    }
+    if negated { !ok } else { ok }
+}
+
+fn eval_media_query_list(query: str, viewport_w: f64, viewport_h: f64, dark_mode: bool) -> bool {
+    let q = trim_ascii(query)
+    if q.is_empty() {
+        return true
+    }
+    let parts = split_top_level(q, 44u8)
+    for part in parts {
+        if eval_single_media_query(part, viewport_w, viewport_h, dark_mode) {
+            return true
+        }
+    }
+    false
+}
+
+fn parse_rules_into(
+    cleaned: str,
+    viewport_w: f64,
+    viewport_h: f64,
+    dark_mode: bool,
+    mut rules: Vec<Rule>
+) {
+    let n = cleaned.len()
+    loop (pos: u64 = 0u64) {
+        // Skip leading whitespace and stray closing braces
+        let start = loop (i: u64 = pos) {
+            if i >= n { break n }
+            let b = cleaned.byte(i)
+            if is_ascii_ws(b) || b == 125u8 || b == 59u8 {
+                continue(i + 1u64)
+            }
+            break i
+        }
+        if start >= n {
+            break
+        }
+        let delim = find_block_or_semi(cleaned, start)
+        let delim_pos = delim.0
+        let delim_ch = delim.1
+        let prelude = trim_ascii(substr_safe(cleaned, start, delim_pos))
+        if delim_ch == 59u8 {
+            // Statement at-rule (@import, @charset, @namespace, etc.) or stray declaration
+            continue(delim_pos + 1u64)
+        }
+        if delim_ch == 123u8 {
+            let close_pos = find_matching_brace(cleaned, delim_pos)
+            let body = substr_safe(cleaned, delim_pos + 1u64, close_pos)
+            let next_pos = if close_pos < n { close_pos + 1u64 } else { n }
+            if prelude.starts_with("@") {
+                let low = ascii_lower(prelude)
+                if low.starts_with("@media") {
+                    let query = trim_ascii(substr_safe(prelude, 6u64, prelude.len()))
+                    if eval_media_query_list(query, viewport_w, viewport_h, dark_mode) {
+                        parse_rules_into(body, viewport_w, viewport_h, dark_mode, mut rules)
+                    }
+                }
+                // Unsupported block at-rules (@font-face, @keyframes, @supports, etc.) are skipped cleanly
+                continue(next_pos)
+            }
+            let raw_sels = split_top_level(prelude, 44u8)
+            let selectors: Vec<str> = Vec.new()
+            for rs in raw_sels {
+                let st = trim_ascii(rs)
+                if !st.is_empty() {
+                    selectors.push(move st)
+                }
+            }
+            if !selectors.is_empty() {
+                let decls = parse_inline_style(body)
+                if !decls.is_empty() {
+                    rules.push(Rule {
+                        selectors: move selectors
+                        declarations: move decls
+                    })
+                }
+            }
+            continue(next_pos)
+        }
+        // End of input without brace/semicolon
+        break
+    }
+}
+
+pub fn parse_stylesheet_for_viewport(css: str, viewport_w: f64, viewport_h: f64, dark_mode: bool) -> Stylesheet {
+    let cleaned = strip_css_comments(css)
+    let rules: Vec<Rule> = Vec.new()
+    parse_rules_into(cleaned, viewport_w, viewport_h, dark_mode, mut rules)
+    Stylesheet { rules: move rules }
+}
+
+pub fn parse_stylesheet(css: str) -> Stylesheet {
+    parse_stylesheet_for_viewport(css, 1280.0f64, 720.0f64, false)
+}

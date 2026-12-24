@@ -1,0 +1,44 @@
+namespace libweb;
+
+test "load_html executes JS DOM mutation and styles" {
+    let html = "<!DOCTYPE html><html><head><title>T</title><style>body { background-color: #102030; color: #ffffff; } .cards { display: flex; gap: 10px; } .card { flex-grow: 1; padding: 8px; }</style></head><body><h1>Hello</h1><div class=\"cards\"><div class=\"card\">One</div><div class=\"card\">Two</div></div><div id=\"out\">pending</div><a href=\"https://example.com\">Link</a><script>document.getElementById('out').textContent = 'JS OK ' + (6 * 7); console.log('ran');</script></body></html>"
+    let p = Page.load_html("about:test", html, 800.0, 600.0)
+    assert p.title == "T"
+    let txt = p.dump_text()
+    assert txt.contains("JS OK 42")
+    assert p.console_log.len() == 1u64
+    assert p.console_log[0] == "ran"
+    assert p.bg_color.r == 16u8
+    assert p.bg_color.g == 32u8
+    assert p.bg_color.b == 48u8
+    assert p.hit_boxes.len() >= 1u64
+}
+
+test "click_at resolves link navigation" {
+    let html = "<html><body><a href=\"/next\">Next</a></body></html>"
+    let p = Page.load_html("https://example.com/start", html, 800.0, 600.0)
+    assert p.hit_boxes.len() == 1u64
+    let hb = p.hit_boxes[0]
+    let res = p.click_at(hb.rect.x + 2.0, hb.rect.y + 2.0)
+    match res {
+        .Navigate(target) => assert target == "https://example.com/next",
+        .ScriptRan | .None => assert false,
+    }
+}
+
+test "render_png emits valid PNG file" {
+    provide { std.sys.Host } {
+        let html = "<html><head><style>body { background-color: #0f1419; color: #ffffff; padding: 16px; } h1 { color: #ff7b72; }</style></head><body><h1>Bloodbird</h1><p>Rendered in Blood</p></body></html>"
+        let p = Page.load_html("about:test", html, 320.0, 200.0)
+        let tmp = std.r#test.TempDir.with_prefix("bloodbird-web-test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let out_path = std.path.join(tmp.path(), "page.png")
+        p.render_png(out_path)?
+        let bytes = std.sys.Fs.read(out_path)?
+        assert bytes.len() > 100u64
+        assert bytes[0] == 137u8
+        assert bytes[1] == 80u8
+        assert bytes[2] == 78u8
+        assert bytes[3] == 71u8
+    }
+}

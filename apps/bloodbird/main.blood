@@ -1,0 +1,643 @@
+/// Bloodbird browser executable — headless CLI and native Wayland pkg/ui browser.
+namespace bloodbird;
+
+pub struct Tab {
+    pub page: libweb.Page
+    pub history: Vec<str>
+    pub hist_idx: u64
+}
+
+pub struct BrowserState {
+    pub tabs: Vec<Tab>
+    pub active: u64
+    pub url_input: str
+    pub vw: f64
+    pub vh: f64
+}
+
+pub enum Msg {
+    Back,
+    Forward,
+    Reload,
+    Go,
+    NewTab,
+    SelectTab { idx: u64 },
+    SetUrl(str),
+    ClickLink { node_id: u64 },
+    ClickButton { node_id: u64 },
+}
+
+fn c_to_ui(c: libcss.Color) -> ui.Color {
+    let rgb = (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32()
+    let a = c.a.to_f32() / 255.0
+    ui.Color.from_rgb(rgb, a)
+}
+
+fn rgb_ui(rgb: u32) -> ui.Color {
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+fn ui_font_for(st: libcss.ComputedStyle) -> ui.Font {
+    let sz = std.num.clamp(st.font_size, 10.0, 48.0).to_f32()
+    let mono = st.font_family.contains("mono") || st.font_family.contains("Mono") || st.font_family.contains("Courier") || st.font_family.contains("Consolas")
+    let face = if mono {
+        ui.FACE_MONO
+    } else if st.font_weight >= 700u16 {
+        ui.FACE_BOLD
+    } else if st.font_weight >= 600u16 {
+        ui.FACE_SEMIBOLD
+    } else if st.font_weight >= 500u16 {
+        ui.FACE_MEDIUM
+    } else {
+        ui.FACE_REGULAR
+    }
+    ui.Font.sized(sz, face)
+}
+
+fn max_border_f32(st: libcss.ComputedStyle) -> f32 {
+    let m = st.border_width.top
+    if st.border_width.right > m { m = st.border_width.right }
+    if st.border_width.bottom > m { m = st.border_width.bottom }
+    if st.border_width.left > m { m = st.border_width.left }
+    std.num.clamp(m, 0.0, 12.0).to_f32()
+}
+
+fn make_insets(e: libcss.Edges) -> ui.Insets {
+    ui.Insets {
+        left: std.num.clamp(e.left, 0.0, 128.0).to_f32(),
+        top: std.num.clamp(e.top, 0.0, 128.0).to_f32(),
+        right: std.num.clamp(e.right, 0.0, 128.0).to_f32(),
+        bottom: std.num.clamp(e.bottom, 0.0, 128.0).to_f32(),
+        specified: true,
+    }
+}
+
+fn link_href_for_node(page: libweb.Page, node_id: u64) -> Option<str> {
+    let i = 0u64
+    while i < page.hit_boxes.len() {
+        let hb = page.hit_boxes[i]
+        if hb.is_link && hb.node_id == node_id {
+            if hb.href_idx is .Some(hi) {
+                if hi < page.hrefs.len() {
+                    return .Some(page.hrefs[hi].clone())
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn render_layout_node(mut v: ui.View<Msg>, b: libweb.LayoutBox, key_prefix: str) {
+    let st = b.style
+    let node_key = "${key_prefix}_${b.id}"
+
+    if b.kind == .Hr {
+        let sid = v.style(ui.Style {
+            bg: .Some(rgb_ui(0x30363du32)),
+        })
+        v.rect(node_key, ui.Box { style: sid, w: .Fill, h: .Fixed { pt: 1.0 } })
+        return
+    }
+
+    if b.kind == .TextRun {
+        if b.text.len() == 0u64 { return }
+        let txt_color = if st.color.a > 0u8 { c_to_ui(st.color) } else { rgb_ui(0xe6edf3u32) }
+        let sid = v.style(ui.Style {
+            color: .Some(txt_color),
+            font: ui_font_for(st),
+        })
+        if b.href is .Some(_) {
+            let link_sid = v.style(ui.Style {
+                color: .Some(if st.color.a > 0u8 { c_to_ui(st.color) } else { rgb_ui(0x58a6ffu32) }),
+                hover_color: .Some(rgb_ui(0x79c0ffu32)),
+                font: ui_font_for(st),
+            })
+            v.row("${node_key}_lnk", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                v.text(node_key, b.text, link_sid)
+                v.on_click(Msg.ClickLink { node_id: b.node_id })
+            }
+        } else {
+            v.text(node_key, b.text, sid)
+        }
+        return
+    }
+
+    if b.kind == .Button {
+        let lbl = libweb.collect_box_text(b)
+        let bg = if st.background_color.a > 0u8 { c_to_ui(st.background_color) } else { rgb_ui(0x238636u32) }
+        let fg = if st.color.a > 0u8 { c_to_ui(st.color) } else { rgb_ui(0xffffffu32) }
+        let bw = max_border_f32(st)
+        let bc = if st.border_color.a > 0u8 { c_to_ui(st.border_color) } else { rgb_ui(0x2ea043u32) }
+        let rad = if st.border_radius > 0.0 { std.num.clamp(st.border_radius, 0.0, 24.0).to_f32() } else { 6.0 }
+        let bsid = v.style(ui.Style {
+            bg: .Some(bg),
+            hover_bg: .Some(rgb_ui(0x2ea043u32)),
+            border: if bw > 0.0 { .Some(bc) } else { .None },
+            border_w: bw,
+            radius: rad,
+            pad: ui.Insets.xy(14.0, 8.0),
+        })
+        let tsid = v.style(ui.Style {
+            color: .Some(fg),
+            font: ui.Font.sized(std.num.clamp(st.font_size, 11.0, 24.0).to_f32(), ui.FACE_SEMIBOLD),
+        })
+        v.row(node_key, ui.Box { style: bsid, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+            v.text("${node_key}_t", if lbl.len() > 0u64 { lbl } else { "Button" }, tsid)
+            v.on_click(Msg.ClickButton { node_id: b.node_id })
+        }
+        return
+    }
+
+    if b.kind == .Input {
+        let bg = if st.background_color.a > 0u8 { c_to_ui(st.background_color) } else { rgb_ui(0x0d1117u32) }
+        let sid = v.style(ui.Style {
+            bg: .Some(bg),
+            border: .Some(rgb_ui(0x30363du32)),
+            border_w: 1.0,
+            radius: 4.0,
+            pad: ui.Insets.xy(8.0, 6.0),
+        })
+        let tsid = v.style(ui.Style {
+            color: .Some(rgb_ui(0xc9d1d9u32)),
+            font: ui_font_for(st),
+        })
+        v.row(node_key, ui.Box { style: sid, w: .Fixed { pt: 220.0 }, h: .Hug, align: .Center }) { mut v =>
+            v.text("${node_key}_in", if b.text.len() > 0u64 { b.text } else { " " }, tsid)
+        }
+        return
+    }
+
+    if b.kind == .Image {
+        let sid = v.style(ui.Style {
+            bg: .Some(rgb_ui(0x21262du32)),
+            border: .Some(rgb_ui(0x30363du32)),
+            border_w: 1.0,
+            radius: 4.0,
+            pad: ui.Insets.all(8.0),
+        })
+        let tsid = v.style(ui.Style {
+            color: .Some(rgb_ui(0x8b949eu32)),
+            font: ui.Font.sized(12.0, ui.FACE_REGULAR),
+        })
+        let alt = if b.text.len() > 0u64 { "[img: ${b.text}]" } else { "[img]" }
+        v.row(node_key, ui.Box { style: sid, w: .Hug, h: .Hug }) { mut v =>
+            v.text("${node_key}_alt", alt, tsid)
+        }
+        return
+    }
+
+    let bg_opt: Option<ui.Color> = if st.background_color.a > 0u8 { .Some(c_to_ui(st.background_color)) } else { .None }
+    let bw = max_border_f32(st)
+    let bc_opt: Option<ui.Color> = if bw > 0.0 && st.border_color.a > 0u8 { .Some(c_to_ui(st.border_color)) } else { .None }
+    let rad = std.num.clamp(st.border_radius, 0.0, 32.0).to_f32()
+    let has_pad = st.padding.left > 0.0 || st.padding.top > 0.0 || st.padding.right > 0.0 || st.padding.bottom > 0.0
+    let pad = if has_pad { make_insets(st.padding) } else { ui.Insets.unset() }
+    let gap = if b.kind == .Flex {
+        std.num.clamp(st.gap, 0.0, 64.0).to_f32()
+    } else if b.tag == "body" {
+        12.0
+    } else {
+        6.0
+    }
+
+    let sid = v.style(ui.Style {
+        bg: bg_opt,
+        border: bc_opt,
+        border_w: bw,
+        radius: rad,
+        pad,
+    })
+
+    let w_sizing = if b.tag == "span" && st.background_color.a > 0u8 {
+        ui.Sizing.Hug
+    } else {
+        ui.Sizing.Fill
+    }
+
+    let justify = match st.justify_content {
+        .Center => ui.Justify.Center,
+        .FlexEnd => ui.Justify.End,
+        .SpaceBetween => ui.Justify.SpaceBetween,
+        .SpaceAround => ui.Justify.SpaceAround,
+        .FlexStart => ui.Justify.Start,
+    }
+    let align = match st.align_items {
+        .Center => ui.Align.Center,
+        .FlexEnd => ui.Align.End,
+        .Stretch | .FlexStart => ui.Align.Start,
+    }
+
+    let is_row = (b.kind == .Flex && st.flex_direction == .Row) || b.kind == .TableRow
+    let bx = ui.Box {
+        style: sid,
+        w: w_sizing,
+        h: .Hug,
+        gap,
+        align: if is_row { align } else { .Start },
+        justify: if is_row { justify } else { .Start },
+    }
+
+    if b.kind == .ListItem {
+        let dot_sid = v.style(ui.Style {
+            color: .Some(if st.color.a > 0u8 { c_to_ui(st.color) } else { rgb_ui(0xc9d1d9u32) }),
+            font: ui_font_for(st),
+        })
+        v.row(node_key, ui.Box { style: sid, w: .Fill, h: .Hug, gap: 8.0, align: .Start }) { mut v =>
+            v.text("${node_key}_bullet", "•", dot_sid)
+            v.col("${node_key}_body", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                let i = 0u64
+                while i < b.children.len() {
+                    render_layout_node(mut v, b.children[i], "${node_key}_c")
+                    i = i + 1u64
+                }
+            }
+        }
+        return
+    }
+
+    if is_row {
+        v.row(node_key, bx) { mut v =>
+            let i = 0u64
+            while i < b.children.len() {
+                render_layout_node(mut v, b.children[i], "${node_key}_c")
+                i = i + 1u64
+            }
+        }
+    } else {
+        v.col(node_key, bx) { mut v =>
+            let i = 0u64
+            while i < b.children.len() {
+                render_layout_node(mut v, b.children[i], "${node_key}_c")
+                i = i + 1u64
+            }
+        }
+    }
+}
+
+fn draw_browser(s: BrowserState, mut v: ui.View<Msg>) {
+    let tab = s.tabs[s.active]
+    let chrome_bg = v.style(ui.Style {
+        bg: .Some(rgb_ui(0x0d1117u32)),
+        border: .Some(rgb_ui(0x21262du32)),
+        border_w: 1.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let tab_bar_bg = v.style(ui.Style {
+        bg: .Some(rgb_ui(0x090d12u32)),
+        pad: ui.Insets.xy(8.0, 4.0),
+    })
+    let tab_active_sid = v.style(ui.Style {
+        bg: .Some(rgb_ui(0x1f2630u32)),
+        border: .Some(rgb_ui(0x58a6ffu32)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.xy(12.0, 5.0),
+    })
+    let tab_idle_sid = v.style(ui.Style {
+        bg: .Some(rgb_ui(0x141920u32)),
+        hover_bg: .Some(rgb_ui(0x1c222bu32)),
+        radius: 6.0,
+        pad: ui.Insets.xy(12.0, 5.0),
+    })
+    let nav_btn_sid = v.style(ui.Style {
+        bg: .Some(rgb_ui(0x161b22u32)),
+        hover_bg: .Some(rgb_ui(0x262c36u32)),
+        border: .Some(rgb_ui(0x30363du32)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let go_btn_sid = v.style(ui.Style {
+        bg: .Some(rgb_ui(0x238636u32)),
+        hover_bg: .Some(rgb_ui(0x2ea043u32)),
+        radius: 6.0,
+        pad: ui.Insets.xy(14.0, 6.0),
+    })
+    let url_sid = v.style(ui.Style {
+        bg: .Some(rgb_ui(0x161b22u32)),
+        border: .Some(rgb_ui(0x30363du32)),
+        border_w: 1.0,
+        radius: 6.0,
+        color: .Some(rgb_ui(0xe6edf3u32)),
+        font: ui.Font.sized(13.0, ui.FACE_MONO),
+        pad: ui.Insets.xy(10.0, 6.0),
+    })
+    let status_sid = v.style(ui.Style {
+        bg: .Some(rgb_ui(0x0d1117u32)),
+        border: .Some(rgb_ui(0x21262du32)),
+        border_w: 1.0,
+        pad: ui.Insets.xy(12.0, 5.0),
+    })
+    let txt_white = v.style(ui.Style {
+        color: .Some(rgb_ui(0xe6edf3u32)),
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+    })
+    let txt_muted = v.style(ui.Style {
+        color: .Some(rgb_ui(0x8b949eu32)),
+        font: ui.Font.sized(12.0, ui.FACE_MONO),
+    })
+    let txt_brand = v.style(ui.Style {
+        color: .Some(rgb_ui(0xff7b72u32)),
+        font: ui.Font.sized(13.0, ui.FACE_BOLD),
+    })
+    let page_bg_ui = ui.Color.from_rgb(
+        (tab.page.bg_color.r.to_u32() << 16) | (tab.page.bg_color.g.to_u32() << 8) | tab.page.bg_color.b.to_u32(),
+        1.0,
+    )
+    let viewport_sid = v.style(ui.Style {
+        bg: .Some(page_bg_ui),
+        pad: ui.Insets.all(0.0),
+    })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        // Tab strip
+        v.row("tabs", ui.Box { style: tab_bar_bg, w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("brand", "BLOODBIRD", txt_brand)
+            let i = 0u64
+            while i < s.tabs.len() {
+                let t = s.tabs[i]
+                let is_act = i == s.active
+                let tsid = if is_act { tab_active_sid } else { tab_idle_sid }
+                let label = if t.page.title.len() > 28u64 { t.page.url.clone() } else { t.page.title.clone() }
+                v.row("tab_${i}", ui.Box { style: tsid, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                    v.text("tab_lbl_${i}", label, if is_act { txt_white } else { txt_muted })
+                    v.on_click(Msg.SelectTab { idx: i })
+                }
+                i = i + 1u64
+            }
+            v.row("new_tab", ui.Box { style: nav_btn_sid, w: .Hug, h: .Hug, align: .Center }) { mut v =>
+                v.text("new_tab_t", "+", txt_white)
+                v.on_click(Msg.NewTab)
+            }
+        }
+
+        // Address bar / nav controls
+        v.row("nav", ui.Box { style: chrome_bg, w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.row("btn_back", ui.Box { style: nav_btn_sid, w: .Hug, h: .Hug }) { mut v =>
+                v.text("back_t", "<", txt_white)
+                v.on_click(Msg.Back)
+            }
+            v.row("btn_fwd", ui.Box { style: nav_btn_sid, w: .Hug, h: .Hug }) { mut v =>
+                v.text("fwd_t", ">", txt_white)
+                v.on_click(Msg.Forward)
+            }
+            v.row("btn_reload", ui.Box { style: nav_btn_sid, w: .Hug, h: .Hug }) { mut v =>
+                v.text("reload_t", "R", txt_white)
+                v.on_click(Msg.Reload)
+            }
+            v.field(
+                "url_bar",
+                "URL",
+                s.url_input,
+                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 32.0 }, style: url_sid },
+                |move next| Msg.SetUrl(move next),
+            )
+            v.row("btn_go", ui.Box { style: go_btn_sid, w: .Hug, h: .Hug }) { mut v =>
+                v.text("go_t", "Go", txt_white)
+                v.on_click(Msg.Go)
+            }
+        }
+
+        // Scrollable rendered web viewport
+        v.scroll("viewport", ui.Box { style: viewport_sid, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            render_layout_node(mut v, tab.page.layout, "n")
+        }
+
+        // Status bar
+        v.row("status", ui.Box { style: status_sid, w: .Fill, h: .Hug, gap: 16.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            let st_txt = "HTTP ${tab.page.status}  |  DOM: ${tab.page.dom_node_count}  |  Boxes: ${tab.page.layout_box_count}  |  JS log: ${tab.page.console_log.len()}"
+            v.text("status_left", st_txt, txt_muted)
+            v.text("status_right", tab.page.url, txt_muted)
+        }
+    }
+}
+
+fn navigate_active(mut s: BrowserState, target: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let page = libweb.Page.load_url(target, s.vw, s.vh)
+    let loaded_url = page.url.clone()
+    let idx = s.active
+    let cut = s.tabs[idx].hist_idx + 1u64
+    let new_hist: Vec<str> = []
+    let i = 0u64
+    while i < s.tabs[idx].history.len() && i < cut {
+        new_hist.push(s.tabs[idx].history[i].clone())
+        i = i + 1u64
+    }
+    new_hist.push(loaded_url.clone())
+    let new_idx = new_hist.len() - 1u64
+    s.tabs[idx].page = move page
+    s.tabs[idx].history = move new_hist
+    s.tabs[idx].hist_idx = new_idx
+    s.url_input = move loaded_url
+}
+
+fn parse_window_size(spec: str) -> (f64, f64) {
+    let parts = spec.split("x")
+    if parts.len() == 2u64 {
+        let w = try { std.num.parse_u64(parts[0])?.to_f64() } catch { std.Malformed { .. } => 1280.0, std.Overflow { .. } => 1280.0 }
+        let h = try { std.num.parse_u64(parts[1])?.to_f64() } catch { std.Malformed { .. } => 800.0, std.Overflow { .. } => 800.0 }
+        if w > 0.0 && h > 0.0 {
+            return (w, h)
+        }
+    }
+    (1280.0, 800.0)
+}
+
+fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let line = "$s\n"
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("stdout write failed"),
+    }
+}
+
+priv fn run_headless(
+    target_url: str,
+    vw: f64,
+    vh: f64,
+    dump_dom: bool,
+    dump_layout: bool,
+    dump_text: bool,
+    eval_js: Option<str>,
+    screenshot: Option<str>,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Stdio } {
+    if eval_js is .Some(expr) {
+        let vm = libjs.Vm.new()
+        let val = vm.eval(expr)
+        for ln in vm.console_log {
+            write_stdout_line(ln)
+        }
+        if vm.last_error is .Some(err) {
+            std.sys.Stdio.eprintln("js error: $err")
+            return 1u8
+        }
+        let s = libjs.value_to_string(vm, val)
+        write_stdout_line(s)
+        return 0u8
+    }
+
+    let page = libweb.Page.load_url(target_url, vw, vh)
+    if dump_dom {
+        write_stdout_line(page.dump_dom())
+    }
+    if dump_layout {
+        write_stdout_line(page.dump_layout())
+    }
+    if dump_text {
+        write_stdout_line(page.dump_text())
+    }
+    if screenshot is .Some(path) {
+        let ok = try {
+            page.render_png(path)?
+            true
+        } catch {
+            libgfx.GfxError { message } => {
+                std.sys.Stdio.eprintln("screenshot error: $message")
+                false
+            },
+        }
+        if !ok { return 1u8 }
+    }
+    if !dump_dom && !dump_layout && !dump_text && screenshot is .None {
+        write_stdout_line("Bloodbird loaded: ${page.url} (status=${page.status}, title=\"${page.title}\", dom=${page.dom_node_count}, boxes=${page.layout_box_count}, js_log=${page.console_log.len()})")
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let headless = false
+        let dump_dom = false
+        let dump_layout = false
+        let dump_text = false
+        let eval_js: Option<str> = .None
+        let screenshot: Option<str> = .None
+        let vw = 1280.0f64
+        let vh = 800.0f64
+        let target_url = "about:bloodbird"
+
+        let i = 0u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--headless" {
+                headless = true
+            } else if a == "--dump-dom" {
+                dump_dom = true
+                headless = true
+            } else if a == "--dump-layout" {
+                dump_layout = true
+                headless = true
+            } else if a == "--dump-text" {
+                dump_text = true
+                headless = true
+            } else if a == "--eval-js" && i + 1u64 < args.len() {
+                i = i + 1u64
+                eval_js = .Some(args[i].clone())
+                headless = true
+            } else if a == "--screenshot" && i + 1u64 < args.len() {
+                i = i + 1u64
+                screenshot = .Some(args[i].clone())
+                headless = true
+            } else if a == "--window-size" && i + 1u64 < args.len() {
+                i = i + 1u64
+                let (w2, h2) = parse_window_size(args[i])
+                vw = w2
+                vh = h2
+            } else if !a.starts_with("--") {
+                target_url = a.clone()
+            }
+            i = i + 1u64
+        }
+
+        if headless {
+            return run_headless(target_url, vw, vh, dump_dom, dump_layout, dump_text, eval_js, screenshot)
+        }
+
+        let initial_page = libweb.Page.load_url(target_url, vw, vh)
+        let init_url = initial_page.url.clone()
+        let first_tab = Tab {
+            page: move initial_page,
+            history: [init_url.clone()],
+            hist_idx: 0u64,
+        }
+        let state = BrowserState {
+            tabs: [move first_tab],
+            active: 0u64,
+            url_input: move init_url,
+            vw,
+            vh,
+        }
+
+        provide { ui.WindowHost } {
+            ui.app.run(
+                "Bloodbird",
+                vw.to_f32(),
+                vh.to_f32(),
+                move state,
+                |s, mut v| draw_browser(s, mut v),
+                |mut s, move msg, mut _cmds| {
+                    match move msg {
+                        .SetUrl(next) => { s.url_input = move next },
+                        .Go => {
+                            let target = s.url_input.clone()
+                            navigate_active(mut s, target)
+                        },
+                        .Reload => {
+                            let target = s.tabs[s.active].page.url.clone()
+                            let page = libweb.Page.load_url(target, s.vw, s.vh)
+                            s.tabs[s.active].page = move page
+                        },
+                        .Back => {
+                            let idx = s.active
+                            if s.tabs[idx].hist_idx > 0u64 {
+                                let ni = s.tabs[idx].hist_idx - 1u64
+                            let target = s.tabs[s.active].history[ni]
+                            let page = libweb.Page.load_url(target, s.vw, s.vh)
+                            s.tabs[s.active].hist_idx = ni
+                            s.tabs[s.active].page = move page
+                            s.url_input = target.clone()
+                            }
+                        },
+                        .Forward => {
+                            let idx = s.active
+                            if s.tabs[idx].hist_idx + 1u64 < s.tabs[idx].history.len() {
+                                let ni = s.tabs[idx].hist_idx + 1u64
+                            let target = s.tabs[s.active].history[ni]
+                            let page = libweb.Page.load_url(target, s.vw, s.vh)
+                            s.tabs[s.active].hist_idx = ni
+                            s.tabs[s.active].page = move page
+                            s.url_input = target.clone()
+                            }
+                        },
+                        .NewTab => {
+                            let page = libweb.Page.load_url("about:bloodbird", s.vw, s.vh)
+                            let u = page.url.clone()
+                            s.tabs.push(Tab { page: move page, history: [u.clone()], hist_idx: 0u64 })
+                            s.active = s.tabs.len() - 1u64
+                            s.url_input = move u
+                        },
+                        .SelectTab { idx } => {
+                            if idx < s.tabs.len() {
+                                s.active = idx
+                                s.url_input = s.tabs[idx].page.url.clone()
+                            }
+                        },
+                        .ClickLink { node_id } => {
+                            let href_opt = link_href_for_node(s.tabs[s.active].page, node_id)
+                            if href_opt is .Some(raw_href) {
+                                let target = s.tabs[s.active].page.resolve_href(raw_href)
+                                navigate_active(mut s, target)
+                            }
+                        },
+                        .ClickButton { node_id } => {
+                            s.tabs[s.active].page.click_node(node_id)
+                        },
+                    }
+                },
+            )
+        }
+    }
+}

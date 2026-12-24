@@ -1,0 +1,678 @@
+namespace libjs;
+
+// Public JavaScript runtime value types, DOM bridge snapshot types, and
+// conversion / UTF-8-safe string utilities.
+
+pub enum JsValue {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(f64),
+    Str(str),
+    Object(u64),
+    Array(u64),
+    Function(u64),
+    NativeFn(u32),
+    DomElement(u64),
+    DomDocument,
+}
+
+pub enum DomOp {
+    SetTitle(str),
+    SetText { node: u64, text: str },
+    SetAttr { node: u64, name: str, value: str },
+    SetStyle { node: u64, prop: str, value: str },
+    CreateElement { temp_id: u64, tag: str },
+    AppendChild { parent: u64, child: u64 },
+}
+
+pub struct DomNodeSnapshot {
+    pub id: u64,
+    pub tag: str,
+    pub html_id: str,
+    pub classes: str,
+    pub text: str,
+    pub attrs: Map<str, str>,
+    pub parent: Option<u64>,
+    pub children: Vec<u64>,
+}
+
+pub fn DomNodeSnapshot.empty(id: u64, tag: str) -> DomNodeSnapshot {
+    DomNodeSnapshot {
+        id: id,
+        tag: tag.clone(),
+        html_id: "",
+        classes: "",
+        text: "",
+        attrs: Map.new(),
+        parent: .None,
+        children: Vec.new(),
+    }
+}
+
+pub fn is_nullish(v: JsValue) -> bool {
+    match v {
+        .Undefined => true,
+        .Null => true,
+        _ => false,
+    }
+}
+
+pub fn is_truthy(v: JsValue) -> bool {
+    value_to_bool(v)
+}
+
+pub fn value_to_bool(v: JsValue) -> bool {
+    match v {
+        .Undefined => false,
+        .Null => false,
+        .Bool(b) => b,
+        .Number(n) => !std.f64.is_nan(n) && n != 0.0f64,
+        .Str(s) => s.len() > 0u64,
+        .Object(_) => true,
+        .Array(_) => true,
+        .Function(_) => true,
+        .NativeFn(_) => true,
+        .DomElement(_) => true,
+        .DomDocument => true,
+    }
+}
+
+pub fn value_typeof(v: JsValue) -> str {
+    match v {
+        .Undefined => "undefined",
+        .Null => "object",
+        .Bool(_) => "boolean",
+        .Number(_) => "number",
+        .Str(_) => "string",
+        .Object(_) => "object",
+        .Array(_) => "object",
+        .Function(_) => "function",
+        .NativeFn(_) => "function",
+        .DomElement(_) => "object",
+        .DomDocument => "object",
+    }
+}
+
+pub fn number_to_str(n: f64) -> str {
+    if std.f64.is_nan(n) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(n) {
+        if n < 0.0f64 {
+            return "-Infinity"
+        }
+        return "Infinity"
+    }
+    if n == 0.0f64 {
+        return "0"
+    }
+    let abs_n = std.f64.abs(n)
+    if abs_n < 9007199254740992.0f64 && std.f64.trunc(n) == n {
+        let i = n.to_i64()
+        let out = ""
+        std.text.push_i64(mut out, i)
+        return out
+    }
+    let out = ""
+    std.text.push_f64_shortest(mut out, n)
+    out
+}
+
+pub fn value_to_number(v: JsValue) -> f64 {
+    match v {
+        .Undefined => std.f64.NAN,
+        .Null => 0.0f64,
+        .Bool(b) => if b { 1.0f64 } else { 0.0f64 },
+        .Number(n) => n,
+        .Str(s) => str_to_js_number(s),
+        .Object(_) => std.f64.NAN,
+        .Array(_) => std.f64.NAN,
+        .Function(_) => std.f64.NAN,
+        .NativeFn(_) => std.f64.NAN,
+        .DomElement(_) => std.f64.NAN,
+        .DomDocument => std.f64.NAN,
+    }
+}
+
+pub fn str_to_js_number(raw: str) -> f64 {
+    let s = std.text.trim(raw)
+    if s.len() == 0u64 {
+        return 0.0f64
+    }
+    if s == "Infinity" || s == "+Infinity" {
+        return std.f64.INFINITY
+    }
+    if s == "-Infinity" {
+        return std.f64.NEG_INFINITY
+    }
+    if s == "NaN" {
+        return std.f64.NAN
+    }
+    if s.len() >= 2u64 && s.byte(0u64) == 48u8 {
+        let p = s.byte(1u64)
+        if p == 120u8 || p == 88u8 {
+            return parse_radix_u64_to_f64(s, 2u64, 16u64)
+        }
+        if p == 98u8 || p == 66u8 {
+            return parse_radix_u64_to_f64(s, 2u64, 2u64)
+        }
+        if p == 111u8 || p == 79u8 {
+            return parse_radix_u64_to_f64(s, 2u64, 8u64)
+        }
+    }
+    try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => std.f64.NAN,
+    }
+}
+
+pub fn hex_digit_val(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8).to_i64()
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 97u8 + 10u8).to_i64()
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return (b - 65u8 + 10u8).to_i64()
+    }
+    -1i64
+}
+
+pub fn digit_val_radix(b: u8, radix: u64) -> i64 {
+    let v = -1i64
+    if b >= 48u8 && b <= 57u8 {
+        v = (b - 48u8).to_i64()
+    } else if b >= 97u8 && b <= 122u8 {
+        v = (b - 97u8 + 10u8).to_i64()
+    } else if b >= 65u8 && b <= 90u8 {
+        v = (b - 65u8 + 10u8).to_i64()
+    }
+    if v >= 0i64 && v < radix.to_i64() {
+        return v
+    }
+    -1i64
+}
+
+pub fn parse_radix_u64_to_f64(s: str, start: u64, radix: u64) -> f64 {
+    if start >= s.len() {
+        return std.f64.NAN
+    }
+    let acc = 0.0f64
+    let r = radix.to_f64()
+    let i = start
+    while i < s.len() {
+        let d = digit_val_radix(s.byte(i), radix)
+        if d < 0i64 {
+            return std.f64.NAN
+        }
+        acc = acc * r + d.to_f64()
+        i = i + 1u64
+    }
+    acc
+}
+
+pub fn js_parse_int(raw: str, radix_opt: Option<i64>) -> f64 {
+    let s = std.text.trim_start(raw)
+    if s.len() == 0u64 {
+        return std.f64.NAN
+    }
+    let i = 0u64
+    let neg = false
+    let first = s.byte(0u64)
+    if first == 45u8 {
+        neg = true
+        i = 1u64
+    } else if first == 43u8 {
+        i = 1u64
+    }
+    let radix = 0i64
+    if radix_opt is .Some(r) {
+        radix = r
+    }
+    if radix == 0i64 {
+        if i + 1u64 < s.len() && s.byte(i) == 48u8 && (s.byte(i + 1u64) == 120u8 || s.byte(i + 1u64) == 88u8) {
+            radix = 16i64
+            i = i + 2u64
+        } else {
+            radix = 10i64
+        }
+    } else if radix == 16i64 {
+        if i + 1u64 < s.len() && s.byte(i) == 48u8 && (s.byte(i + 1u64) == 120u8 || s.byte(i + 1u64) == 88u8) {
+            i = i + 2u64
+        }
+    }
+    if radix < 2i64 || radix > 36i64 {
+        return std.f64.NAN
+    }
+    let r_u = std.num.max(radix, 0i64).to_u64()
+    let acc = 0.0f64
+    let got_digit = false
+    let rf = r_u.to_f64()
+    while i < s.len() {
+        let d = digit_val_radix(s.byte(i), r_u)
+        if d < 0i64 {
+            break
+        }
+        got_digit = true
+        acc = acc * rf + d.to_f64()
+        i = i + 1u64
+    }
+    if !got_digit {
+        return std.f64.NAN
+    }
+    if neg { -acc } else { acc }
+}
+
+pub fn js_parse_float(raw: str) -> f64 {
+    let s = std.text.trim_start(raw)
+    if s.len() == 0u64 {
+        return std.f64.NAN
+    }
+    if std.text.starts_with(s, "Infinity") || std.text.starts_with(s, "+Infinity") {
+        return std.f64.INFINITY
+    }
+    if std.text.starts_with(s, "-Infinity") {
+        return std.f64.NEG_INFINITY
+    }
+    let i = 0u64
+    if s.byte(i) == 43u8 || s.byte(i) == 45u8 {
+        i = i + 1u64
+    }
+    let has_digit = false
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) {
+        has_digit = true
+        i = i + 1u64
+    }
+    if i < s.len() && s.byte(i) == 46u8 {
+        i = i + 1u64
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) {
+            has_digit = true
+            i = i + 1u64
+        }
+    }
+    if !has_digit {
+        return std.f64.NAN
+    }
+    if i < s.len() && (s.byte(i) == 101u8 || s.byte(i) == 69u8) {
+        let save = i
+        i = i + 1u64
+        if i < s.len() && (s.byte(i) == 43u8 || s.byte(i) == 45u8) {
+            i = i + 1u64
+        }
+        let exp_digit = false
+        while i < s.len() && std.text.is_ascii_digit(s.byte(i)) {
+            exp_digit = true
+            i = i + 1u64
+        }
+        if !exp_digit {
+            i = save
+        }
+    }
+    let prefix = bytes_slice_to_str(s, 0u64, i)
+    try {
+        std.num.parse_f64(prefix)?
+    } catch {
+        std.Malformed { .. } => std.f64.NAN,
+    }
+}
+
+pub fn bytes_slice_to_str(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let a = if start > n { n } else { start }
+    let b = if end > n { n } else { end }
+    if a >= b {
+        return ""
+    }
+    let buf = std.bytes.Bytes.with_capacity(b - a)
+    let i = a
+    while i < b {
+        buf.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+pub fn str_char_count(s: str) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b < 128u8 || b >= 192u8 {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    count
+}
+
+pub fn str_byte_offset_of_char(s: str, target_char: u64) -> u64 {
+    let n = s.len()
+    let i = 0u64
+    let c = 0u64
+    while i < n {
+        if c == target_char {
+            return i
+        }
+        let b = s.byte(i)
+        if b < 128u8 {
+            i = i + 1u64
+        } else if b < 224u8 {
+            i = i + 2u64
+        } else if b < 240u8 {
+            i = i + 3u64
+        } else {
+            i = i + 4u64
+        }
+        c = c + 1u64
+    }
+    n
+}
+
+pub fn str_slice_chars(s: str, start: u64, end: u64) -> str {
+    if start >= end {
+        return ""
+    }
+    let b0 = str_byte_offset_of_char(s, start)
+    let b1 = str_byte_offset_of_char(s, end)
+    bytes_slice_to_str(s, b0, b1)
+}
+
+pub fn str_char_at(s: str, idx: i64) -> str {
+    if idx < 0i64 {
+        return ""
+    }
+    let u = idx.to_u64()
+    let b0 = str_byte_offset_of_char(s, u)
+    if b0 >= s.len() {
+        return ""
+    }
+    let b1 = str_byte_offset_of_char(s, u + 1u64)
+    bytes_slice_to_str(s, b0, b1)
+}
+
+pub fn str_char_code_at(s: str, idx: i64) -> f64 {
+    if idx < 0i64 {
+        return std.f64.NAN
+    }
+    let u = idx.to_u64()
+    let b0 = str_byte_offset_of_char(s, u)
+    if b0 >= s.len() {
+        return std.f64.NAN
+    }
+    let dec = std.text.decode_char_bounded(s, b0, s.len())
+    dec.c.to_f64()
+}
+
+pub fn str_replace_first(s: str, needle: str, repl: str) -> str {
+    if needle.len() == 0u64 {
+        let out = repl.clone()
+        out.push(s)
+        return out
+    }
+    let found: Option<u64> = try {
+        let idx = std.text.find(s, needle)?
+        Option.Some(idx)
+    } catch {
+        NotFound { .. } => Option.None,
+    }
+    if found is .Some(pos) {
+        let out = bytes_slice_to_str(s, 0u64, pos)
+        out.push(repl)
+        out.push(bytes_slice_to_str(s, pos + needle.len(), s.len()))
+        return out
+    }
+    s.clone()
+}
+
+pub fn str_replace_all(s: str, needle: str, repl: str) -> str {
+    if needle.len() == 0u64 {
+        let out = ""
+        let count = str_char_count(s)
+        let i = 0u64
+        while i < count {
+            out.push(repl)
+            out.push(str_char_at(s, i.to_i64()))
+            i = i + 1u64
+        }
+        out.push(repl)
+        return out
+    }
+    std.text.replace(s, needle, repl)
+}
+
+pub fn str_byte_idx_to_char_idx(s: str, byte_idx: u64) -> u64 {
+    let lim = if byte_idx > s.len() { s.len() } else { byte_idx }
+    let c = 0u64
+    let i = 0u64
+    while i < lim {
+        let b = s.byte(i)
+        if b < 128u8 || b >= 192u8 {
+            c = c + 1u64
+        }
+        i = i + 1u64
+    }
+    c
+}
+
+pub fn str_pad_start(s: str, target_len: i64, pad_str: str) -> str {
+    let cur = str_char_count(s).to_i64()
+    if target_len <= cur || pad_str.len() == 0u64 {
+        return s.clone()
+    }
+    let needed = (target_len - cur).to_u64()
+    let pad_chars = str_char_count(pad_str)
+    let out = ""
+    let filled = 0u64
+    while filled < needed {
+        let remain = needed - filled
+        if remain >= pad_chars {
+            out.push(pad_str)
+            filled = filled + pad_chars
+        } else {
+            out.push(str_slice_chars(pad_str, 0u64, remain))
+            filled = needed
+        }
+    }
+    out.push(s)
+    out
+}
+
+pub fn str_pad_end(s: str, target_len: i64, pad_str: str) -> str {
+    let cur = str_char_count(s).to_i64()
+    if target_len <= cur || pad_str.len() == 0u64 {
+        return s.clone()
+    }
+    let needed = (target_len - cur).to_u64()
+    let pad_chars = str_char_count(pad_str)
+    let out = s.clone()
+    let filled = 0u64
+    while filled < needed {
+        let remain = needed - filled
+        if remain >= pad_chars {
+            out.push(pad_str)
+            filled = filled + pad_chars
+        } else {
+            out.push(str_slice_chars(pad_str, 0u64, remain))
+            filled = needed
+        }
+    }
+    out
+}
+
+pub fn str_split_chars(s: str) -> Vec<str> {
+    let out = Vec.new()
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let next = i + 1u64
+        let b = s.byte(i)
+        if b < 128u8 {
+            next = i + 1u64
+        } else if b < 224u8 {
+            next = i + 2u64
+        } else if b < 240u8 {
+            next = i + 3u64
+        } else {
+            next = i + 4u64
+        }
+        out.push(bytes_slice_to_str(s, i, next))
+        i = next
+    }
+    out
+}
+
+pub fn js_strict_eq(a: JsValue, b: JsValue) -> bool {
+    match (a, b) {
+        (.Undefined, .Undefined) => true,
+        (.Null, .Null) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Number(x), .Number(y)) => {
+            if std.f64.is_nan(x) || std.f64.is_nan(y) {
+                false
+            } else {
+                x == y
+            }
+        },
+        (.Str(x), .Str(y)) => x == y,
+        (.Object(x), .Object(y)) => x == y,
+        (.Array(x), .Array(y)) => x == y,
+        (.Function(x), .Function(y)) => x == y,
+        (.NativeFn(x), .NativeFn(y)) => x == y,
+        (.DomElement(x), .DomElement(y)) => x == y,
+        (.DomDocument, .DomDocument) => true,
+        _ => false,
+    }
+}
+
+pub fn js_loose_eq(a: JsValue, b: JsValue) -> bool {
+    if is_nullish(a) && is_nullish(b) {
+        return true
+    }
+    match (a, b) {
+        (.Bool(x), _) => js_loose_eq(.Number(if x { 1.0f64 } else { 0.0f64 }), b),
+        (_, .Bool(y)) => js_loose_eq(a, .Number(if y { 1.0f64 } else { 0.0f64 })),
+        (.Number(x), .Str(y)) => {
+            let yn = str_to_js_number(y)
+            if std.f64.is_nan(x) || std.f64.is_nan(yn) { false } else { x == yn }
+        },
+        (.Str(x), .Number(y)) => {
+            let xn = str_to_js_number(x)
+            if std.f64.is_nan(xn) || std.f64.is_nan(y) { false } else { xn == y }
+        },
+        _ => js_strict_eq(a, b),
+    }
+}
+
+pub fn value_to_string(vm: Vm, v: JsValue) -> str {
+    match v {
+        .Undefined => "undefined",
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Number(n) => number_to_str(n),
+        .Str(s) => s.clone(),
+        .Object(_) => "[object Object]",
+        .Array(aid) => {
+            if aid >= vm.arrays.len() {
+                return ""
+            }
+            let out = ""
+            let arr = vm.arrays[aid].clone()
+            let i = 0u64
+            while i < arr.len() {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                let item = arr[i].clone()
+                if !is_nullish(item) {
+                    out.push(value_to_string(vm, item))
+                }
+                i = i + 1u64
+            }
+            out
+        },
+        .Function(fid) => {
+            if fid < vm.funcs.len() {
+                let nm = vm.funcs[fid].name.clone()
+                if nm.len() > 0u64 {
+                    return "function ${nm}() { [code] }"
+                }
+            }
+            "function () { [code] }"
+        },
+        .NativeFn(_) => "function () { [native code] }",
+        .DomElement(nid) => {
+            let idx_opt = find_dom_node_index(vm, nid)
+            if idx_opt is .Some(idx) {
+                let tag = vm.dom_nodes[idx].tag.clone()
+                let utag = std.text.ascii_upper_str(tag)
+                return "[object HTML${utag}Element]"
+            }
+            "[object HTMLElement]"
+        },
+        .DomDocument => "[object Document]",
+    }
+}
+
+pub fn value_to_i64_clamp(v: JsValue) -> i64 {
+    let n = value_to_number(v)
+    if std.f64.is_nan(n) {
+        return 0i64
+    }
+    if std.f64.is_infinite(n) {
+        if n > 0.0f64 { return 9007199254740991i64 }
+        return -9007199254740991i64
+    }
+    std.f64.trunc(n).to_i64()
+}
+
+pub fn escape_json_str(s: str) -> str {
+    let out = "\""
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else if b == 8u8 {
+            out.push("\\b")
+        } else if b == 12u8 {
+            out.push("\\f")
+        } else if b < 32u8 {
+            out.push("\\u00")
+            out.push(hex_nibble(b >> 4u8))
+            out.push(hex_nibble(b & 15u8))
+        } else if b < 128u8 {
+            std.text.push_byte(mut out, b)
+        } else {
+            let dec = std.text.decode_char_bounded(s, i, n)
+            std.text.push_scalar(mut out, dec.c)
+            let step = if dec.len > 0u64 { dec.len } else { 1u64 }
+            i = i + step
+            continue
+        }
+        i = i + 1u64
+    }
+    out.push("\"")
+    out
+}
+
+pub fn hex_nibble(v: u8) -> str {
+    let d = v & 15u8
+    if d < 10u8 {
+        std.text.from_scalar((48u8 + d).to_u32())
+    } else {
+        std.text.from_scalar((97u8 + d - 10u8).to_u32())
+    }
+}

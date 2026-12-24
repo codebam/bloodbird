@@ -1,0 +1,61 @@
+namespace libcss;
+
+// Default user-agent stylesheet modeled on Ladybird Libraries/LibWeb/CSS/Default.css.
+
+pub fn default_ua_stylesheet() -> Stylesheet {
+    let css = "
+html, body { display: block; }
+html { font-family: serif; font-size: 16px; color: #000000; }
+body { margin: 8px; }
+
+head, title, meta, link, style, script, noscript, template, base, param, area, source, track { display: none; }
+
+div, p, section, article, header, footer, main, nav, aside, figure, figcaption, form, fieldset, legend, address, center, dialog, search, hr, hgroup, dl, dd, dt, dir, menu, ul, ol, pre, listing, plaintext, xmp, blockquote { display: block; }
+
+h1, h2, h3, h4, h5, h6 { display: block; font-weight: bold; }
+h1 { font-size: 2em; margin-top: 0.67em; margin-bottom: 0.67em; }
+h2 { font-size: 1.5em; margin-top: 0.83em; margin-bottom: 0.83em; }
+h3 { font-size: 1.17em; margin-top: 1em; margin-bottom: 1em; }
+h4 { font-size: 1em; margin-top: 1.33em; margin-bottom: 1.33em; }
+h5 { font-size: 0.83em; margin-top: 1.67em; margin-bottom: 1.67em; }
+h6 { font-size: 0.67em; margin-top: 2.33em; margin-bottom: 2.33em; }
+
+p, blockquote, figure, pre, listing, plaintext, xmp { margin-top: 1em; margin-bottom: 1em; }
+blockquote, figure { margin-left: 40px; margin-right: 40px; }
+
+ul, ol, dir, menu { margin-top: 1em; margin-bottom: 1em; padding-left: 40px; }
+ul { list-style-type: disc; }
+ol { list-style-type: decimal; }
+li { display: list-item; }
+dd { margin-left: 40px; }
+
+pre, listing, plaintext, xmp { font-family: monospace; white-space: pre; }
+code, kbd, samp, tt { font-family: monospace; }
+
+hr { border-top: 1px solid #808080; margin-top: 0.5em; margin-bottom: 0.5em; }
+
+a { color: #0000ee; text-decoration: underline; }
+span, br { display: inline; }
+b, strong { font-weight: bold; }
+i, em, cite, dfn, var, address { font-style: italic; }
+u, ins { text-decoration: underline; }
+s, del, strike { text-decoration: line-through; }
+small { font-size: 0.8333em; }
+big { font-size: 1.2em; }
+center { text-align: center; }
+
+img { display: inline-block; }
+
+button, input, select, textarea { display: inline-block; font-family: sans-serif; font-size: 13.3333px; }
+button { background-color: #efefef; color: #000000; border: 2px solid #767676; padding: 1px 7px; text-align: center; }
+input { background-color: #ffffff; color: #000000; border: 2px solid #767676; padding: 1px 3px; }
+textarea { background-color: #ffffff; color: #000000; border: 1px solid #767676; padding: 2px; font-family: monospace; }
+
+table { display: table; }
+thead, tbody, tfoot { display: block; }
+tr { display: table-row; }
+td, th { display: table-cell; padding: 1px; }
+th { font-weight: bold; text-align: center; }
+"
+    parse_stylesheet(css)
+}

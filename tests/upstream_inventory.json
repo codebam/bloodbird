@@ -1,0 +1,341 @@
+{
+  "rev": "f21f436b6a953110deb17e322426bbfcdf0adbcb",
+  "Libraries": {
+    "LibAllocator": {
+      "files": 28,
+      "lines": 7571,
+      "bytes": 267848
+    },
+    "LibAudio": {
+      "files": 50,
+      "lines": 8182,
+      "bytes": 310157
+    },
+    "LibCamera": {
+      "files": 11,
+      "lines": 636,
+      "bytes": 18124
+    },
+    "LibCompositing": {
+      "files": 130,
+      "lines": 57878,
+      "bytes": 2388471
+    },
+    "LibCompress": {
+      "files": 4,
+      "lines": 492,
+      "bytes": 17099
+    },
+    "LibCore": {
+      "files": 161,
+      "lines": 22519,
+      "bytes": 744735
+    },
+    "LibCrypto": {
+      "files": 17,
+      "lines": 5892,
+      "bytes": 218538
+    },
+    "LibDNS": {
+      "files": 24,
+      "lines": 13952,
+      "bytes": 530490
+    },
+    "LibDatabase": {
+      "files": 4,
+      "lines": 1192,
+      "bytes": 47103
+    },
+    "LibDevTools": {
+      "files": 91,
+      "lines": 12423,
+      "bytes": 430277
+    },
+    "LibDiff": {
+      "files": 6,
+      "lines": 349,
+      "bytes": 10391
+    },
+    "LibFetch": {
+      "files": 136,
+      "lines": 23157,
+      "bytes": 990839
+    },
+    "LibFileSystem": {
+      "files": 2,
+      "lines": 695,
+      "bytes": 24607
+    },
+    "LibGC": {
+      "files": 83,
+      "lines": 20228,
+      "bytes": 786847
+    },
+    "LibGamepad": {
+      "files": 2,
+      "lines": 576,
+      "bytes": 21104
+    },
+    "LibGfx": {
+      "files": 184,
+      "lines": 39464,
+      "bytes": 1450528
+    },
+    "LibHTTP": {
+      "files": 57,
+      "lines": 15657,
+      "bytes": 576089
+    },
+    "LibIPC": {
+      "files": 89,
+      "lines": 22473,
+      "bytes": 823259
+    },
+    "LibImageDecoderClient": {
+      "files": 2,
+      "lines": 231,
+      "bytes": 8565
+    },
+    "LibImageDecoders": {
+      "files": 7,
+      "lines": 2142,
+      "bytes": 76880
+    },
+    "LibJS": {
+      "files": 729,
+      "lines": 420692,
+      "bytes": 16695313
+    },
+    "LibMain": {
+      "files": 2,
+      "lines": 96,
+      "bytes": 2501
+    },
+    "LibMedia": {
+      "files": 207,
+      "lines": 60549,
+      "bytes": 2242521
+    },
+    "LibMediaClient": {
+      "files": 29,
+      "lines": 6520,
+      "bytes": 239486
+    },
+    "LibMediaCodecs": {
+      "files": 153,
+      "lines": 26590,
+      "bytes": 1044683
+    },
+    "LibPlatformFeatures": {
+      "files": 7,
+      "lines": 929,
+      "bytes": 33873
+    },
+    "LibRegex": {
+      "files": 20,
+      "lines": 11186,
+      "bytes": 425107
+    },
+    "LibRequests": {
+      "files": 23,
+      "lines": 2530,
+      "bytes": 102386
+    },
+    "LibSandbox": {
+      "files": 21,
+      "lines": 8138,
+      "bytes": 312583
+    },
+    "LibScreenCapture": {
+      "files": 15,
+      "lines": 1743,
+      "bytes": 61807
+    },
+    "LibSyntax": {
+      "files": 9,
+      "lines": 477,
+      "bytes": 13355
+    },
+    "LibTest": {
+      "files": 26,
+      "lines": 5608,
+      "bytes": 192312
+    },
+    "LibTextCodec": {
+      "files": 8,
+      "lines": 919,
+      "bytes": 32218
+    },
+    "LibThreading": {
+      "files": 7,
+      "lines": 545,
+      "bytes": 15790
+    },
+    "LibURL": {
+      "files": 48,
+      "lines": 12427,
+      "bytes": 482684
+    },
+    "LibUnicode": {
+      "files": 66,
+      "lines": 12608,
+      "bytes": 434328
+    },
+    "LibWakeLock": {
+      "files": 12,
+      "lines": 1071,
+      "bytes": 34575
+    },
+    "LibWasm": {
+      "files": 110,
+      "lines": 40375,
+      "bytes": 1647825
+    },
+    "LibWeb": {
+      "files": 2877,
+      "lines": 1159435,
+      "bytes": 49848265
+    },
+    "LibWebCommon": {
+      "files": 342,
+      "lines": 38822,
+      "bytes": 1424734
+    },
+    "LibWebRTC": {
+      "files": 11,
+      "lines": 5943,
+      "bytes": 233397
+    },
+    "LibWebRTCClient": {
+      "files": 2,
+      "lines": 45,
+      "bytes": 1665
+    },
+    "LibWebSocket": {
+      "files": 15,
+      "lines": 2923,
+      "bytes": 115725
+    },
+    "LibWebView": {
+      "files": 461,
+      "lines": 178140,
+      "bytes": 7847839
+    },
+    "LibXML": {
+      "files": 26,
+      "lines": 6861,
+      "bytes": 253925
+    },
+    "RustAllocator": {
+      "files": 1,
+      "lines": 14,
+      "bytes": 555
+    },
+    "RustObjectiveC": {
+      "files": 9,
+      "lines": 2461,
+      "bytes": 94224
+    }
+  },
+  "Services": {
+    "AudioServer": {
+      "files": 35,
+      "lines": 6390,
+      "bytes": 253613
+    },
+    "CameraServer": {
+      "files": 34,
+      "lines": 6136,
+      "bytes": 223520
+    },
+    "Compositor": {
+      "files": 159,
+      "lines": 61538,
+      "bytes": 2583515
+    },
+    "CrashSymbolizer": {
+      "files": 3,
+      "lines": 369,
+      "bytes": 14632
+    },
+    "Hub": {
+      "files": 26,
+      "lines": 6602,
+      "bytes": 254398
+    },
+    "ImageDecoder": {
+      "files": 10,
+      "lines": 677,
+      "bytes": 26050
+    },
+    "MediaServer": {
+      "files": 117,
+      "lines": 45754,
+      "bytes": 1807989
+    },
+    "ProcessReaper": {
+      "files": 1,
+      "lines": 162,
+      "bytes": 5993
+    },
+    "RequestServer": {
+      "files": 61,
+      "lines": 26377,
+      "bytes": 1088574
+    },
+    "ScreenCaptureServer": {
+      "files": 41,
+      "lines": 10790,
+      "bytes": 407894
+    },
+    "SystemProbe": {
+      "files": 11,
+      "lines": 445,
+      "bytes": 19498
+    },
+    "VideoDecoderServer": {
+      "files": 12,
+      "lines": 1462,
+      "bytes": 55324
+    },
+    "WebContent": {
+      "files": 41,
+      "lines": 15923,
+      "bytes": 778467
+    },
+    "WebDriver": {
+      "files": 11,
+      "lines": 4092,
+      "bytes": 195658
+    },
+    "WebRTCClient": {
+      "files": 6,
+      "lines": 317,
+      "bytes": 11432
+    }
+  },
+  "UI": {
+    "Icons": {
+      "files": 0,
+      "lines": 0,
+      "bytes": 0
+    },
+    "Qt": {
+      "files": 252,
+      "lines": 84922,
+      "bytes": 3385329
+    },
+    "cmake": {
+      "files": 0,
+      "lines": 0,
+      "bytes": 0
+    }
+  },
+  "AK": {
+    "Rust": {
+      "files": 32,
+      "lines": 11841,
+      "bytes": 450303
+    }
+  }
+}

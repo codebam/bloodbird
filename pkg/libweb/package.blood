@@ -1,0 +1,15 @@
+/// Layout engine, painting, DOM-JS bridge, and Page (port of Ladybird LibWeb).
+Package {
+    name: "libweb"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "liburl" },
+        Dep { name: "libhttp", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "libhtml" },
+        Dep { name: "libcss" },
+        Dep { name: "libjs" },
+        Dep { name: "libgfx" },
+    ]
+}

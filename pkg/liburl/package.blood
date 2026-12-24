@@ -1,0 +1,6 @@
+/// WHATWG URL parser, serializer, and percent-coding (port of Ladybird LibURL).
+Package {
+    name: "liburl"
+    src: "."
+    caps: []
+}

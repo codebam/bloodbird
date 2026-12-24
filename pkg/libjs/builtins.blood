@@ -1,0 +1,1318 @@
+namespace libjs;
+
+// Built-in globals (console, Math, JSON, Object, Array, parseInt, parseFloat,
+// isNaN, isFinite, Number, String, Boolean, NaN, Infinity, undefined, document),
+// Array & String instance methods, and DOM mirror bridge methods.
+
+// NativeFn ID table:
+// 1..4   console.log / warn / error / info
+// 10..20 Math.floor/ceil/round/abs/min/max/sqrt/pow/trunc/sin/cos/tan/log/exp
+// 30..31 JSON.stringify / parse
+// 40..43 Object.keys / values / entries / assign
+// 50     Array.isArray
+// 60..66 parseInt / parseFloat / isNaN / isFinite / Number / String / Boolean
+
+pub fn install_builtins(mut vm: Vm) {
+    let g = vm.global_env
+    env_define(mut vm, g, "undefined", .Undefined, false)
+    env_define(mut vm, g, "NaN", .Number(std.f64.NAN), true)
+    env_define(mut vm, g, "Infinity", .Number(std.f64.INFINITY), true)
+    env_define(mut vm, g, "parseInt", .NativeFn(60u32), false)
+    env_define(mut vm, g, "parseFloat", .NativeFn(61u32), false)
+    env_define(mut vm, g, "isNaN", .NativeFn(62u32), false)
+    env_define(mut vm, g, "isFinite", .NativeFn(63u32), false)
+    env_define(mut vm, g, "Number", .NativeFn(64u32), false)
+    env_define(mut vm, g, "String", .NativeFn(65u32), false)
+    env_define(mut vm, g, "Boolean", .NativeFn(66u32), false)
+
+    // console
+    let console_id = alloc_object(mut vm)
+    vm.objects[console_id].props.insert("log", .NativeFn(1u32))
+    vm.objects[console_id].props.insert("warn", .NativeFn(2u32))
+    vm.objects[console_id].props.insert("error", .NativeFn(3u32))
+    vm.objects[console_id].props.insert("info", .NativeFn(4u32))
+    env_define(mut vm, g, "console", .Object(console_id), false)
+
+    // Math
+    let math_id = alloc_object(mut vm)
+    vm.objects[math_id].props.insert("PI", .Number(std.f64.PI))
+    vm.objects[math_id].props.insert("E", .Number(std.f64.E))
+    vm.objects[math_id].props.insert("floor", .NativeFn(10u32))
+    vm.objects[math_id].props.insert("ceil", .NativeFn(11u32))
+    vm.objects[math_id].props.insert("round", .NativeFn(12u32))
+    vm.objects[math_id].props.insert("abs", .NativeFn(13u32))
+    vm.objects[math_id].props.insert("min", .NativeFn(14u32))
+    vm.objects[math_id].props.insert("max", .NativeFn(15u32))
+    vm.objects[math_id].props.insert("sqrt", .NativeFn(16u32))
+    vm.objects[math_id].props.insert("pow", .NativeFn(17u32))
+    vm.objects[math_id].props.insert("trunc", .NativeFn(18u32))
+    vm.objects[math_id].props.insert("sin", .NativeFn(19u32))
+    vm.objects[math_id].props.insert("cos", .NativeFn(20u32))
+    vm.objects[math_id].props.insert("tan", .NativeFn(21u32))
+    vm.objects[math_id].props.insert("log", .NativeFn(22u32))
+    vm.objects[math_id].props.insert("exp", .NativeFn(23u32))
+    env_define(mut vm, g, "Math", .Object(math_id), false)
+
+    // JSON
+    let json_id = alloc_object(mut vm)
+    vm.objects[json_id].props.insert("stringify", .NativeFn(30u32))
+    vm.objects[json_id].props.insert("parse", .NativeFn(31u32))
+    env_define(mut vm, g, "JSON", .Object(json_id), false)
+
+    // Object
+    let obj_id = alloc_object(mut vm)
+    vm.objects[obj_id].props.insert("keys", .NativeFn(40u32))
+    vm.objects[obj_id].props.insert("values", .NativeFn(41u32))
+    vm.objects[obj_id].props.insert("entries", .NativeFn(42u32))
+    vm.objects[obj_id].props.insert("assign", .NativeFn(43u32))
+    env_define(mut vm, g, "Object", .Object(obj_id), false)
+
+    // Array
+    let arr_id = alloc_object(mut vm)
+    vm.objects[arr_id].props.insert("isArray", .NativeFn(50u32))
+    env_define(mut vm, g, "Array", .Object(arr_id), false)
+
+    // DOM document
+    env_define(mut vm, g, "document", .DomDocument, false)
+    env_define(mut vm, g, "window", .DomDocument, false)
+}
+
+fn arg_or_undef(args: [JsValue], idx: u64) -> JsValue {
+    if idx < args.len() {
+        args[idx].clone()
+    } else {
+        JsValue.Undefined
+    }
+}
+
+pub fn call_native_fn(mut vm: Vm, nid: u32, move this_val: JsValue, move args: Vec<JsValue>) -> Flow {
+    let _ = this_val
+    // console.*
+    if nid >= 1u32 && nid <= 4u32 {
+        let line = ""
+        let i = 0u64
+        while i < args.len() {
+            if i > 0u64 {
+                line.push(" ")
+            }
+            line.push(value_to_string(vm, args[i].clone()))
+            i = i + 1u64
+        }
+        vm.console_log.push(move line)
+        return .Normal(.Undefined)
+    }
+    // Math.*
+    if nid == 10u32 { return .Normal(.Number(std.f64.floor(value_to_number(arg_or_undef(args, 0u64))))) }
+    if nid == 11u32 { return .Normal(.Number(std.f64.ceil(value_to_number(arg_or_undef(args, 0u64))))) }
+    if nid == 12u32 {
+        // JS Math.round rounds half towards +Infinity: floor(x + 0.5)
+        let x = value_to_number(arg_or_undef(args, 0u64))
+        return .Normal(.Number(std.f64.floor(x + 0.5f64)))
+    }
+    if nid == 13u32 { return .Normal(.Number(std.f64.abs(value_to_number(arg_or_undef(args, 0u64))))) }
+    if nid == 14u32 {
+        if args.len() == 0u64 { return .Normal(.Number(std.f64.INFINITY)) }
+        let m = value_to_number(args[0u64].clone())
+        let i = 1u64
+        while i < args.len() {
+            let x = value_to_number(args[i].clone())
+            if std.f64.is_nan(x) || std.f64.is_nan(m) {
+                return .Normal(.Number(std.f64.NAN))
+            }
+            if x < m { m = x }
+            i = i + 1u64
+        }
+        return .Normal(.Number(m))
+    }
+    if nid == 15u32 {
+        if args.len() == 0u64 { return .Normal(.Number(std.f64.NEG_INFINITY)) }
+        let m = value_to_number(args[0u64].clone())
+        let i = 1u64
+        while i < args.len() {
+            let x = value_to_number(args[i].clone())
+            if std.f64.is_nan(x) || std.f64.is_nan(m) {
+                return .Normal(.Number(std.f64.NAN))
+            }
+            if x > m { m = x }
+            i = i + 1u64
+        }
+        return .Normal(.Number(m))
+    }
+    if nid == 16u32 { return .Normal(.Number(std.f64.sqrt(value_to_number(arg_or_undef(args, 0u64))))) }
+    if nid == 17u32 { return .Normal(.Number(std.f64.pow(value_to_number(arg_or_undef(args, 0u64)), value_to_number(arg_or_undef(args, 1u64))))) }
+    if nid == 18u32 { return .Normal(.Number(std.f64.trunc(value_to_number(arg_or_undef(args, 0u64))))) }
+    if nid == 19u32 { return .Normal(.Number(std.f64.sin(value_to_number(arg_or_undef(args, 0u64))))) }
+    if nid == 20u32 { return .Normal(.Number(std.f64.cos(value_to_number(arg_or_undef(args, 0u64))))) }
+    if nid == 21u32 { return .Normal(.Number(std.f64.tan(value_to_number(arg_or_undef(args, 0u64))))) }
+    if nid == 22u32 { return .Normal(.Number(std.f64.ln(value_to_number(arg_or_undef(args, 0u64))))) }
+    if nid == 23u32 { return .Normal(.Number(std.f64.exp(value_to_number(arg_or_undef(args, 0u64))))) }
+    // JSON.*
+    if nid == 30u32 {
+        let v = arg_or_undef(args, 0u64)
+        if v is .Undefined || v is .Function(_) || v is .NativeFn(_) {
+            return .Normal(.Undefined)
+        }
+        return .Normal(.Str(json_stringify_value(vm, v, 0u64)))
+    }
+    if nid == 31u32 {
+        let s = value_to_string(vm, arg_or_undef(args, 0u64))
+        return json_parse_js(mut vm, s)
+    }
+    // Object.*
+    if nid == 40u32 {
+        let keys = get_enumerable_keys(vm, arg_or_undef(args, 0u64))
+        let out = Vec.new()
+        let i = 0u64
+        while i < keys.len() {
+            out.push(JsValue.Str(keys[i].clone()))
+            i = i + 1u64
+        }
+        return .Normal(.Array(alloc_array(mut vm, move out)))
+    }
+    if nid == 41u32 {
+        let v = arg_or_undef(args, 0u64)
+        let keys = get_enumerable_keys(vm, v)
+        let out = Vec.new()
+        let i = 0u64
+        while i < keys.len() {
+            out.push(get_property(mut vm, v, keys[i].clone()))
+            i = i + 1u64
+        }
+        return .Normal(.Array(alloc_array(mut vm, move out)))
+    }
+    if nid == 42u32 {
+        let v = arg_or_undef(args, 0u64)
+        let keys = get_enumerable_keys(vm, v)
+        let out = Vec.new()
+        let i = 0u64
+        while i < keys.len() {
+            let pair = Vec.new()
+            pair.push(JsValue.Str(keys[i].clone()))
+            pair.push(get_property(mut vm, v, keys[i].clone()))
+            out.push(JsValue.Array(alloc_array(mut vm, move pair)))
+            i = i + 1u64
+        }
+        return .Normal(.Array(alloc_array(mut vm, move out)))
+    }
+    if nid == 43u32 {
+        let target = arg_or_undef(args, 0u64)
+        if target is .Object(tid) {
+            let i = 1u64
+            while i < args.len() {
+                copy_object_props(mut vm, tid, args[i].clone())
+                i = i + 1u64
+            }
+        }
+        return .Normal(move target)
+    }
+    // Array.isArray
+    if nid == 50u32 {
+        let v = arg_or_undef(args, 0u64)
+        return .Normal(.Bool(v is .Array(_)))
+    }
+    // Global conversions
+    if nid == 60u32 {
+        let s = value_to_string(vm, arg_or_undef(args, 0u64))
+        let r_opt: Option<i64> = if args.len() >= 2u64 && !(args[1u64] is .Undefined) {
+            .Some(value_to_i64_clamp(args[1u64].clone()))
+        } else {
+            .None
+        }
+        return .Normal(.Number(js_parse_int(s, r_opt)))
+    }
+    if nid == 61u32 {
+        let s = value_to_string(vm, arg_or_undef(args, 0u64))
+        return .Normal(.Number(js_parse_float(s)))
+    }
+    if nid == 62u32 {
+        return .Normal(.Bool(std.f64.is_nan(value_to_number(arg_or_undef(args, 0u64)))))
+    }
+    if nid == 63u32 {
+        return .Normal(.Bool(std.f64.is_finite(value_to_number(arg_or_undef(args, 0u64)))))
+    }
+    if nid == 64u32 {
+        if args.len() == 0u64 { return .Normal(.Number(0.0f64)) }
+        return .Normal(.Number(value_to_number(args[0u64].clone())))
+    }
+    if nid == 65u32 {
+        if args.len() == 0u64 { return .Normal(.Str("")) }
+        return .Normal(.Str(value_to_string(vm, args[0u64].clone())))
+    }
+    if nid == 66u32 {
+        return .Normal(.Bool(value_to_bool(arg_or_undef(args, 0u64))))
+    }
+    .Normal(.Undefined)
+}
+
+pub fn call_method(mut vm: Vm, move recv: JsValue, prop: str, move args: Vec<JsValue>) -> Flow {
+    match recv {
+        .Array(aid) => call_array_method(mut vm, aid, prop, move args),
+        .Str(s) => call_string_method(mut vm, s, prop, move args),
+        .DomDocument => call_document_method(mut vm, prop, move args),
+        .DomElement(nid) => call_dom_element_method(mut vm, nid, prop, move args),
+        .Object(oid) => {
+            if vm.classlist_obj_to_node.get_cloned(oid) is .Some(nid) {
+                return call_classlist_method(mut vm, nid, prop, move args)
+            }
+            let fn_val = get_property(mut vm, .Object(oid), prop)
+            call_value(mut vm, fn_val, .Object(oid), move args)
+        },
+        _ => {
+            let fn_val = get_property(mut vm, recv, prop)
+            call_value(mut vm, fn_val, move recv, move args)
+        },
+    }
+}
+
+fn call_array_method(mut vm: Vm, aid: u64, method: str, move args: Vec<JsValue>) -> Flow {
+    if aid >= vm.arrays.len() {
+        return .Throw(.Str("TypeError: invalid array"))
+    }
+    if method == "push" {
+        let i = 0u64
+        while i < args.len() {
+            vm.arrays[aid].push(args[i].clone())
+            i = i + 1u64
+        }
+        return .Normal(.Number(vm.arrays[aid].len().to_f64()))
+    }
+    if method == "pop" {
+        let v = try { vm.arrays[aid].pop()? } catch { NotFound { .. } => JsValue.Undefined }
+        return .Normal(move v)
+    }
+    if method == "shift" {
+        if vm.arrays[aid].len() == 0u64 {
+            return .Normal(.Undefined)
+        }
+        let first = vm.arrays[aid][0u64].clone()
+        let next = Vec.new()
+        let i = 1u64
+        while i < vm.arrays[aid].len() {
+            next.push(vm.arrays[aid][i].clone())
+            i = i + 1u64
+        }
+        vm.arrays[aid] = move next
+        return .Normal(move first)
+    }
+    if method == "unshift" {
+        let next = Vec.new()
+        let i = 0u64
+        while i < args.len() {
+            next.push(args[i].clone())
+            i = i + 1u64
+        }
+        let j = 0u64
+        while j < vm.arrays[aid].len() {
+            next.push(vm.arrays[aid][j].clone())
+            j = j + 1u64
+        }
+        let nlen = next.len()
+        vm.arrays[aid] = move next
+        return .Normal(.Number(nlen.to_f64()))
+    }
+    if method == "join" {
+        let sep = if args.len() >= 1u64 && !(args[0u64] is .Undefined) {
+            value_to_string(vm, args[0u64].clone())
+        } else {
+            ","
+        }
+        let items = vm.arrays[aid].clone()
+        let out = ""
+        let i = 0u64
+        while i < items.len() {
+            if i > 0u64 { out.push(sep) }
+            let it = items[i].clone()
+            if !is_nullish(it) {
+                out.push(value_to_string(vm, it))
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Str(move out))
+    }
+    if method == "slice" {
+        let len = vm.arrays[aid].len().to_i64()
+        let start = if args.len() >= 1u64 && !(args[0u64] is .Undefined) { value_to_i64_clamp(args[0u64].clone()) } else { 0i64 }
+        let end = if args.len() >= 2u64 && !(args[1u64] is .Undefined) { value_to_i64_clamp(args[1u64].clone()) } else { len }
+        if start < 0i64 { start = std.num.max(len + start, 0i64) }
+        if start > len { start = len }
+        if end < 0i64 { end = std.num.max(len + end, 0i64) }
+        if end > len { end = len }
+        let out = Vec.new()
+        let i = start
+        while i < end {
+            out.push(vm.arrays[aid][i.to_u64()].clone())
+            i = i + 1i64
+        }
+        return .Normal(.Array(alloc_array(mut vm, move out)))
+    }
+    if method == "concat" {
+        let out = vm.arrays[aid].clone()
+        let i = 0u64
+        while i < args.len() {
+            let a = args[i].clone()
+            if a is .Array(oa) {
+                if oa < vm.arrays.len() {
+                    let j = 0u64
+                    while j < vm.arrays[oa].len() {
+                        out.push(vm.arrays[oa][j].clone())
+                        j = j + 1u64
+                    }
+                }
+            } else {
+                out.push(move a)
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Array(alloc_array(mut vm, move out)))
+    }
+    if method == "reverse" {
+        vm.arrays[aid].reverse()
+        return .Normal(.Array(aid))
+    }
+    if method == "indexOf" {
+        let needle = arg_or_undef(args, 0u64)
+        let i = 0u64
+        while i < vm.arrays[aid].len() {
+            if js_strict_eq(vm.arrays[aid][i].clone(), needle) {
+                return .Normal(.Number(i.to_f64()))
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Number(-1.0f64))
+    }
+    if method == "includes" {
+        let needle = arg_or_undef(args, 0u64)
+        let i = 0u64
+        while i < vm.arrays[aid].len() {
+            if js_strict_eq(vm.arrays[aid][i].clone(), needle) {
+                return .Normal(.Bool(true))
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Bool(false))
+    }
+    if method == "map" {
+        let cb = arg_or_undef(args, 0u64)
+        let items = vm.arrays[aid].clone()
+        let out = Vec.new()
+        let i = 0u64
+        while i < items.len() {
+            let cargs = Vec.new()
+            cargs.push(items[i].clone())
+            cargs.push(.Number(i.to_f64()))
+            cargs.push(.Array(aid))
+            match call_value(mut vm, cb, .Undefined, move cargs) {
+                .Normal(v) => { out.push(move v) },
+                other => { return other },
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Array(alloc_array(mut vm, move out)))
+    }
+    if method == "filter" {
+        let cb = arg_or_undef(args, 0u64)
+        let items = vm.arrays[aid].clone()
+        let out = Vec.new()
+        let i = 0u64
+        while i < items.len() {
+            let cargs = Vec.new()
+            cargs.push(items[i].clone())
+            cargs.push(.Number(i.to_f64()))
+            cargs.push(.Array(aid))
+            match call_value(mut vm, cb, .Undefined, move cargs) {
+                .Normal(v) => {
+                    if value_to_bool(v) {
+                        out.push(items[i].clone())
+                    }
+                },
+                other => { return other },
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Array(alloc_array(mut vm, move out)))
+    }
+    if method == "forEach" {
+        let cb = arg_or_undef(args, 0u64)
+        let items = vm.arrays[aid].clone()
+        let i = 0u64
+        while i < items.len() {
+            let cargs = Vec.new()
+            cargs.push(items[i].clone())
+            cargs.push(.Number(i.to_f64()))
+            cargs.push(.Array(aid))
+            match call_value(mut vm, cb, .Undefined, move cargs) {
+                .Normal(_) => {},
+                other => { return other },
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Undefined)
+    }
+    if method == "reduce" {
+        let cb = arg_or_undef(args, 0u64)
+        let items = vm.arrays[aid].clone()
+        let acc = JsValue.Undefined
+        let start = 0u64
+        if args.len() >= 2u64 {
+            acc = args[1u64].clone()
+        } else if items.len() > 0u64 {
+            acc = items[0u64].clone()
+            start = 1u64
+        } else {
+            return .Throw(.Str("TypeError: Reduce of empty array with no initial value"))
+        }
+        let i = start
+        while i < items.len() {
+            let cargs = Vec.new()
+            cargs.push(move acc)
+            cargs.push(items[i].clone())
+            cargs.push(.Number(i.to_f64()))
+            cargs.push(.Array(aid))
+            match call_value(mut vm, cb, .Undefined, move cargs) {
+                .Normal(v) => { acc = move v },
+                other => { return other },
+            }
+            i = i + 1u64
+        }
+        return .Normal(move acc)
+    }
+    if method == "find" {
+        let cb = arg_or_undef(args, 0u64)
+        let items = vm.arrays[aid].clone()
+        let i = 0u64
+        while i < items.len() {
+            let cargs = Vec.new()
+            cargs.push(items[i].clone())
+            cargs.push(.Number(i.to_f64()))
+            cargs.push(.Array(aid))
+            match call_value(mut vm, cb, .Undefined, move cargs) {
+                .Normal(v) => {
+                    if value_to_bool(v) {
+                        return .Normal(items[i].clone())
+                    }
+                },
+                other => { return other },
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Undefined)
+    }
+    if method == "findIndex" {
+        let cb = arg_or_undef(args, 0u64)
+        let items = vm.arrays[aid].clone()
+        let i = 0u64
+        while i < items.len() {
+            let cargs = Vec.new()
+            cargs.push(items[i].clone())
+            cargs.push(.Number(i.to_f64()))
+            cargs.push(.Array(aid))
+            match call_value(mut vm, cb, .Undefined, move cargs) {
+                .Normal(v) => {
+                    if value_to_bool(v) {
+                        return .Normal(.Number(i.to_f64()))
+                    }
+                },
+                other => { return other },
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Number(-1.0f64))
+    }
+    if method == "some" {
+        let cb = arg_or_undef(args, 0u64)
+        let items = vm.arrays[aid].clone()
+        let i = 0u64
+        while i < items.len() {
+            let cargs = Vec.new()
+            cargs.push(items[i].clone())
+            cargs.push(.Number(i.to_f64()))
+            cargs.push(.Array(aid))
+            match call_value(mut vm, cb, .Undefined, move cargs) {
+                .Normal(v) => {
+                    if value_to_bool(v) {
+                        return .Normal(.Bool(true))
+                    }
+                },
+                other => { return other },
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Bool(false))
+    }
+    if method == "every" {
+        let cb = arg_or_undef(args, 0u64)
+        let items = vm.arrays[aid].clone()
+        let i = 0u64
+        while i < items.len() {
+            let cargs = Vec.new()
+            cargs.push(items[i].clone())
+            cargs.push(.Number(i.to_f64()))
+            cargs.push(.Array(aid))
+            match call_value(mut vm, cb, .Undefined, move cargs) {
+                .Normal(v) => {
+                    if !value_to_bool(v) {
+                        return .Normal(.Bool(false))
+                    }
+                },
+                other => { return other },
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Bool(true))
+    }
+    if method == "toString" {
+        return .Normal(.Str(value_to_string(vm, .Array(aid))))
+    }
+    .Throw(.Str("TypeError: array.${method} is not a function"))
+}
+
+fn call_string_method(mut vm: Vm, s: str, method: str, move args: Vec<JsValue>) -> Flow {
+    if method == "trim" { return .Normal(.Str(std.text.trim(s))) }
+    if method == "trimStart" { return .Normal(.Str(std.text.trim_start(s))) }
+    if method == "trimEnd" { return .Normal(.Str(std.text.trim_end(s))) }
+    if method == "toLowerCase" { return .Normal(.Str(std.text.ascii_lower_str(s))) }
+    if method == "toUpperCase" { return .Normal(.Str(std.text.ascii_upper_str(s))) }
+    if method == "split" {
+        let out = Vec.new()
+        if args.len() == 0u64 || args[0u64] is .Undefined {
+            out.push(JsValue.Str(s.clone()))
+            return .Normal(.Array(alloc_array(mut vm, move out)))
+        }
+        let sep = value_to_string(vm, args[0u64].clone())
+        if sep.len() == 0u64 {
+            let chars = str_split_chars(s)
+            let i = 0u64
+            while i < chars.len() {
+                out.push(JsValue.Str(chars[i].clone()))
+                i = i + 1u64
+            }
+        } else {
+            let parts = std.text.split(s, sep)
+            let i = 0u64
+            while i < parts.len() {
+                out.push(JsValue.Str(parts[i].clone()))
+                i = i + 1u64
+            }
+        }
+        return .Normal(.Array(alloc_array(mut vm, move out)))
+    }
+    if method == "slice" {
+        let len = str_char_count(s).to_i64()
+        let start = if args.len() >= 1u64 && !(args[0u64] is .Undefined) { value_to_i64_clamp(args[0u64].clone()) } else { 0i64 }
+        let end = if args.len() >= 2u64 && !(args[1u64] is .Undefined) { value_to_i64_clamp(args[1u64].clone()) } else { len }
+        if start < 0i64 { start = std.num.max(len + start, 0i64) }
+        if start > len { start = len }
+        if end < 0i64 { end = std.num.max(len + end, 0i64) }
+        if end > len { end = len }
+        return .Normal(.Str(str_slice_chars(s, start.to_u64(), end.to_u64())))
+    }
+    if method == "substring" {
+        let len = str_char_count(s).to_i64()
+        let a = if args.len() >= 1u64 && !(args[0u64] is .Undefined) { value_to_i64_clamp(args[0u64].clone()) } else { 0i64 }
+        let b = if args.len() >= 2u64 && !(args[1u64] is .Undefined) { value_to_i64_clamp(args[1u64].clone()) } else { len }
+        if a < 0i64 { a = 0i64 }
+        if a > len { a = len }
+        if b < 0i64 { b = 0i64 }
+        if b > len { b = len }
+        let lo = std.num.min(a, b).to_u64()
+        let hi = std.num.max(a, b).to_u64()
+        return .Normal(.Str(str_slice_chars(s, lo, hi)))
+    }
+    if method == "indexOf" {
+        let needle = value_to_string(vm, arg_or_undef(args, 0u64))
+        let from_c = if args.len() >= 2u64 && !(args[1u64] is .Undefined) {
+            std.num.max(value_to_i64_clamp(args[1u64].clone()), 0i64).to_u64()
+        } else {
+            0u64
+        }
+        let from_b = str_byte_offset_of_char(s, from_c)
+        let found: Option<u64> = try {
+            let pos = std.text.find_from(s, needle, from_b)?
+            Option.Some(pos)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        if found is .Some(pos) {
+            return .Normal(.Number(str_byte_idx_to_char_idx(s, pos).to_f64()))
+        }
+        return .Normal(.Number(-1.0f64))
+    }
+    if method == "lastIndexOf" {
+        let needle = value_to_string(vm, arg_or_undef(args, 0u64))
+        if needle.len() == 0u64 {
+            return .Normal(.Number(str_char_count(s).to_f64()))
+        }
+        let found: Option<u64> = try {
+            let pos = std.text.rfind(s, needle)?
+            Option.Some(pos)
+        } catch {
+            NotFound { .. } => Option.None,
+        }
+        if found is .Some(pos) {
+            return .Normal(.Number(str_byte_idx_to_char_idx(s, pos).to_f64()))
+        }
+        return .Normal(.Number(-1.0f64))
+    }
+    if method == "includes" {
+        let needle = value_to_string(vm, arg_or_undef(args, 0u64))
+        return .Normal(.Bool(std.text.contains(s, needle)))
+    }
+    if method == "startsWith" {
+        let prefix = value_to_string(vm, arg_or_undef(args, 0u64))
+        return .Normal(.Bool(std.text.starts_with(s, prefix)))
+    }
+    if method == "endsWith" {
+        let suffix = value_to_string(vm, arg_or_undef(args, 0u64))
+        return .Normal(.Bool(std.text.ends_with(s, suffix)))
+    }
+    if method == "replace" {
+        let needle = value_to_string(vm, arg_or_undef(args, 0u64))
+        let repl = value_to_string(vm, arg_or_undef(args, 1u64))
+        return .Normal(.Str(str_replace_first(s, needle, repl)))
+    }
+    if method == "replaceAll" {
+        let needle = value_to_string(vm, arg_or_undef(args, 0u64))
+        let repl = value_to_string(vm, arg_or_undef(args, 1u64))
+        return .Normal(.Str(str_replace_all(s, needle, repl)))
+    }
+    if method == "charAt" {
+        let idx = value_to_i64_clamp(arg_or_undef(args, 0u64))
+        return .Normal(.Str(str_char_at(s, idx)))
+    }
+    if method == "charCodeAt" {
+        let idx = value_to_i64_clamp(arg_or_undef(args, 0u64))
+        return .Normal(.Number(str_char_code_at(s, idx)))
+    }
+    if method == "repeat" {
+        let count = value_to_i64_clamp(arg_or_undef(args, 0u64))
+        if count <= 0i64 {
+            return .Normal(.Str(""))
+        }
+        let capped = std.num.min(count, 100000i64).to_u64()
+        return .Normal(.Str(std.text.repeat(s, capped)))
+    }
+    if method == "padStart" {
+        let target = value_to_i64_clamp(arg_or_undef(args, 0u64))
+        let pad = if args.len() >= 2u64 && !(args[1u64] is .Undefined) {
+            value_to_string(vm, args[1u64].clone())
+        } else {
+            " "
+        }
+        return .Normal(.Str(str_pad_start(s, target, pad)))
+    }
+    if method == "padEnd" {
+        let target = value_to_i64_clamp(arg_or_undef(args, 0u64))
+        let pad = if args.len() >= 2u64 && !(args[1u64] is .Undefined) {
+            value_to_string(vm, args[1u64].clone())
+        } else {
+            " "
+        }
+        return .Normal(.Str(str_pad_end(s, target, pad)))
+    }
+    if method == "toString" || method == "valueOf" {
+        return .Normal(.Str(s.clone()))
+    }
+    .Throw(.Str("TypeError: string.${method} is not a function"))
+}
+
+// =========================================================================
+// DOM bridge (mirror + dirty DomOp emission)
+// =========================================================================
+
+fn get_or_create_style_obj(mut vm: Vm, nid: u64) -> u64 {
+    if vm.node_to_style_obj.get_cloned(nid) is .Some(oid) {
+        return oid
+    }
+    let oid = alloc_object(mut vm)
+    vm.node_to_style_obj.insert(nid, oid)
+    vm.style_obj_to_node.insert(oid, nid)
+    oid
+}
+
+fn get_or_create_classlist_obj(mut vm: Vm, nid: u64) -> u64 {
+    if vm.node_to_classlist_obj.get_cloned(nid) is .Some(oid) {
+        return oid
+    }
+    let oid = alloc_object(mut vm)
+    vm.node_to_classlist_obj.insert(nid, oid)
+    vm.classlist_obj_to_node.insert(oid, nid)
+    oid
+}
+
+fn collect_node_text(vm: Vm, nid: u64, depth: u64) -> str {
+    if depth > 64u64 {
+        return ""
+    }
+    let idx_opt = find_dom_node_index(vm, nid)
+    if idx_opt is .Some(idx) {
+        let out = vm.dom_nodes[idx].text.clone()
+        let children = vm.dom_nodes[idx].children.clone()
+        let i = 0u64
+        while i < children.len() {
+            out.push(collect_node_text(vm, children[i], depth + 1u64))
+            i = i + 1u64
+        }
+        return out
+    }
+    ""
+}
+
+pub fn get_dom_element_prop(mut vm: Vm, nid: u64, prop: str) -> JsValue {
+    let idx_opt = find_dom_node_index(vm, nid)
+    if idx_opt is .None {
+        return .Undefined
+    }
+    let idx = match idx_opt { .Some(i) => i, .None => 0u64 }
+    if prop == "textContent" || prop == "innerText" || prop == "innerHTML" {
+        return .Str(collect_node_text(vm, nid, 0u64))
+    }
+    if prop == "id" {
+        return .Str(vm.dom_nodes[idx].html_id.clone())
+    }
+    if prop == "tagName" {
+        return .Str(std.text.ascii_upper_str(vm.dom_nodes[idx].tag))
+    }
+    if prop == "className" {
+        return .Str(vm.dom_nodes[idx].classes.clone())
+    }
+    if prop == "style" {
+        return .Object(get_or_create_style_obj(mut vm, nid))
+    }
+    if prop == "classList" {
+        return .Object(get_or_create_classlist_obj(mut vm, nid))
+    }
+    if prop == "parentElement" || prop == "parentNode" {
+        if vm.dom_nodes[idx].parent is .Some(pid) {
+            return .DomElement(pid)
+        }
+        return .Null
+    }
+    if prop == "children" {
+        let kids = vm.dom_nodes[idx].children.clone()
+        let out = Vec.new()
+        let i = 0u64
+        while i < kids.len() {
+            out.push(JsValue.DomElement(kids[i]))
+            i = i + 1u64
+        }
+        return .Array(alloc_array(mut vm, move out))
+    }
+    .Undefined
+}
+
+pub fn set_dom_element_prop(mut vm: Vm, nid: u64, prop: str, move val: JsValue) {
+    let idx_opt = find_dom_node_index(vm, nid)
+    if idx_opt is .None {
+        return
+    }
+    let idx = match idx_opt { .Some(i) => i, .None => 0u64 }
+    let sval = value_to_string(vm, val)
+    if prop == "textContent" || prop == "innerText" || prop == "innerHTML" {
+        vm.dom_nodes[idx].text = sval.clone()
+        vm.dom_nodes[idx].children.clear()
+        vm.dom_ops.push(.SetText { node: nid, text: move sval })
+        return
+    }
+    if prop == "id" {
+        vm.dom_nodes[idx].html_id = sval.clone()
+        vm.dom_nodes[idx].attrs.insert("id", sval.clone())
+        vm.dom_ops.push(.SetAttr { node: nid, name: "id", value: move sval })
+        return
+    }
+    if prop == "className" {
+        vm.dom_nodes[idx].classes = sval.clone()
+        vm.dom_nodes[idx].attrs.insert("class", sval.clone())
+        vm.dom_ops.push(.SetAttr { node: nid, name: "class", value: move sval })
+    }
+}
+
+fn node_has_class(classes: str, cls: str) -> bool {
+    if cls.len() == 0u64 {
+        return false
+    }
+    let parts = std.text.split_whitespace(classes)
+    let i = 0u64
+    while i < parts.len() {
+        if parts[i] == cls {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn matches_simple_selector(node: DomNodeSnapshot, raw_sel: str) -> bool {
+    let sel = std.text.trim(raw_sel)
+    if sel.len() == 0u64 {
+        return false
+    }
+    if sel == "*" {
+        return true
+    }
+    if sel.byte(0u64) == 35u8 {
+        let id = bytes_slice_to_str(sel, 1u64, sel.len())
+        return node.html_id == id
+    }
+    if sel.byte(0u64) == 46u8 {
+        let cls = bytes_slice_to_str(sel, 1u64, sel.len())
+        return node_has_class(node.classes, cls)
+    }
+    // Support simple tag.cls or tag#id
+    let i = 0u64
+    while i < sel.len() {
+        let b = sel.byte(i)
+        if b == 46u8 {
+            let tag = std.text.ascii_lower_str(bytes_slice_to_str(sel, 0u64, i))
+            let cls = bytes_slice_to_str(sel, i + 1u64, sel.len())
+            return std.text.ascii_lower_str(node.tag) == tag && node_has_class(node.classes, cls)
+        }
+        if b == 35u8 {
+            let tag = std.text.ascii_lower_str(bytes_slice_to_str(sel, 0u64, i))
+            let id = bytes_slice_to_str(sel, i + 1u64, sel.len())
+            return std.text.ascii_lower_str(node.tag) == tag && node.html_id == id
+        }
+        i = i + 1u64
+    }
+    std.text.ascii_lower_str(node.tag) == std.text.ascii_lower_str(sel)
+}
+
+fn call_document_method(mut vm: Vm, method: str, move args: Vec<JsValue>) -> Flow {
+    if method == "getElementById" {
+        let id = value_to_string(vm, arg_or_undef(args, 0u64))
+        let i = 0u64
+        while i < vm.dom_nodes.len() {
+            if vm.dom_nodes[i].html_id == id {
+                return .Normal(.DomElement(vm.dom_nodes[i].id))
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Null)
+    }
+    if method == "querySelector" {
+        let sel = value_to_string(vm, arg_or_undef(args, 0u64))
+        let i = 0u64
+        while i < vm.dom_nodes.len() {
+            if matches_simple_selector(vm.dom_nodes[i], sel) {
+                return .Normal(.DomElement(vm.dom_nodes[i].id))
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Null)
+    }
+    if method == "querySelectorAll" {
+        let sel = value_to_string(vm, arg_or_undef(args, 0u64))
+        let out = Vec.new()
+        let i = 0u64
+        while i < vm.dom_nodes.len() {
+            if matches_simple_selector(vm.dom_nodes[i], sel) {
+                out.push(JsValue.DomElement(vm.dom_nodes[i].id))
+            }
+            i = i + 1u64
+        }
+        return .Normal(.Array(alloc_array(mut vm, move out)))
+    }
+    if method == "createElement" {
+        let tag = std.text.ascii_lower_str(value_to_string(vm, arg_or_undef(args, 0u64)))
+        let temp_id = vm.next_temp_dom_id
+        vm.next_temp_dom_id = vm.next_temp_dom_id + 1u64
+        vm.dom_nodes.push(DomNodeSnapshot.empty(temp_id, tag))
+        vm.dom_ops.push(.CreateElement { temp_id: temp_id, tag: move tag })
+        return .Normal(.DomElement(temp_id))
+    }
+    .Throw(.Str("TypeError: document.${method} is not a function"))
+}
+
+fn call_dom_element_method(mut vm: Vm, nid: u64, method: str, move args: Vec<JsValue>) -> Flow {
+    if method == "getAttribute" {
+        let name = value_to_string(vm, arg_or_undef(args, 0u64))
+        let idx_opt = find_dom_node_index(vm, nid)
+        if idx_opt is .Some(idx) {
+            if name == "id" {
+                let v = vm.dom_nodes[idx].html_id.clone()
+                if v.len() > 0u64 { return .Normal(.Str(move v)) }
+            }
+            if name == "class" {
+                let v = vm.dom_nodes[idx].classes.clone()
+                if v.len() > 0u64 { return .Normal(.Str(move v)) }
+            }
+            if vm.dom_nodes[idx].attrs.get_cloned_str(name) is .Some(v) {
+                return .Normal(.Str(move v))
+            }
+        }
+        return .Normal(.Null)
+    }
+    if method == "setAttribute" {
+        let name = value_to_string(vm, arg_or_undef(args, 0u64))
+        let value = value_to_string(vm, arg_or_undef(args, 1u64))
+        let idx_opt = find_dom_node_index(vm, nid)
+        if idx_opt is .Some(idx) {
+            if name == "id" {
+                vm.dom_nodes[idx].html_id = value.clone()
+            } else if name == "class" {
+                vm.dom_nodes[idx].classes = value.clone()
+            }
+            vm.dom_nodes[idx].attrs.insert(name.clone(), value.clone())
+        }
+        vm.dom_ops.push(.SetAttr { node: nid, name: move name, value: move value })
+        return .Normal(.Undefined)
+    }
+    if method == "appendChild" {
+        let child = arg_or_undef(args, 0u64)
+        if child is .DomElement(cid) {
+            let pidx = find_dom_node_index(vm, nid)
+            if pidx is .Some(pi) {
+                vm.dom_nodes[pi].children.push(cid)
+            }
+            let cidx = find_dom_node_index(vm, cid)
+            if cidx is .Some(ci) {
+                vm.dom_nodes[ci].parent = .Some(nid)
+            }
+            vm.dom_ops.push(.AppendChild { parent: nid, child: cid })
+            return .Normal(.DomElement(cid))
+        }
+        return .Normal(.Undefined)
+    }
+    if method == "addEventListener" {
+        let etype = value_to_string(vm, arg_or_undef(args, 0u64))
+        let listener = arg_or_undef(args, 1u64)
+        if etype == "click" {
+            if listener is .Function(fid) {
+                vm.click_handlers.push((nid, fid))
+            }
+        }
+        return .Normal(.Undefined)
+    }
+    if method == "querySelector" {
+        let sel = value_to_string(vm, arg_or_undef(args, 0u64))
+        let idx_opt = find_dom_node_index(vm, nid)
+        if idx_opt is .Some(idx) {
+            let kids = vm.dom_nodes[idx].children.clone()
+            let i = 0u64
+            while i < kids.len() {
+                let ci_opt = find_dom_node_index(vm, kids[i])
+                if ci_opt is .Some(ci) {
+                    if matches_simple_selector(vm.dom_nodes[ci], sel) {
+                        return .Normal(.DomElement(kids[i]))
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        return .Normal(.Null)
+    }
+    .Throw(.Str("TypeError: element.${method} is not a function"))
+}
+
+fn call_classlist_method(mut vm: Vm, nid: u64, method: str, move args: Vec<JsValue>) -> Flow {
+    let cls = value_to_string(vm, arg_or_undef(args, 0u64))
+    let idx_opt = find_dom_node_index(vm, nid)
+    if idx_opt is .None {
+        return .Normal(.Undefined)
+    }
+    let idx = match idx_opt { .Some(i) => i, .None => 0u64 }
+    let cur = vm.dom_nodes[idx].classes.clone()
+    if method == "contains" {
+        return .Normal(.Bool(node_has_class(cur, cls)))
+    }
+    if method == "add" {
+        if cls.len() > 0u64 && !node_has_class(cur, cls) {
+            let next = if cur.len() == 0u64 { cls.clone() } else { "${cur} ${cls}" }
+            vm.dom_nodes[idx].classes = next.clone()
+            vm.dom_nodes[idx].attrs.insert("class", next.clone())
+            vm.dom_ops.push(.SetAttr { node: nid, name: "class", value: move next })
+        }
+        return .Normal(.Undefined)
+    }
+    if method == "remove" {
+        let parts = std.text.split_whitespace(cur)
+        let kept = Vec.new()
+        let i = 0u64
+        while i < parts.len() {
+            if parts[i] != cls {
+                kept.push(parts[i].clone())
+            }
+            i = i + 1u64
+        }
+        let next = std.text.join(kept, " ")
+        vm.dom_nodes[idx].classes = next.clone()
+        vm.dom_nodes[idx].attrs.insert("class", next.clone())
+        vm.dom_ops.push(.SetAttr { node: nid, name: "class", value: move next })
+        return .Normal(.Undefined)
+    }
+    if method == "toggle" {
+        if node_has_class(cur, cls) {
+            let a = Vec.new()
+            a.push(JsValue.Str(cls.clone()))
+            let _ = call_classlist_method(mut vm, nid, "remove", move a)
+            return .Normal(.Bool(false))
+        }
+        let a = Vec.new()
+        a.push(JsValue.Str(cls.clone()))
+        let _ = call_classlist_method(mut vm, nid, "add", move a)
+        return .Normal(.Bool(true))
+    }
+    .Throw(.Str("TypeError: classList.${method} is not a function"))
+}
+
+// =========================================================================
+// JSON.stringify / JSON.parse
+// =========================================================================
+
+fn json_stringify_value(vm: Vm, v: JsValue, depth: u64) -> str {
+    if depth > 64u64 {
+        return "null"
+    }
+    match v {
+        .Undefined => "null",
+        .Null => "null",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Number(n) => {
+            if std.f64.is_nan(n) || std.f64.is_infinite(n) {
+                "null"
+            } else {
+                number_to_str(n)
+            }
+        },
+        .Str(s) => escape_json_str(s),
+        .Array(aid) => {
+            if aid >= vm.arrays.len() {
+                return "[]"
+            }
+            let out = "["
+            let items = vm.arrays[aid].clone()
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(json_stringify_value(vm, items[i].clone(), depth + 1u64))
+                i = i + 1u64
+            }
+            out.push("]")
+            out
+        },
+        .Object(oid) => {
+            if oid >= vm.objects.len() {
+                return "{}"
+            }
+            let out = "{"
+            let keys = vm.objects[oid].props.keys()
+            let emitted = 0u64
+            let i = 0u64
+            while i < keys.len() {
+                let k = keys[i].clone()
+                if vm.objects[oid].props.get_cloned_str(k) is .Some(val) {
+                    if !(val is .Undefined) && !(val is .Function(_)) && !(val is .NativeFn(_)) {
+                        if emitted > 0u64 { out.push(",") }
+                        out.push(escape_json_str(k))
+                        out.push(":")
+                        out.push(json_stringify_value(vm, val, depth + 1u64))
+                        emitted = emitted + 1u64
+                    }
+                }
+                i = i + 1u64
+            }
+            out.push("}")
+            out
+        },
+        _ => "null",
+    }
+}
+
+struct JsonParser {
+    src: str,
+    pos: u64,
+    err: Option<str>,
+}
+
+fn jp_skip_ws(mut jp: JsonParser) {
+    let n = jp.src.len()
+    while jp.pos < n {
+        let b = jp.src.byte(jp.pos)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            jp.pos = jp.pos + 1u64
+        } else {
+            break
+        }
+    }
+}
+
+fn jp_parse_string(mut jp: JsonParser) -> str {
+    let n = jp.src.len()
+    if jp.pos >= n || jp.src.byte(jp.pos) != 34u8 {
+        jp.err = .Some("SyntaxError: Expected '\"' in JSON")
+        return ""
+    }
+    jp.pos = jp.pos + 1u64
+    let out = std.bytes.Bytes.new()
+    while jp.pos < n {
+        let b = jp.src.byte(jp.pos)
+        if b == 34u8 {
+            jp.pos = jp.pos + 1u64
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+        if b == 92u8 {
+            jp.pos = jp.pos + 1u64
+            if jp.pos >= n { break }
+            let e = jp.src.byte(jp.pos)
+            jp.pos = jp.pos + 1u64
+            if e == 34u8 { out.push_byte(34u8) }
+            else if e == 92u8 { out.push_byte(92u8) }
+            else if e == 47u8 { out.push_byte(47u8) }
+            else if e == 110u8 { out.push_byte(10u8) }
+            else if e == 114u8 { out.push_byte(13u8) }
+            else if e == 116u8 { out.push_byte(9u8) }
+            else if e == 98u8 { out.push_byte(8u8) }
+            else if e == 102u8 { out.push_byte(12u8) }
+            else if e == 117u8 && jp.pos + 3u64 < n {
+                let h1 = hex_digit_val(jp.src.byte(jp.pos))
+                let h2 = hex_digit_val(jp.src.byte(jp.pos + 1u64))
+                let h3 = hex_digit_val(jp.src.byte(jp.pos + 2u64))
+                let h4 = hex_digit_val(jp.src.byte(jp.pos + 3u64))
+                if h1 >= 0i64 && h2 >= 0i64 && h3 >= 0i64 && h4 >= 0i64 {
+                    let code = (h1 * 4096i64 + h2 * 256i64 + h3 * 16i64 + h4).to_u32()
+                    jp.pos = jp.pos + 4u64
+                    out.push_str(std.text.from_scalar(code))
+                } else {
+                    jp.err = .Some("SyntaxError: Invalid unicode escape in JSON")
+                }
+            } else {
+                out.push_byte(e)
+            }
+        } else {
+            out.push_byte(b)
+            jp.pos = jp.pos + 1u64
+        }
+    }
+    jp.err = .Some("SyntaxError: Unterminated JSON string")
+    ""
+}
+
+fn jp_parse_value(mut jp: JsonParser, mut vm: Vm, depth: u64) -> JsValue {
+    if depth > 64u64 {
+        jp.err = .Some("SyntaxError: JSON nesting too deep")
+        return .Undefined
+    }
+    jp_skip_ws(mut jp)
+    let n = jp.src.len()
+    if jp.pos >= n {
+        jp.err = .Some("SyntaxError: Unexpected end of JSON input")
+        return .Undefined
+    }
+    let b = jp.src.byte(jp.pos)
+    if b == 34u8 {
+        return .Str(jp_parse_string(mut jp))
+    }
+    if b == 123u8 {
+        jp.pos = jp.pos + 1u64
+        let oid = alloc_object(mut vm)
+        jp_skip_ws(mut jp)
+        if jp.pos < n && jp.src.byte(jp.pos) == 125u8 {
+            jp.pos = jp.pos + 1u64
+            return .Object(oid)
+        }
+        while jp.err is .None {
+            jp_skip_ws(mut jp)
+            let key = jp_parse_string(mut jp)
+            jp_skip_ws(mut jp)
+            if jp.pos >= n || jp.src.byte(jp.pos) != 58u8 {
+                jp.err = .Some("SyntaxError: Expected ':' in JSON object")
+                break
+            }
+            jp.pos = jp.pos + 1u64
+            let val = jp_parse_value(mut jp, mut vm, depth + 1u64)
+            vm.objects[oid].props.insert(move key, move val)
+            jp_skip_ws(mut jp)
+            if jp.pos < n && jp.src.byte(jp.pos) == 44u8 {
+                jp.pos = jp.pos + 1u64
+            } else if jp.pos < n && jp.src.byte(jp.pos) == 125u8 {
+                jp.pos = jp.pos + 1u64
+                break
+            } else {
+                jp.err = .Some("SyntaxError: Expected ',' or '}' in JSON object")
+                break
+            }
+        }
+        return .Object(oid)
+    }
+    if b == 91u8 {
+        jp.pos = jp.pos + 1u64
+        let items = Vec.new()
+        jp_skip_ws(mut jp)
+        if jp.pos < n && jp.src.byte(jp.pos) == 93u8 {
+            jp.pos = jp.pos + 1u64
+            return .Array(alloc_array(mut vm, move items))
+        }
+        while jp.err is .None {
+            items.push(jp_parse_value(mut jp, mut vm, depth + 1u64))
+            jp_skip_ws(mut jp)
+            if jp.pos < n && jp.src.byte(jp.pos) == 44u8 {
+                jp.pos = jp.pos + 1u64
+            } else if jp.pos < n && jp.src.byte(jp.pos) == 93u8 {
+                jp.pos = jp.pos + 1u64
+                break
+            } else {
+                jp.err = .Some("SyntaxError: Expected ',' or ']' in JSON array")
+                break
+            }
+        }
+        return .Array(alloc_array(mut vm, move items))
+    }
+    if b == 116u8 && std.text.matches_at(jp.src, jp.pos, "true") {
+        jp.pos = jp.pos + 4u64
+        return .Bool(true)
+    }
+    if b == 102u8 && std.text.matches_at(jp.src, jp.pos, "false") {
+        jp.pos = jp.pos + 5u64
+        return .Bool(false)
+    }
+    if b == 110u8 && std.text.matches_at(jp.src, jp.pos, "null") {
+        jp.pos = jp.pos + 4u64
+        return .Null
+    }
+    if b == 45u8 || std.text.is_ascii_digit(b) {
+        let start = jp.pos
+        if b == 45u8 { jp.pos = jp.pos + 1u64 }
+        while jp.pos < n && std.text.is_ascii_digit(jp.src.byte(jp.pos)) {
+            jp.pos = jp.pos + 1u64
+        }
+        if jp.pos < n && jp.src.byte(jp.pos) == 46u8 {
+            jp.pos = jp.pos + 1u64
+            while jp.pos < n && std.text.is_ascii_digit(jp.src.byte(jp.pos)) {
+                jp.pos = jp.pos + 1u64
+            }
+        }
+        if jp.pos < n && (jp.src.byte(jp.pos) == 101u8 || jp.src.byte(jp.pos) == 69u8) {
+            jp.pos = jp.pos + 1u64
+            if jp.pos < n && (jp.src.byte(jp.pos) == 43u8 || jp.src.byte(jp.pos) == 45u8) {
+                jp.pos = jp.pos + 1u64
+            }
+            while jp.pos < n && std.text.is_ascii_digit(jp.src.byte(jp.pos)) {
+                jp.pos = jp.pos + 1u64
+            }
+        }
+        let num_s = bytes_slice_to_str(jp.src, start, jp.pos)
+        let nv = try {
+            std.num.parse_f64(num_s)?
+        } catch {
+            std.Malformed { .. } => {
+                jp.err = .Some("SyntaxError: Invalid number in JSON")
+                std.f64.NAN
+            },
+        }
+        return .Number(nv)
+    }
+    jp.err = .Some("SyntaxError: Unexpected token in JSON")
+    .Undefined
+}
+
+fn json_parse_js(mut vm: Vm, s: str) -> Flow {
+    let jp = JsonParser { src: s.clone(), pos: 0u64, err: .None }
+    let v = jp_parse_value(mut jp, mut vm, 0u64)
+    jp_skip_ws(mut jp)
+    if jp.err is .None && jp.pos < jp.src.len() {
+        jp.err = .Some("SyntaxError: Unexpected trailing characters in JSON")
+    }
+    if jp.err is .Some(msg) {
+        return .Throw(.Str(move msg))
+    }
+    .Normal(move v)
+}

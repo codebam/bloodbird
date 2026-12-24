@@ -1,0 +1,855 @@
+namespace libgfx
+
+@derive(Copy, Eq)
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+pub fn Rgba.rgb(r: u8, g: u8, b: u8) -> Rgba {
+    Rgba { r, g, b, a: 255u8 }
+}
+
+pub fn Rgba.rgba(r: u8, g: u8, b: u8, a: u8) -> Rgba {
+    Rgba { r, g, b, a }
+}
+
+pub fn Rgba.white() -> Rgba {
+    Rgba { r: 255u8, g: 255u8, b: 255u8, a: 255u8 }
+}
+
+pub fn Rgba.black() -> Rgba {
+    Rgba { r: 0u8, g: 0u8, b: 0u8, a: 255u8 }
+}
+
+pub fn Rgba.transparent() -> Rgba {
+    Rgba { r: 0u8, g: 0u8, b: 0u8, a: 0u8 }
+}
+
+@derive(Copy)
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+pub struct GfxError {
+    pub message: str,
+}
+
+pub enum PaintCmd {
+    FillRect { rect: Rect, color: Rgba },
+    StrokeRect { rect: Rect, color: Rgba, thickness: f64 },
+    FillRoundedRect { rect: Rect, radius: f64, color: Rgba },
+    StrokeRoundedRect { rect: Rect, radius: f64, color: Rgba, thickness: f64 },
+    DrawText { x: f64, y: f64, text: str, color: Rgba, font_size: f64, bold: bool, underline: bool },
+    DrawImage { rect: Rect, image_idx: u64 },
+    DrawLine { x1: f64, y1: f64, x2: f64, y2: f64, color: Rgba, thickness: f64 },
+    PushClip { rect: Rect },
+    PopClip,
+}
+
+pub struct DisplayList {
+    pub commands: Vec<PaintCmd>,
+    pub images: Vec<DecodedImage>,
+}
+
+pub fn DisplayList.new() -> DisplayList {
+    DisplayList {
+        commands: Vec.new<PaintCmd>(),
+        images: Vec.new<DecodedImage>(),
+    }
+}
+
+pub fn DisplayList.push(mut dl: DisplayList, move cmd: PaintCmd) {
+    dl.commands.push(move cmd)
+}
+
+pub fn DisplayList.add_image(mut dl: DisplayList, move img: DecodedImage) -> u64 {
+    let idx = dl.images.len()
+    dl.images.push(move img)
+    idx
+}
+
+pub struct Framebuffer {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+pub fn Framebuffer.new(width: u32, height: u32, clear: Rgba) -> Framebuffer {
+    let total = width.to_u64() * height.to_u64() * 4u64
+    let pixels = Vec.filled<u8>(total, 0u8)
+    let fb = Framebuffer { width, height, pixels: move pixels }
+    Framebuffer.clear(mut fb, clear)
+    fb
+}
+
+pub fn Framebuffer.clear(mut fb: Framebuffer, color: Rgba) {
+    let total_px = fb.width.to_u64() * fb.height.to_u64()
+    if color.r == color.g && color.g == color.b && color.b == color.a {
+        let byte_count = total_px * 4u64
+        let i = 0u64
+        while i < byte_count {
+            fb.pixels[i] = color.r
+            i = i + 1u64
+        }
+        return
+    }
+    let i = 0u64
+    while i < total_px {
+        let off = i * 4u64
+        fb.pixels[off] = color.r
+        fb.pixels[off + 1u64] = color.g
+        fb.pixels[off + 2u64] = color.b
+        fb.pixels[off + 3u64] = color.a
+        i = i + 1u64
+    }
+}
+
+priv fn clamp_u8_f64(v: f64) -> u8 {
+    if v <= 0.0f64 {
+        0u8
+    } else if v >= 255.0f64 {
+        255u8
+    } else {
+        (v + 0.5f64).to_i32().to_u8()
+    }
+}
+
+priv fn blend_rgba(dst: Rgba, src: Rgba) -> Rgba {
+    if src.a == 0u8 {
+        return dst
+    }
+    if src.a == 255u8 {
+        return src
+    }
+    if dst.a == 0u8 {
+        return src
+    }
+    if dst.a == 255u8 {
+        let sa = src.a.to_u32()
+        let inv = 255u32 - sa
+        let r = ((src.r.to_u32() * sa + dst.r.to_u32() * inv + 127u32) / 255u32).to_u8()
+        let g = ((src.g.to_u32() * sa + dst.g.to_u32() * inv + 127u32) / 255u32).to_u8()
+        let b = ((src.b.to_u32() * sa + dst.b.to_u32() * inv + 127u32) / 255u32).to_u8()
+        return Rgba { r, g, b, a: 255u8 }
+    }
+    let sa = src.a.to_f64() / 255.0f64
+    let da = dst.a.to_f64() / 255.0f64
+    let inv = 1.0f64 - sa
+    let out_a = sa + da * inv
+    if out_a <= 0.0f64 {
+        return Rgba.transparent()
+    }
+    let inv_a = 1.0f64 / out_a
+    let r = clamp_u8_f64((src.r.to_f64() * sa + dst.r.to_f64() * da * inv) * inv_a)
+    let g = clamp_u8_f64((src.g.to_f64() * sa + dst.g.to_f64() * da * inv) * inv_a)
+    let b = clamp_u8_f64((src.b.to_f64() * sa + dst.b.to_f64() * da * inv) * inv_a)
+    let a = clamp_u8_f64(out_a * 255.0f64)
+    Rgba { r, g, b, a }
+}
+
+priv fn scale_alpha(color: Rgba, coverage: f64) -> Rgba {
+    if coverage <= 0.0f64 {
+        return Rgba.transparent()
+    }
+    if coverage >= 1.0f64 {
+        return color
+    }
+    let a = clamp_u8_f64(color.a.to_f64() * coverage)
+    Rgba { r: color.r, g: color.g, b: color.b, a }
+}
+
+pub fn Framebuffer.set_pixel(mut fb: Framebuffer, x: i32, y: i32, color: Rgba) {
+    if x < 0i32 || y < 0i32 {
+        return
+    }
+    let ux = x.to_u32()
+    let uy = y.to_u32()
+    if ux >= fb.width || uy >= fb.height {
+        return
+    }
+    let off = (uy.to_u64() * fb.width.to_u64() + ux.to_u64()) * 4u64
+    if off + 3u64 >= fb.pixels.len() {
+        return
+    }
+    if color.a == 0u8 {
+        return
+    }
+    if color.a == 255u8 {
+        fb.pixels[off] = color.r
+        fb.pixels[off + 1u64] = color.g
+        fb.pixels[off + 2u64] = color.b
+        fb.pixels[off + 3u64] = 255u8
+        return
+    }
+    let dst = Rgba {
+        r: fb.pixels[off],
+        g: fb.pixels[off + 1u64],
+        b: fb.pixels[off + 2u64],
+        a: fb.pixels[off + 3u64],
+    }
+    let out = blend_rgba(dst, color)
+    fb.pixels[off] = out.r
+    fb.pixels[off + 1u64] = out.g
+    fb.pixels[off + 2u64] = out.b
+    fb.pixels[off + 3u64] = out.a
+}
+
+pub fn Framebuffer.get_pixel(fb: Framebuffer, x: i32, y: i32) -> Rgba {
+    if x < 0i32 || y < 0i32 {
+        return Rgba.transparent()
+    }
+    let ux = x.to_u32()
+    let uy = y.to_u32()
+    if ux >= fb.width || uy >= fb.height {
+        return Rgba.transparent()
+    }
+    let off = (uy.to_u64() * fb.width.to_u64() + ux.to_u64()) * 4u64
+    if off + 3u64 >= fb.pixels.len() {
+        return Rgba.transparent()
+    }
+    Rgba {
+        r: fb.pixels[off],
+        g: fb.pixels[off + 1u64],
+        b: fb.pixels[off + 2u64],
+        a: fb.pixels[off + 3u64],
+    }
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0f64 { -x } else { x }
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if !(x >= lo) { lo } else if x > hi { hi } else { x }
+}
+
+priv fn floor_i32(x: f64) -> i32 {
+    if !(x >= -2147483000.0f64) {
+        return -2147483000i32
+    }
+    if x >= 2147483000.0f64 {
+        return 2147483000i32
+    }
+    let i = x.to_i32()
+    if i.to_f64() > x { i - 1i32 } else { i }
+}
+
+priv fn ceil_i32(x: f64) -> i32 {
+    if !(x >= -2147483000.0f64) {
+        return -2147483000i32
+    }
+    if x >= 2147483000.0f64 {
+        return 2147483000i32
+    }
+    let i = x.to_i32()
+    if i.to_f64() < x { i + 1i32 } else { i }
+}
+
+priv fn sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0f64 {
+        return 0.0f64
+    }
+    let g = x
+    if g < 1.0f64 {
+        g = 1.0f64
+    }
+    let i = 0i32
+    while i < 16i32 {
+        let next = 0.5f64 * (g + x / g)
+        if abs_f64(next - g) <= next * 1.0e-12f64 {
+            return next
+        }
+        g = next
+        i = i + 1i32
+    }
+    g
+}
+
+@derive(Copy)
+priv struct ClipRect {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+priv fn clip_intersect(a: ClipRect, b: ClipRect) -> ClipRect {
+    let x0 = std.num.max<i32>(a.x0, b.x0)
+    let y0 = std.num.max<i32>(a.y0, b.y0)
+    let x1 = std.num.min<i32>(a.x1, b.x1)
+    let y1 = std.num.min<i32>(a.y1, b.y1)
+    if x1 < x0 { x1 = x0 }
+    if y1 < y0 { y1 = y0 }
+    ClipRect { x0, y0, x1, y1 }
+}
+
+priv fn rect_to_clip(r: Rect, max_w: i32, max_h: i32) -> ClipRect {
+    let x0 = std.num.clamp<i32>(floor_i32(r.x), 0i32, max_w)
+    let y0 = std.num.clamp<i32>(floor_i32(r.y), 0i32, max_h)
+    let x1 = std.num.clamp<i32>(ceil_i32(r.x + r.w), 0i32, max_w)
+    let y1 = std.num.clamp<i32>(ceil_i32(r.y + r.h), 0i32, max_h)
+    if x1 < x0 { x1 = x0 }
+    if y1 < y0 { y1 = y0 }
+    ClipRect { x0, y0, x1, y1 }
+}
+
+priv fn rounded_rect_sdf(px: f64, py: f64, rect: Rect, radius: f64) -> f64 {
+    let hw = rect.w * 0.5f64
+    let hh = rect.h * 0.5f64
+    let cx = rect.x + hw
+    let cy = rect.y + hh
+    let hx = hw - radius
+    let hy = hh - radius
+    let dx = abs_f64(px - cx) - hx
+    let dy = abs_f64(py - cy) - hy
+    let ox = max_f64(dx, 0.0f64)
+    let oy = max_f64(dy, 0.0f64)
+    let outside = sqrt_f64(ox * ox + oy * oy)
+    let inside = min_f64(max_f64(dx, dy), 0.0f64)
+    outside + inside - radius
+}
+
+priv fn fill_rect_clipped(mut fb: Framebuffer, rect: Rect, color: Rgba, clip: ClipRect) {
+    if rect.w <= 0.0f64 || rect.h <= 0.0f64 || color.a == 0u8 {
+        return
+    }
+    let rx0 = std.num.max<i32>(floor_i32(rect.x), clip.x0)
+    let ry0 = std.num.max<i32>(floor_i32(rect.y), clip.y0)
+    let rx1 = std.num.min<i32>(ceil_i32(rect.x + rect.w), clip.x1)
+    let ry1 = std.num.min<i32>(ceil_i32(rect.y + rect.h), clip.y1)
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return
+    }
+    let y = ry0
+    while y < ry1 {
+        let x = rx0
+        while x < rx1 {
+            Framebuffer.set_pixel(mut fb, x, y, color)
+            x = x + 1i32
+        }
+        y = y + 1i32
+    }
+}
+
+priv fn stroke_rect_clipped(mut fb: Framebuffer, rect: Rect, color: Rgba, thickness: f64, clip: ClipRect) {
+    if thickness <= 0.0f64 || rect.w <= 0.0f64 || rect.h <= 0.0f64 || color.a == 0u8 {
+        return
+    }
+    let t = min_f64(thickness, min_f64(rect.w, rect.h))
+    let top_h = t
+    fill_rect_clipped(mut fb, Rect { x: rect.x, y: rect.y, w: rect.w, h: top_h }, color, clip)
+    let rem_h = rect.h - top_h
+    if rem_h > 0.0f64 {
+        let bot_h = min_f64(t, rem_h)
+        fill_rect_clipped(mut fb, Rect { x: rect.x, y: rect.y + rect.h - bot_h, w: rect.w, h: bot_h }, color, clip)
+        let mid_h = rem_h - bot_h
+        if mid_h > 0.0f64 {
+            let side_w = min_f64(t, rect.w)
+            fill_rect_clipped(mut fb, Rect { x: rect.x, y: rect.y + top_h, w: side_w, h: mid_h }, color, clip)
+            let rem_w = rect.w - side_w
+            if rem_w > 0.0f64 {
+                let right_w = min_f64(t, rem_w)
+                fill_rect_clipped(mut fb, Rect { x: rect.x + rect.w - right_w, y: rect.y + top_h, w: right_w, h: mid_h }, color, clip)
+            }
+        }
+    }
+}
+
+priv fn fill_rounded_rect_clipped(mut fb: Framebuffer, rect: Rect, radius: f64, color: Rgba, clip: ClipRect) {
+    if rect.w <= 0.0f64 || rect.h <= 0.0f64 || color.a == 0u8 {
+        return
+    }
+    let max_r = min_f64(rect.w, rect.h) * 0.5f64
+    let r = clamp_f64(radius, 0.0f64, max_r)
+    if r <= 0.0f64 {
+        fill_rect_clipped(mut fb, rect, color, clip)
+        return
+    }
+    let rx0 = std.num.max<i32>(floor_i32(rect.x) - 1i32, clip.x0)
+    let ry0 = std.num.max<i32>(floor_i32(rect.y) - 1i32, clip.y0)
+    let rx1 = std.num.min<i32>(ceil_i32(rect.x + rect.w) + 1i32, clip.x1)
+    let ry1 = std.num.min<i32>(ceil_i32(rect.y + rect.h) + 1i32, clip.y1)
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return
+    }
+    let y = ry0
+    while y < ry1 {
+        let py = y.to_f64() + 0.5f64
+        let x = rx0
+        while x < rx1 {
+            let px = x.to_f64() + 0.5f64
+            let dist = rounded_rect_sdf(px, py, rect, r)
+            let cov = clamp_f64(0.5f64 - dist, 0.0f64, 1.0f64)
+            if cov > 0.0f64 {
+                Framebuffer.set_pixel(mut fb, x, y, scale_alpha(color, cov))
+            }
+            x = x + 1i32
+        }
+        y = y + 1i32
+    }
+}
+
+priv fn stroke_rounded_rect_clipped(mut fb: Framebuffer, rect: Rect, radius: f64, color: Rgba, thickness: f64, clip: ClipRect) {
+    if thickness <= 0.0f64 || rect.w <= 0.0f64 || rect.h <= 0.0f64 || color.a == 0u8 {
+        return
+    }
+    let max_r = min_f64(rect.w, rect.h) * 0.5f64
+    let r = clamp_f64(radius, 0.0f64, max_r)
+    if r <= 0.0f64 {
+        stroke_rect_clipped(mut fb, rect, color, thickness, clip)
+        return
+    }
+    let t = min_f64(thickness, min_f64(rect.w, rect.h))
+    let ht = t * 0.5f64
+    let rx0 = std.num.max<i32>(floor_i32(rect.x) - 1i32, clip.x0)
+    let ry0 = std.num.max<i32>(floor_i32(rect.y) - 1i32, clip.y0)
+    let rx1 = std.num.min<i32>(ceil_i32(rect.x + rect.w) + 1i32, clip.x1)
+    let ry1 = std.num.min<i32>(ceil_i32(rect.y + rect.h) + 1i32, clip.y1)
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return
+    }
+    let y = ry0
+    while y < ry1 {
+        let py = y.to_f64() + 0.5f64
+        let x = rx0
+        while x < rx1 {
+            let px = x.to_f64() + 0.5f64
+            let outer_d = rounded_rect_sdf(px, py, rect, r)
+            let border_d = abs_f64(outer_d + ht) - ht
+            let cov = clamp_f64(0.5f64 - border_d, 0.0f64, 1.0f64)
+            if cov > 0.0f64 {
+                Framebuffer.set_pixel(mut fb, x, y, scale_alpha(color, cov))
+            }
+            x = x + 1i32
+        }
+        y = y + 1i32
+    }
+}
+
+priv fn draw_line_clipped(mut fb: Framebuffer, x1: f64, y1: f64, x2: f64, y2: f64, color: Rgba, thickness: f64, clip: ClipRect) {
+    if thickness <= 0.0f64 || color.a == 0u8 {
+        return
+    }
+    let half_t = thickness * 0.5f64
+    let pad = half_t + 1.5f64
+    let rx0 = std.num.max<i32>(floor_i32(min_f64(x1, x2) - pad), clip.x0)
+    let ry0 = std.num.max<i32>(floor_i32(min_f64(y1, y2) - pad), clip.y0)
+    let rx1 = std.num.min<i32>(ceil_i32(max_f64(x1, x2) + pad), clip.x1)
+    let ry1 = std.num.min<i32>(ceil_i32(max_f64(y1, y2) + pad), clip.y1)
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return
+    }
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let len2 = dx * dx + dy * dy
+    let y = ry0
+    while y < ry1 {
+        let py = y.to_f64() + 0.5f64
+        let x = rx0
+        while x < rx1 {
+            let px = x.to_f64() + 0.5f64
+            let t = if len2 > 0.0f64 {
+                clamp_f64(((px - x1) * dx + (py - y1) * dy) / len2, 0.0f64, 1.0f64)
+            } else {
+                0.0f64
+            }
+            let nx = x1 + t * dx
+            let ny = y1 + t * dy
+            let ddx = px - nx
+            let ddy = py - ny
+            let dist = sqrt_f64(ddx * ddx + ddy * ddy) - half_t
+            let cov = clamp_f64(0.5f64 - dist, 0.0f64, 1.0f64)
+            if cov > 0.0f64 {
+                Framebuffer.set_pixel(mut fb, x, y, scale_alpha(color, cov))
+            }
+            x = x + 1i32
+        }
+        y = y + 1i32
+    }
+}
+
+priv fn glyph_pixel_coverage(glyph_idx: u64, gx: f64, gy: f64, scale: f64, bold: bool, px: i32, py: i32) -> f64 {
+    let p_x0 = px.to_f64()
+    let p_x1 = p_x0 + 1.0f64
+    let p_y0 = py.to_f64()
+    let p_y1 = p_y0 + 1.0f64
+    let bold_shift = if bold { max_f64(1.0f64, scale) } else { 0.0f64 }
+    let r0 = std.num.max<i32>(floor_i32((p_y0 - gy) / scale), 0i32)
+    let r1 = std.num.min<i32>(ceil_i32((p_y1 - gy) / scale), GLYPH_ROWS)
+    let c0 = std.num.max<i32>(floor_i32((p_x0 - gx - bold_shift) / scale), 0i32)
+    let c1 = std.num.min<i32>(ceil_i32((p_x1 - gx) / scale), GLYPH_COLS)
+    let max_cov = 0.0f64
+    let row = r0
+    while row < r1 {
+        let bits = glyph_row_bits(glyph_idx, row)
+        if bits != 0u8 {
+            let cy0 = gy + row.to_f64() * scale
+            let cy1 = cy0 + scale
+            let oy = min_f64(p_y1, cy1) - max_f64(p_y0, cy0)
+            if oy > 0.0f64 {
+                let col = c0
+                while col < c1 {
+                    let mask = 1u32 << (4u32 - col.to_u32())
+                    if (bits.to_u32() & mask) != 0u32 {
+                        let cx0 = gx + col.to_f64() * scale
+                        let cx1 = cx0 + scale + bold_shift
+                        let ox = min_f64(p_x1, cx1) - max_f64(p_x0, cx0)
+                        if ox > 0.0f64 {
+                            let cov = ox * oy
+                            if cov > max_cov {
+                                max_cov = cov
+                            }
+                        }
+                    }
+                    col = col + 1i32
+                }
+            }
+        }
+        row = row + 1i32
+    }
+    clamp_f64(max_cov, 0.0f64, 1.0f64)
+}
+
+priv fn draw_text_clipped(
+    mut fb: Framebuffer,
+    x: f64,
+    y: f64,
+    text: str,
+    color: Rgba,
+    font_size: f64,
+    bold: bool,
+    underline: bool,
+    clip: ClipRect,
+) {
+    if font_size <= 0.0f64 || color.a == 0u8 {
+        return
+    }
+    let scale = font_size / GLYPH_BASE_HEIGHT
+    let adv = glyph_advance_px(font_size, bold)
+    let bold_shift = if bold { max_f64(1.0f64, scale) } else { 0.0f64 }
+    let cur_x = x
+    for ch in text.chars() {
+        if ch == 9u32 {
+            cur_x = cur_x + adv * 4.0f64
+        } else if ch >= 32u32 {
+            if ch != 32u32 && ch != 0x00A0u32 {
+                let glyph_idx = map_codepoint_to_glyph_idx(ch)
+                let gx0 = std.num.max<i32>(floor_i32(cur_x), clip.x0)
+                let gy0 = std.num.max<i32>(floor_i32(y), clip.y0)
+                let gx1 = std.num.min<i32>(ceil_i32(cur_x + GLYPH_COLS.to_f64() * scale + bold_shift), clip.x1)
+                let gy1 = std.num.min<i32>(ceil_i32(y + GLYPH_ROWS.to_f64() * scale), clip.y1)
+                if gx1 > gx0 && gy1 > gy0 {
+                    let py = gy0
+                    while py < gy1 {
+                        let px = gx0
+                        while px < gx1 {
+                            let cov = glyph_pixel_coverage(glyph_idx, cur_x, y, scale, bold, px, py)
+                            if cov > 0.0f64 {
+                                Framebuffer.set_pixel(mut fb, px, py, scale_alpha(color, cov))
+                            }
+                            px = px + 1i32
+                        }
+                        py = py + 1i32
+                    }
+                }
+            }
+            cur_x = cur_x + adv
+        }
+    }
+    if underline && cur_x > x {
+        let ul_h = max_f64(1.0f64, scale * 0.6f64)
+        let ul_y = y + 7.25f64 * scale
+        fill_rect_clipped(mut fb, Rect { x, y: ul_y, w: cur_x - x, h: ul_h }, color, clip)
+    }
+}
+
+priv fn image_sample_rgba(img: DecodedImage, sx: i32, sy: i32) -> Rgba {
+    let w = img.width.to_i32()
+    let h = img.height.to_i32()
+    let cx = std.num.clamp<i32>(sx, 0i32, w - 1i32)
+    let cy = std.num.clamp<i32>(sy, 0i32, h - 1i32)
+    let off = (cy.to_u64() * img.width.to_u64() + cx.to_u64()) * 4u64
+    if off + 3u64 >= img.pixels.len() {
+        return Rgba.transparent()
+    }
+    Rgba {
+        r: img.pixels[off],
+        g: img.pixels[off + 1u64],
+        b: img.pixels[off + 2u64],
+        a: img.pixels[off + 3u64],
+    }
+}
+
+priv fn image_sample_bilinear(img: DecodedImage, u: f64, v: f64) -> Rgba {
+    let max_x = (img.width - 1u32).to_f64()
+    let max_y = (img.height - 1u32).to_f64()
+    let fx = clamp_f64(u, 0.0f64, max_x)
+    let fy = clamp_f64(v, 0.0f64, max_y)
+    let x0 = floor_i32(fx)
+    let y0 = floor_i32(fy)
+    let x1 = std.num.min<i32>(x0 + 1i32, img.width.to_i32() - 1i32)
+    let y1 = std.num.min<i32>(y0 + 1i32, img.height.to_i32() - 1i32)
+    let tx = fx - x0.to_f64()
+    let ty = fy - y0.to_f64()
+    let c00 = image_sample_rgba(img, x0, y0)
+    let c10 = image_sample_rgba(img, x1, y0)
+    let c01 = image_sample_rgba(img, x0, y1)
+    let c11 = image_sample_rgba(img, x1, y1)
+    let w00 = (1.0f64 - tx) * (1.0f64 - ty)
+    let w10 = tx * (1.0f64 - ty)
+    let w01 = (1.0f64 - tx) * ty
+    let w11 = tx * ty
+    let a = c00.a.to_f64() * w00 + c10.a.to_f64() * w10 + c01.a.to_f64() * w01 + c11.a.to_f64() * w11
+    if a <= 0.0f64 {
+        return Rgba.transparent()
+    }
+    let pa00 = c00.a.to_f64() * w00
+    let pa10 = c10.a.to_f64() * w10
+    let pa01 = c01.a.to_f64() * w01
+    let pa11 = c11.a.to_f64() * w11
+    let inv_a = 1.0f64 / a
+    let r = clamp_u8_f64((c00.r.to_f64() * pa00 + c10.r.to_f64() * pa10 + c01.r.to_f64() * pa01 + c11.r.to_f64() * pa11) * inv_a)
+    let g = clamp_u8_f64((c00.g.to_f64() * pa00 + c10.g.to_f64() * pa10 + c01.g.to_f64() * pa01 + c11.g.to_f64() * pa11) * inv_a)
+    let b = clamp_u8_f64((c00.b.to_f64() * pa00 + c10.b.to_f64() * pa10 + c01.b.to_f64() * pa01 + c11.b.to_f64() * pa11) * inv_a)
+    Rgba { r, g, b, a: clamp_u8_f64(a) }
+}
+
+priv fn draw_image_clipped(mut fb: Framebuffer, rect: Rect, img: DecodedImage, clip: ClipRect) {
+    if rect.w <= 0.0f64 || rect.h <= 0.0f64 || img.width == 0u32 || img.height == 0u32 {
+        return
+    }
+    let need = img.width.to_u64() * img.height.to_u64() * 4u64
+    if img.pixels.len() < need {
+        return
+    }
+    let rx0 = std.num.max<i32>(floor_i32(rect.x), clip.x0)
+    let ry0 = std.num.max<i32>(floor_i32(rect.y), clip.y0)
+    let rx1 = std.num.min<i32>(ceil_i32(rect.x + rect.w), clip.x1)
+    let ry1 = std.num.min<i32>(ceil_i32(rect.y + rect.h), clip.y1)
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return
+    }
+    let exact_1to1 = abs_f64(rect.w - img.width.to_f64()) < 1.0e-6f64
+        && abs_f64(rect.h - img.height.to_f64()) < 1.0e-6f64
+        && abs_f64(rect.x - floor_i32(rect.x).to_f64()) < 1.0e-6f64
+        && abs_f64(rect.y - floor_i32(rect.y).to_f64()) < 1.0e-6f64
+    if exact_1to1 {
+        let ox = floor_i32(rect.x)
+        let oy = floor_i32(rect.y)
+        let y = ry0
+        while y < ry1 {
+            let x = rx0
+            while x < rx1 {
+                let sample = image_sample_rgba(img, x - ox, y - oy)
+                Framebuffer.set_pixel(mut fb, x, y, sample)
+                x = x + 1i32
+            }
+            y = y + 1i32
+        }
+        return
+    }
+    let sx_ratio = img.width.to_f64() / rect.w
+    let sy_ratio = img.height.to_f64() / rect.h
+    let y = ry0
+    while y < ry1 {
+        let v = (y.to_f64() + 0.5f64 - rect.y) * sy_ratio - 0.5f64
+        let x = rx0
+        while x < rx1 {
+            let u = (x.to_f64() + 0.5f64 - rect.x) * sx_ratio - 0.5f64
+            let sample = image_sample_bilinear(img, u, v)
+            Framebuffer.set_pixel(mut fb, x, y, sample)
+            x = x + 1i32
+        }
+        y = y + 1i32
+    }
+}
+
+pub fn rasterize(dl: DisplayList, width: u32, height: u32, bg: Rgba) -> Framebuffer {
+    let fb = Framebuffer.new(width, height, bg)
+    if width == 0u32 || height == 0u32 {
+        return fb
+    }
+    let max_w = width.to_i32()
+    let max_h = height.to_i32()
+    let clips: Vec<ClipRect> = Vec.new<ClipRect>()
+    clips.push(ClipRect { x0: 0i32, y0: 0i32, x1: max_w, y1: max_h })
+    for cmd in dl.commands {
+        let clip = clips[clips.len() - 1u64]
+        match cmd {
+            .FillRect { rect, color } => fill_rect_clipped(mut fb, rect, color, clip),
+            .StrokeRect { rect, color, thickness } => stroke_rect_clipped(mut fb, rect, color, thickness, clip),
+            .FillRoundedRect { rect, radius, color } => fill_rounded_rect_clipped(mut fb, rect, radius, color, clip),
+            .StrokeRoundedRect { rect, radius, color, thickness } => stroke_rounded_rect_clipped(mut fb, rect, radius, color, thickness, clip),
+            .DrawText { x, y, text, color, font_size, bold, underline } => draw_text_clipped(mut fb, x, y, text, color, font_size, bold, underline, clip),
+            .DrawImage { rect, image_idx } => {
+                if image_idx < dl.images.len() {
+                    draw_image_clipped(mut fb, rect, dl.images[image_idx], clip)
+                }
+            },
+            .DrawLine { x1, y1, x2, y2, color, thickness } => draw_line_clipped(mut fb, x1, y1, x2, y2, color, thickness, clip),
+            .PushClip { rect } => {
+                let next = clip_intersect(clip, rect_to_clip(rect, max_w, max_h))
+                clips.push(next)
+            },
+            .PopClip => {
+                if clips.len() > 1u64 {
+                    let _ = try { clips.pop()? } catch { std.NotFound { .. } => ClipRect { x0: 0i32, y0: 0i32, x1: 0i32, y1: 0i32 } }
+                }
+            },
+        }
+    }
+    fb
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn starts_with_ci(bytes: [u8], pos: u64, pat: str) -> bool {
+    let plen = pat.len()
+    if pos + plen > bytes.len() {
+        return false
+    }
+    let i = 0u64
+    while i < plen {
+        if ascii_lower(bytes[pos + i]) != ascii_lower(pat.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn contains_svg_tag(bytes: [u8], start: u64) -> bool {
+    let limit = std.num.min<u64>(bytes.len(), start + 4096u64)
+    let i = start
+    while i + 4u64 <= limit {
+        if starts_with_ci(bytes, i, "<svg") {
+            if i + 4u64 == bytes.len() {
+                return true
+            }
+            let next = bytes[i + 4u64]
+            if next == 32u8 || next == 9u8 || next == 10u8 || next == 13u8 || next == 62u8 || next == 47u8 {
+                return true
+            }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn looks_like_svg(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    let i = 0u64
+    if n >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
+        i = 3u64
+    }
+    while i < n {
+        let b = bytes[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    if i >= n || bytes[i] != 60u8 {
+        return false
+    }
+    if starts_with_ci(bytes, i, "<svg") {
+        return true
+    }
+    if starts_with_ci(bytes, i, "<?xml") || starts_with_ci(bytes, i, "<!doctype") || starts_with_ci(bytes, i, "<!--") {
+        return contains_svg_tag(bytes, i)
+    }
+    false
+}
+
+pub fn decode_svg_bytes(bytes: [u8], width: u32, height: u32) -> Option<DecodedImage> {
+    if bytes.len() == 0u64 {
+        return .None
+    }
+    let surf = try {
+        svg.render(bytes, width.to_u64(), height.to_u64())?
+    } catch {
+        svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return .None,
+    }
+    if surf.width == 0u64 || surf.height == 0u64 || surf.width > 0xFFFF_FFFFu64 || surf.height > 0xFFFF_FFFFu64 {
+        return .None
+    }
+    let need = surf.width * surf.height * 4u64
+    if surf.pixels.len() < need {
+        return .None
+    }
+    .Some(DecodedImage {
+        width: surf.width.to_u32(),
+        height: surf.height.to_u32(),
+        pixels: move surf.pixels,
+    })
+}
+
+pub fn decode_image_bytes(bytes: [u8]) -> Option<DecodedImage> {
+    if bytes.len() == 0u64 {
+        return .None
+    }
+    let decoded = try {
+        image.decode(bytes, image.Caps.default())?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            return if looks_like_svg(bytes) { decode_svg_bytes(bytes, 0u32, 0u32) } else { .None }
+        },
+    }
+    .Some(DecodedImage {
+        width: decoded.w,
+        height: decoded.h,
+        pixels: move decoded.pixels,
+    })
+}
+
+pub fn encode_png(fb: Framebuffer) -> Vec<u8> fails { GfxError } {
+    if fb.width == 0u32 || fb.height == 0u32 {
+        fail GfxError { message: "cannot encode empty framebuffer" }
+    }
+    let need = fb.width.to_u64() * fb.height.to_u64() * 4u64
+    if fb.pixels.len() < need {
+        fail GfxError { message: "framebuffer pixel buffer too short" }
+    }
+    let src = image.Image {
+        w: fb.width,
+        h: fb.height,
+        pixels: fb.pixels.clone(),
+    }
+    try {
+        image.png_encode(src)?
+    } catch {
+        e => fail GfxError { message: "png encode failed: ${e}" },
+    }
+}
+
+pub fn save_png(fb: Framebuffer, path: str) needs { std.sys.Fs } fails { GfxError } {
+    let png = encode_png(fb)?
+    try {
+        std.sys.Fs.write(path, png)?
+    } catch {
+        e => fail GfxError { message: "failed to write ${path}: ${e}" },
+    }
+}

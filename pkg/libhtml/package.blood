@@ -1,0 +1,6 @@
+/// HTML5 tokenizer, tree builder, and arena DOM (port of Ladybird LibWeb/HTML + DOM).
+Package {
+    name: "libhtml"
+    src: "."
+    caps: []
+}

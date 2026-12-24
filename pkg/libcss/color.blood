@@ -1,0 +1,369 @@
+namespace libcss;
+
+// CSS color parser supporting hex, rgb/rgba, hsl/hsla, transparent, and named colors.
+
+fn parse_hex_color(hex: str) -> Option<Color> {
+    let n = hex.len()
+    if n == 3u64 {
+        let .Some(r) = hex_digit_val(hex.byte(0u64)) else { return .None }
+        let .Some(g) = hex_digit_val(hex.byte(1u64)) else { return .None }
+        let .Some(b) = hex_digit_val(hex.byte(2u64)) else { return .None }
+        return .Some(Color.rgb(r * 17u8, g * 17u8, b * 17u8))
+    }
+    if n == 4u64 {
+        let .Some(r) = hex_digit_val(hex.byte(0u64)) else { return .None }
+        let .Some(g) = hex_digit_val(hex.byte(1u64)) else { return .None }
+        let .Some(b) = hex_digit_val(hex.byte(2u64)) else { return .None }
+        let .Some(a) = hex_digit_val(hex.byte(3u64)) else { return .None }
+        return .Some(Color.rgba(r * 17u8, g * 17u8, b * 17u8, a * 17u8))
+    }
+    if n == 6u64 {
+        let .Some(r1) = hex_digit_val(hex.byte(0u64)) else { return .None }
+        let .Some(r2) = hex_digit_val(hex.byte(1u64)) else { return .None }
+        let .Some(g1) = hex_digit_val(hex.byte(2u64)) else { return .None }
+        let .Some(g2) = hex_digit_val(hex.byte(3u64)) else { return .None }
+        let .Some(b1) = hex_digit_val(hex.byte(4u64)) else { return .None }
+        let .Some(b2) = hex_digit_val(hex.byte(5u64)) else { return .None }
+        return .Some(Color.rgb(r1 * 16u8 + r2, g1 * 16u8 + g2, b1 * 16u8 + b2))
+    }
+    if n == 8u64 {
+        let .Some(r1) = hex_digit_val(hex.byte(0u64)) else { return .None }
+        let .Some(r2) = hex_digit_val(hex.byte(1u64)) else { return .None }
+        let .Some(g1) = hex_digit_val(hex.byte(2u64)) else { return .None }
+        let .Some(g2) = hex_digit_val(hex.byte(3u64)) else { return .None }
+        let .Some(b1) = hex_digit_val(hex.byte(4u64)) else { return .None }
+        let .Some(b2) = hex_digit_val(hex.byte(5u64)) else { return .None }
+        let .Some(a1) = hex_digit_val(hex.byte(6u64)) else { return .None }
+        let .Some(a2) = hex_digit_val(hex.byte(7u64)) else { return .None }
+        return .Some(Color.rgba(r1 * 16u8 + r2, g1 * 16u8 + g2, b1 * 16u8 + b2, a1 * 16u8 + a2))
+    }
+    .None
+}
+
+fn parse_rgb_channel(raw: str) -> Option<u8> {
+    let s = trim_ascii(raw)
+    if s.ends_with("%") {
+        let num_s = substr_safe(s, 0u64, s.len() - 1u64)
+        let .Some(v) = parse_f64_opt(num_s) else { return .None }
+        return .Some(round_u8(v * 255.0f64 / 100.0f64))
+    }
+    let .Some(v) = parse_f64_opt(s) else { return .None }
+    .Some(round_u8(v))
+}
+
+fn parse_alpha(raw: str) -> Option<u8> {
+    let s = trim_ascii(raw)
+    if s.ends_with("%") {
+        let num_s = substr_safe(s, 0u64, s.len() - 1u64)
+        let .Some(v) = parse_f64_opt(num_s) else { return .None }
+        return .Some(round_u8(clamp_f64(v / 100.0f64, 0.0f64, 1.0f64) * 255.0f64))
+    }
+    let .Some(v) = parse_f64_opt(s) else { return .None }
+    .Some(round_u8(clamp_f64(v, 0.0f64, 1.0f64) * 255.0f64))
+}
+
+fn split_func_args(args: str) -> (Vec<str>, Option<str>) {
+    let trimmed = trim_ascii(args)
+    if trimmed.contains(",") {
+        let parts = split_top_level(trimmed, 44u8)
+        let main: Vec<str> = Vec.new()
+        let alpha: Option<str> = .None
+        if parts.len() >= 3u64 {
+            main.push(parts[0u64].clone())
+            main.push(parts[1u64].clone())
+            main.push(parts[2u64].clone())
+            if parts.len() >= 4u64 {
+                alpha = .Some(parts[3u64].clone())
+            }
+        }
+        return (main, alpha)
+    }
+    // Modern CSS space-separated syntax: rgb(r g b / a)
+    let slash_pos = find_byte_from(trimmed, 47u8, 0u64)
+    if slash_pos is .Some(pos) {
+        let left = trim_ascii(substr_safe(trimmed, 0u64, pos))
+        let right = trim_ascii(substr_safe(trimmed, pos + 1u64, trimmed.len()))
+        return (split_ascii_ws(left), .Some(right))
+    }
+    (split_ascii_ws(trimmed), .None)
+}
+
+fn parse_rgb_func(args: str) -> Option<Color> {
+    let pair = split_func_args(args)
+    let parts = pair.0
+    let alpha_opt = pair.1
+    if parts.len() != 3u64 {
+        return .None
+    }
+    let .Some(r) = parse_rgb_channel(parts[0u64]) else { return .None }
+    let .Some(g) = parse_rgb_channel(parts[1u64]) else { return .None }
+    let .Some(b) = parse_rgb_channel(parts[2u64]) else { return .None }
+    let a = if alpha_opt is .Some(raw_a) {
+        let .Some(av) = parse_alpha(raw_a) else { return .None }
+        av
+    } else {
+        255u8
+    }
+    .Some(Color.rgba(r, g, b, a))
+}
+
+fn parse_hue_deg(raw: str) -> Option<f64> {
+    let s = ascii_lower(trim_ascii(raw))
+    if s.ends_with("deg") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 3u64)) else { return .None }
+        return .Some(v)
+    }
+    if s.ends_with("turn") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 4u64)) else { return .None }
+        return .Some(v * 360.0f64)
+    }
+    if s.ends_with("grad") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 4u64)) else { return .None }
+        return .Some(v * 0.9f64)
+    }
+    if s.ends_with("rad") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 3u64)) else { return .None }
+        return .Some(v * 57.29577951308232f64)
+    }
+    parse_f64_opt(s)
+}
+
+fn parse_percent_unit(raw: str) -> Option<f64> {
+    let s = trim_ascii(raw)
+    if s.ends_with("%") {
+        let .Some(v) = parse_f64_opt(substr_safe(s, 0u64, s.len() - 1u64)) else { return .None }
+        return .Some(clamp_f64(v / 100.0f64, 0.0f64, 1.0f64))
+    }
+    let .Some(v) = parse_f64_opt(s) else { return .None }
+    .Some(clamp_f64(v / 100.0f64, 0.0f64, 1.0f64))
+}
+
+fn hsl_to_rgb(h_deg: f64, s: f64, l: f64, a: u8) -> Color {
+    let h_norm = h_deg - floor_f64(h_deg / 360.0f64) * 360.0f64
+    let c = (1.0f64 - abs_f64(2.0f64 * l - 1.0f64)) * s
+    let hp = h_norm / 60.0f64
+    let hp_mod2 = hp - floor_f64(hp / 2.0f64) * 2.0f64
+    let x = c * (1.0f64 - abs_f64(hp_mod2 - 1.0f64))
+    let m = l - c * 0.5f64
+    let r1 = 0.0f64
+    let g1 = 0.0f64
+    let b1 = 0.0f64
+    if hp < 1.0f64 {
+        r1 = c
+        g1 = x
+    } else if hp < 2.0f64 {
+        r1 = x
+        g1 = c
+    } else if hp < 3.0f64 {
+        g1 = c
+        b1 = x
+    } else if hp < 4.0f64 {
+        g1 = x
+        b1 = c
+    } else if hp < 5.0f64 {
+        r1 = x
+        b1 = c
+    } else {
+        r1 = c
+        b1 = x
+    }
+    Color.rgba(
+        round_u8((r1 + m) * 255.0f64),
+        round_u8((g1 + m) * 255.0f64),
+        round_u8((b1 + m) * 255.0f64),
+        a
+    )
+}
+
+fn parse_hsl_func(args: str) -> Option<Color> {
+    let pair = split_func_args(args)
+    let parts = pair.0
+    let alpha_opt = pair.1
+    if parts.len() != 3u64 {
+        return .None
+    }
+    let .Some(h) = parse_hue_deg(parts[0u64]) else { return .None }
+    let .Some(s) = parse_percent_unit(parts[1u64]) else { return .None }
+    let .Some(l) = parse_percent_unit(parts[2u64]) else { return .None }
+    let a = if alpha_opt is .Some(raw_a) {
+        let .Some(av) = parse_alpha(raw_a) else { return .None }
+        av
+    } else {
+        255u8
+    }
+    .Some(hsl_to_rgb(h, s, l, a))
+}
+
+fn named_color(name: str) -> Option<Color> {
+    match name {
+        "transparent" => .Some(Color.transparent())
+        "black" => .Some(Color.rgb(0u8, 0u8, 0u8))
+        "white" => .Some(Color.rgb(255u8, 255u8, 255u8))
+        "red" => .Some(Color.rgb(255u8, 0u8, 0u8))
+        "green" => .Some(Color.rgb(0u8, 128u8, 0u8))
+        "blue" => .Some(Color.rgb(0u8, 0u8, 255u8))
+        "yellow" => .Some(Color.rgb(255u8, 255u8, 0u8))
+        "cyan" => .Some(Color.rgb(0u8, 255u8, 255u8))
+        "aqua" => .Some(Color.rgb(0u8, 255u8, 255u8))
+        "magenta" => .Some(Color.rgb(255u8, 0u8, 255u8))
+        "fuchsia" => .Some(Color.rgb(255u8, 0u8, 255u8))
+        "gray" => .Some(Color.rgb(128u8, 128u8, 128u8))
+        "grey" => .Some(Color.rgb(128u8, 128u8, 128u8))
+        "silver" => .Some(Color.rgb(192u8, 192u8, 192u8))
+        "maroon" => .Some(Color.rgb(128u8, 0u8, 0u8))
+        "olive" => .Some(Color.rgb(128u8, 128u8, 0u8))
+        "lime" => .Some(Color.rgb(0u8, 255u8, 0u8))
+        "teal" => .Some(Color.rgb(0u8, 128u8, 128u8))
+        "navy" => .Some(Color.rgb(0u8, 0u8, 128u8))
+        "purple" => .Some(Color.rgb(128u8, 0u8, 128u8))
+        "rebeccapurple" => .Some(Color.rgb(102u8, 51u8, 153u8))
+        "orange" => .Some(Color.rgb(255u8, 165u8, 0u8))
+        "orangered" => .Some(Color.rgb(255u8, 69u8, 0u8))
+        "pink" => .Some(Color.rgb(255u8, 192u8, 203u8))
+        "hotpink" => .Some(Color.rgb(255u8, 105u8, 180u8))
+        "deeppink" => .Some(Color.rgb(255u8, 20u8, 147u8))
+        "brown" => .Some(Color.rgb(165u8, 42u8, 42u8))
+        "gold" => .Some(Color.rgb(255u8, 215u8, 0u8))
+        "goldenrod" => .Some(Color.rgb(218u8, 165u8, 32u8))
+        "indigo" => .Some(Color.rgb(75u8, 0u8, 130u8))
+        "violet" => .Some(Color.rgb(238u8, 130u8, 238u8))
+        "coral" => .Some(Color.rgb(255u8, 127u8, 80u8))
+        "salmon" => .Some(Color.rgb(250u8, 128u8, 114u8))
+        "crimson" => .Some(Color.rgb(220u8, 20u8, 60u8))
+        "tomato" => .Some(Color.rgb(255u8, 99u8, 71u8))
+        "beige" => .Some(Color.rgb(245u8, 245u8, 220u8))
+        "bisque" => .Some(Color.rgb(255u8, 228u8, 196u8))
+        "chocolate" => .Some(Color.rgb(210u8, 105u8, 30u8))
+        "cornsilk" => .Some(Color.rgb(255u8, 248u8, 220u8))
+        "firebrick" => .Some(Color.rgb(178u8, 34u8, 34u8))
+        "forestgreen" => .Some(Color.rgb(34u8, 139u8, 34u8))
+        "gainsboro" => .Some(Color.rgb(220u8, 220u8, 220u8))
+        "ghostwhite" => .Some(Color.rgb(248u8, 248u8, 255u8))
+        "ivory" => .Some(Color.rgb(255u8, 255u8, 240u8))
+        "khaki" => .Some(Color.rgb(240u8, 230u8, 140u8))
+        "lavender" => .Some(Color.rgb(230u8, 230u8, 250u8))
+        "linen" => .Some(Color.rgb(250u8, 240u8, 230u8))
+        "midnightblue" => .Some(Color.rgb(25u8, 25u8, 112u8))
+        "mintcream" => .Some(Color.rgb(245u8, 255u8, 250u8))
+        "moccasin" => .Some(Color.rgb(255u8, 228u8, 181u8))
+        "orchid" => .Some(Color.rgb(218u8, 112u8, 214u8))
+        "peru" => .Some(Color.rgb(205u8, 133u8, 63u8))
+        "plum" => .Some(Color.rgb(221u8, 160u8, 221u8))
+        "royalblue" => .Some(Color.rgb(65u8, 105u8, 225u8))
+        "saddlebrown" => .Some(Color.rgb(139u8, 69u8, 19u8))
+        "sandybrown" => .Some(Color.rgb(244u8, 164u8, 96u8))
+        "seagreen" => .Some(Color.rgb(46u8, 139u8, 87u8))
+        "sienna" => .Some(Color.rgb(160u8, 82u8, 45u8))
+        "skyblue" => .Some(Color.rgb(135u8, 206u8, 235u8))
+        "deepskyblue" => .Some(Color.rgb(0u8, 191u8, 255u8))
+        "dodgerblue" => .Some(Color.rgb(30u8, 144u8, 255u8))
+        "cornflowerblue" => .Some(Color.rgb(100u8, 149u8, 237u8))
+        "steelblue" => .Some(Color.rgb(70u8, 130u8, 180u8))
+        "snow" => .Some(Color.rgb(255u8, 250u8, 250u8))
+        "tan" => .Some(Color.rgb(210u8, 180u8, 140u8))
+        "thistle" => .Some(Color.rgb(216u8, 191u8, 216u8))
+        "turquoise" => .Some(Color.rgb(64u8, 224u8, 208u8))
+        "wheat" => .Some(Color.rgb(245u8, 222u8, 179u8))
+        "whitesmoke" => .Some(Color.rgb(245u8, 245u8, 245u8))
+        "yellowgreen" => .Some(Color.rgb(154u8, 205u8, 50u8))
+        "limegreen" => .Some(Color.rgb(50u8, 205u8, 50u8))
+        "springgreen" => .Some(Color.rgb(0u8, 255u8, 127u8))
+        "chartreuse" => .Some(Color.rgb(127u8, 255u8, 0u8))
+        "aquamarine" => .Some(Color.rgb(127u8, 255u8, 212u8))
+        "cadetblue" => .Some(Color.rgb(95u8, 158u8, 160u8))
+        "aliceblue" => .Some(Color.rgb(240u8, 248u8, 255u8))
+        "antiquewhite" => .Some(Color.rgb(250u8, 235u8, 215u8))
+        "azure" => .Some(Color.rgb(240u8, 255u8, 255u8))
+        "slateblue" => .Some(Color.rgb(106u8, 90u8, 205u8))
+        "slategray" => .Some(Color.rgb(112u8, 128u8, 144u8))
+        "slategrey" => .Some(Color.rgb(112u8, 128u8, 144u8))
+        "darkslateblue" => .Some(Color.rgb(72u8, 61u8, 139u8))
+        "darkslategray" => .Some(Color.rgb(47u8, 79u8, 79u8))
+        "darkslategrey" => .Some(Color.rgb(47u8, 79u8, 79u8))
+        "lightslategray" => .Some(Color.rgb(119u8, 136u8, 153u8))
+        "lightslategrey" => .Some(Color.rgb(119u8, 136u8, 153u8))
+        "darkgray" => .Some(Color.rgb(169u8, 169u8, 169u8))
+        "darkgrey" => .Some(Color.rgb(169u8, 169u8, 169u8))
+        "darkblue" => .Some(Color.rgb(0u8, 0u8, 139u8))
+        "darkcyan" => .Some(Color.rgb(0u8, 139u8, 139u8))
+        "darkgreen" => .Some(Color.rgb(0u8, 100u8, 0u8))
+        "darkkhaki" => .Some(Color.rgb(189u8, 183u8, 107u8))
+        "darkmagenta" => .Some(Color.rgb(139u8, 0u8, 139u8))
+        "darkolivegreen" => .Some(Color.rgb(85u8, 107u8, 47u8))
+        "darkorange" => .Some(Color.rgb(255u8, 140u8, 0u8))
+        "darkorchid" => .Some(Color.rgb(153u8, 50u8, 204u8))
+        "darkred" => .Some(Color.rgb(139u8, 0u8, 0u8))
+        "darksalmon" => .Some(Color.rgb(233u8, 150u8, 122u8))
+        "darkseagreen" => .Some(Color.rgb(143u8, 188u8, 143u8))
+        "darkturquoise" => .Some(Color.rgb(0u8, 206u8, 209u8))
+        "darkviolet" => .Some(Color.rgb(148u8, 0u8, 211u8))
+        "dimgray" => .Some(Color.rgb(105u8, 105u8, 105u8))
+        "dimgrey" => .Some(Color.rgb(105u8, 105u8, 105u8))
+        "lightblue" => .Some(Color.rgb(173u8, 216u8, 230u8))
+        "lightcoral" => .Some(Color.rgb(240u8, 128u8, 128u8))
+        "lightcyan" => .Some(Color.rgb(224u8, 255u8, 255u8))
+        "lightgray" => .Some(Color.rgb(211u8, 211u8, 211u8))
+        "lightgrey" => .Some(Color.rgb(211u8, 211u8, 211u8))
+        "lightgreen" => .Some(Color.rgb(144u8, 238u8, 144u8))
+        "lightpink" => .Some(Color.rgb(255u8, 182u8, 193u8))
+        "lightsalmon" => .Some(Color.rgb(255u8, 160u8, 122u8))
+        "lightseagreen" => .Some(Color.rgb(32u8, 178u8, 170u8))
+        "lightskyblue" => .Some(Color.rgb(135u8, 206u8, 250u8))
+        "lightsteelblue" => .Some(Color.rgb(176u8, 196u8, 222u8))
+        "lightyellow" => .Some(Color.rgb(255u8, 255u8, 224u8))
+        "mediumblue" => .Some(Color.rgb(0u8, 0u8, 205u8))
+        "mediumorchid" => .Some(Color.rgb(186u8, 85u8, 211u8))
+        "mediumpurple" => .Some(Color.rgb(147u8, 112u8, 219u8))
+        "mediumseagreen" => .Some(Color.rgb(60u8, 179u8, 113u8))
+        "mediumslateblue" => .Some(Color.rgb(123u8, 104u8, 238u8))
+        "mediumturquoise" => .Some(Color.rgb(72u8, 209u8, 204u8))
+        "mediumvioletred" => .Some(Color.rgb(199u8, 21u8, 133u8))
+        "powderblue" => .Some(Color.rgb(176u8, 224u8, 230u8))
+        "rosybrown" => .Some(Color.rgb(188u8, 143u8, 143u8))
+        "peachpuff" => .Some(Color.rgb(255u8, 218u8, 185u8))
+        "palegoldenrod" => .Some(Color.rgb(238u8, 232u8, 170u8))
+        "palegreen" => .Some(Color.rgb(152u8, 251u8, 152u8))
+        "paleturquoise" => .Some(Color.rgb(175u8, 238u8, 238u8))
+        "palevioletred" => .Some(Color.rgb(219u8, 112u8, 147u8))
+        "papayawhip" => .Some(Color.rgb(255u8, 239u8, 213u8))
+        "oldlace" => .Some(Color.rgb(253u8, 245u8, 230u8))
+        "floralwhite" => .Some(Color.rgb(255u8, 250u8, 240u8))
+        "honeydew" => .Some(Color.rgb(240u8, 255u8, 240u8))
+        "lavenderblush" => .Some(Color.rgb(255u8, 240u8, 245u8))
+        "mistyrose" => .Some(Color.rgb(255u8, 228u8, 225u8))
+        "navajowhite" => .Some(Color.rgb(255u8, 222u8, 173u8))
+        "seashell" => .Some(Color.rgb(255u8, 245u8, 238u8))
+        "canvastext" => .Some(Color.rgb(0u8, 0u8, 0u8))
+        "canvas" => .Some(Color.rgb(255u8, 255u8, 255u8))
+        "buttonface" => .Some(Color.rgb(239u8, 239u8, 239u8))
+        "buttontext" => .Some(Color.rgb(0u8, 0u8, 0u8))
+        "buttonborder" => .Some(Color.rgb(118u8, 118u8, 118u8))
+        "field" => .Some(Color.rgb(255u8, 255u8, 255u8))
+        "fieldtext" => .Some(Color.rgb(0u8, 0u8, 0u8))
+        "graytext" => .Some(Color.rgb(128u8, 128u8, 128u8))
+        _ => .None
+    }
+}
+
+pub fn parse_color(raw: str) -> Option<Color> {
+    let s = ascii_lower(trim_ascii(raw))
+    if s.is_empty() {
+        return .None
+    }
+    if s.byte(0u64) == 35u8 {
+        return parse_hex_color(substr_safe(s, 1u64, s.len()))
+    }
+    if s.starts_with("rgb(") && s.ends_with(")") {
+        return parse_rgb_func(substr_safe(s, 4u64, s.len() - 1u64))
+    }
+    if s.starts_with("rgba(") && s.ends_with(")") {
+        return parse_rgb_func(substr_safe(s, 5u64, s.len() - 1u64))
+    }
+    if s.starts_with("hsl(") && s.ends_with(")") {
+        return parse_hsl_func(substr_safe(s, 4u64, s.len() - 1u64))
+    }
+    if s.starts_with("hsla(") && s.ends_with(")") {
+        return parse_hsl_func(substr_safe(s, 5u64, s.len() - 1u64))
+    }
+    named_color(s)
+}

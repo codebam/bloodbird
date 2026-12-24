@@ -1,0 +1,6 @@
+/// JavaScript lexer, parser, interpreter, and built-ins (port of Ladybird LibJS).
+Package {
+    name: "libjs"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,2 @@
+namespace libjs;
+pub fn stub() -> u8 { 0u8 }

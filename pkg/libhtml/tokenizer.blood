@@ -1,0 +1,625 @@
+namespace libhtml;
+
+// WHATWG HTML5 tokenizer (subset covering core HTML5 states + RawText/RcData).
+
+@derive(Copy, Eq)
+pub enum TokState {
+    Data,
+    TagOpen,
+    EndTagOpen,
+    TagName,
+    BeforeAttrName,
+    AttrName,
+    AfterAttrName,
+    BeforeAttrValue,
+    DoubleQuotedAttr,
+    SingleQuotedAttr,
+    UnquotedAttr,
+    SelfClosingStartTag,
+    MarkupDeclOpen,
+    Comment,
+    Doctype,
+    RawText,
+    RcData,
+}
+
+pub enum Token {
+    Doctype { name: str, raw: str, quirks: bool },
+    StartTag { name: str, attrs: Vec<Attr>, self_closing: bool },
+    EndTag { name: str },
+    Character { data: str },
+    Comment { data: str },
+}
+
+fn push_attr_dedup(mut attrs: Vec<Attr>, name: str, value: str) {
+    if name.len() == 0u64 {
+        return
+    }
+    for existing in attrs {
+        if existing.name == name {
+            return
+        }
+    }
+    attrs.push(Attr { name: name.clone(), value: value.clone() })
+}
+
+fn parse_doctype_fields(raw_untrimmed: str) -> (str, str, bool) {
+    let raw = ascii_trim(raw_untrimmed)
+    let len = raw.len()
+    let name_end = loop (i: u64 = 0u64) {
+        if i >= len || is_ascii_whitespace(raw.byte(i)) {
+            break i
+        }
+        continue(i + 1u64)
+    }
+    let name_buf = std.bytes.Bytes.with_capacity(name_end)
+    for j in 0u64..name_end {
+        name_buf.push_byte(ascii_lower_byte(raw.byte(j)))
+    }
+    let name = bytes_to_str(name_buf)
+    let quirks = if name != "html" {
+        true
+    } else if ascii_contains_ignore_case(raw, "about:legacy-compat") {
+        false
+    } else if ascii_contains_ignore_case(raw, "frameset") {
+        true
+    } else if ascii_contains_ignore_case(raw, "html 4.0 transitional") {
+        true
+    } else if ascii_contains_ignore_case(raw, "html 4.01 transitional") {
+        // HTML 4.01 Transitional without a system identifier triggers quirks mode.
+        !ascii_contains_ignore_case(raw, ".dtd")
+    } else if ascii_contains_ignore_case(raw, "html 3.") || ascii_contains_ignore_case(raw, "html 2.") {
+        true
+    } else if ascii_contains_ignore_case(raw, "public") && ascii_contains_ignore_case(raw, "quirks") {
+        true
+    } else {
+        false
+    }
+    (name, raw, quirks)
+}
+
+fn is_rawtext_tag(tag: str) -> bool {
+    tag == "script" || tag == "style"
+}
+
+fn is_rcdata_tag(tag: str) -> bool {
+    tag == "title" || tag == "textarea"
+}
+
+fn matches_closing_raw_tag(html: str, pos: u64, tag: str) -> Option<u64> {
+    let len = html.len()
+    if pos + 2u64 + tag.len() > len {
+        return .None
+    }
+    if html.byte(pos) != B_LT || html.byte(pos + 1u64) != B_SLASH {
+        return .None
+    }
+    if !ascii_starts_with_ignore_case(html, pos + 2u64, tag) {
+        return .None
+    }
+    let after = pos + 2u64 + tag.len()
+    if after >= len {
+        return .None
+    }
+    let delim = html.byte(after)
+    if delim == B_GT {
+        return .Some(after + 1u64)
+    }
+    if is_ascii_whitespace(delim) || delim == B_SLASH {
+        let end = loop (k: u64 = after + 1u64) {
+            if k >= len { break len }
+            if html.byte(k) == B_GT { break k + 1u64 }
+            continue(k + 1u64)
+        }
+        return .Some(end)
+    }
+    .None
+}
+
+fn flush_text_token(mut tokens: Vec<Token>, mut buf: std.bytes.Bytes, decode: bool) {
+    if buf.len() == 0u64 {
+        return
+    }
+    let raw = bytes_to_str(buf)
+    buf.clear()
+    let data = if decode { decode_entities(raw) } else { raw }
+    if data.len() > 0u64 {
+        tokens.push(Token.Character { data })
+    }
+}
+
+pub fn tokenize(html: str) -> Vec<Token> {
+    let tokens: Vec<Token> = Vec.new()
+    let len = html.len()
+    let state: TokState = .Data
+    let text_buf = std.bytes.Bytes.new()
+    let tag_buf = std.bytes.Bytes.new()
+    let attr_name_buf = std.bytes.Bytes.new()
+    let attr_val_buf = std.bytes.Bytes.new()
+    let comment_buf = std.bytes.Bytes.new()
+    let doctype_buf = std.bytes.Bytes.new()
+    let attrs: Vec<Attr> = Vec.new()
+    let is_end_tag = false
+    let self_closing = false
+    let raw_tag = ""
+
+    // Use an explicit loop over byte index `pos`.
+    loop (pos: u64 = 0u64) {
+        if pos >= len {
+            match state {
+                .Data => flush_text_token(mut tokens, mut text_buf, true),
+                .RcData => flush_text_token(mut tokens, mut text_buf, true),
+                .RawText => flush_text_token(mut tokens, mut text_buf, false),
+                .Comment => {
+                    tokens.push(Token.Comment { data: bytes_to_str(comment_buf) })
+                    comment_buf.clear()
+                }
+                .Doctype => {
+                    let parsed = parse_doctype_fields(bytes_to_str(doctype_buf))
+                    tokens.push(Token.Doctype { name: parsed.0, raw: parsed.1, quirks: parsed.2 })
+                    doctype_buf.clear()
+                }
+                _ => { }
+            }
+            break
+        }
+
+        let b = html.byte(pos)
+        match state {
+            .Data => {
+                if b == B_LT {
+                    flush_text_token(mut tokens, mut text_buf, true)
+                    state = .TagOpen
+                    continue(pos + 1u64)
+                }
+                text_buf.push_byte(b)
+                continue(pos + 1u64)
+            }
+            .RawText => {
+                match matches_closing_raw_tag(html, pos, raw_tag) {
+                    .Some(after_gt) => {
+                        flush_text_token(mut tokens, mut text_buf, false)
+                        let closed = raw_tag.clone()
+                        raw_tag = ""
+                        state = .Data
+                        tokens.push(Token.EndTag { name: closed })
+                        continue(after_gt)
+                    }
+                    .None => {
+                        text_buf.push_byte(b)
+                        continue(pos + 1u64)
+                    }
+                }
+            }
+            .RcData => {
+                match matches_closing_raw_tag(html, pos, raw_tag) {
+                    .Some(after_gt) => {
+                        flush_text_token(mut tokens, mut text_buf, true)
+                        let closed = raw_tag.clone()
+                        raw_tag = ""
+                        state = .Data
+                        tokens.push(Token.EndTag { name: closed })
+                        continue(after_gt)
+                    }
+                    .None => {
+                        text_buf.push_byte(b)
+                        continue(pos + 1u64)
+                    }
+                }
+            }
+            .TagOpen => {
+                if b == B_SLASH {
+                    state = .EndTagOpen
+                    continue(pos + 1u64)
+                }
+                if b == B_BANG {
+                    state = .MarkupDeclOpen
+                    continue(pos + 1u64)
+                }
+                if b == B_QMARK {
+                    comment_buf.clear()
+                    let end = loop (k: u64 = pos) {
+                        if k >= len { break len }
+                        if html.byte(k) == B_GT { break k + 1u64 }
+                        comment_buf.push_byte(html.byte(k))
+                        continue(k + 1u64)
+                    }
+                    tokens.push(Token.Comment { data: bytes_to_str(comment_buf) })
+                    comment_buf.clear()
+                    state = .Data
+                    continue(end)
+                }
+                if is_ascii_alpha(b) {
+                    tag_buf.clear()
+                    tag_buf.push_byte(ascii_lower_byte(b))
+                    attrs.clear()
+                    is_end_tag = false
+                    self_closing = false
+                    state = .TagName
+                    continue(pos + 1u64)
+                }
+                text_buf.push_byte(B_LT)
+                state = .Data
+                continue(pos)
+            }
+            .EndTagOpen => {
+                if is_ascii_alpha(b) {
+                    tag_buf.clear()
+                    tag_buf.push_byte(ascii_lower_byte(b))
+                    attrs.clear()
+                    is_end_tag = true
+                    self_closing = false
+                    state = .TagName
+                    continue(pos + 1u64)
+                }
+                if b == B_GT {
+                    state = .Data
+                    continue(pos + 1u64)
+                }
+                comment_buf.clear()
+                let end = loop (k: u64 = pos) {
+                    if k >= len { break len }
+                    if html.byte(k) == B_GT { break k + 1u64 }
+                    comment_buf.push_byte(html.byte(k))
+                    continue(k + 1u64)
+                }
+                tokens.push(Token.Comment { data: bytes_to_str(comment_buf) })
+                comment_buf.clear()
+                state = .Data
+                continue(end)
+            }
+            .TagName => {
+                if is_ascii_whitespace(b) {
+                    state = .BeforeAttrName
+                    continue(pos + 1u64)
+                }
+                if b == B_SLASH {
+                    state = .SelfClosingStartTag
+                    continue(pos + 1u64)
+                }
+                if b == B_GT {
+                    let tname = bytes_to_str(tag_buf)
+                    tag_buf.clear()
+                    if is_end_tag {
+                        attrs.clear()
+                        tokens.push(Token.EndTag { name: tname })
+                        state = .Data
+                    } else {
+                        let out_attrs = std.mem.take(mut attrs)
+                        let sc = self_closing
+                        self_closing = false
+                        tokens.push(Token.StartTag { name: tname.clone(), attrs: out_attrs, self_closing: sc })
+                        if !sc && is_rawtext_tag(tname) {
+                            raw_tag = tname
+                            state = .RawText
+                        } else if !sc && is_rcdata_tag(tname) {
+                            raw_tag = tname
+                            state = .RcData
+                        } else {
+                            state = .Data
+                        }
+                    }
+                    continue(pos + 1u64)
+                }
+                tag_buf.push_byte(ascii_lower_byte(b))
+                continue(pos + 1u64)
+            }
+            .BeforeAttrName => {
+                if is_ascii_whitespace(b) {
+                    continue(pos + 1u64)
+                }
+                if b == B_SLASH {
+                    state = .SelfClosingStartTag
+                    continue(pos + 1u64)
+                }
+                if b == B_GT {
+                    let tname = bytes_to_str(tag_buf)
+                    tag_buf.clear()
+                    if is_end_tag {
+                        attrs.clear()
+                        tokens.push(Token.EndTag { name: tname })
+                        state = .Data
+                    } else {
+                        let out_attrs = std.mem.take(mut attrs)
+                        let sc = self_closing
+                        self_closing = false
+                        tokens.push(Token.StartTag { name: tname.clone(), attrs: out_attrs, self_closing: sc })
+                        if !sc && is_rawtext_tag(tname) {
+                            raw_tag = tname
+                            state = .RawText
+                        } else if !sc && is_rcdata_tag(tname) {
+                            raw_tag = tname
+                            state = .RcData
+                        } else {
+                            state = .Data
+                        }
+                    }
+                    continue(pos + 1u64)
+                }
+                attr_name_buf.clear()
+                attr_val_buf.clear()
+                attr_name_buf.push_byte(ascii_lower_byte(b))
+                state = .AttrName
+                continue(pos + 1u64)
+            }
+            .AttrName => {
+                if is_ascii_whitespace(b) {
+                    state = .AfterAttrName
+                    continue(pos + 1u64)
+                }
+                if b == B_EQ {
+                    state = .BeforeAttrValue
+                    continue(pos + 1u64)
+                }
+                if b == B_SLASH {
+                    let aname = bytes_to_str(attr_name_buf)
+                    attr_name_buf.clear()
+                    attr_val_buf.clear()
+                    push_attr_dedup(mut attrs, aname, "")
+                    state = .SelfClosingStartTag
+                    continue(pos + 1u64)
+                }
+                if b == B_GT {
+                    let aname = bytes_to_str(attr_name_buf)
+                    attr_name_buf.clear()
+                    attr_val_buf.clear()
+                    push_attr_dedup(mut attrs, aname, "")
+                    let tname = bytes_to_str(tag_buf)
+                    tag_buf.clear()
+                    if is_end_tag {
+                        attrs.clear()
+                        tokens.push(Token.EndTag { name: tname })
+                        state = .Data
+                    } else {
+                        let out_attrs = std.mem.take(mut attrs)
+                        let sc = self_closing
+                        self_closing = false
+                        tokens.push(Token.StartTag { name: tname.clone(), attrs: out_attrs, self_closing: sc })
+                        if !sc && is_rawtext_tag(tname) {
+                            raw_tag = tname
+                            state = .RawText
+                        } else if !sc && is_rcdata_tag(tname) {
+                            raw_tag = tname
+                            state = .RcData
+                        } else {
+                            state = .Data
+                        }
+                    }
+                    continue(pos + 1u64)
+                }
+                attr_name_buf.push_byte(ascii_lower_byte(b))
+                continue(pos + 1u64)
+            }
+            .AfterAttrName => {
+                if is_ascii_whitespace(b) {
+                    continue(pos + 1u64)
+                }
+                if b == B_EQ {
+                    state = .BeforeAttrValue
+                    continue(pos + 1u64)
+                }
+                if b == B_SLASH {
+                    let aname = bytes_to_str(attr_name_buf)
+                    attr_name_buf.clear()
+                    attr_val_buf.clear()
+                    push_attr_dedup(mut attrs, aname, "")
+                    state = .SelfClosingStartTag
+                    continue(pos + 1u64)
+                }
+                if b == B_GT {
+                    let aname = bytes_to_str(attr_name_buf)
+                    attr_name_buf.clear()
+                    attr_val_buf.clear()
+                    push_attr_dedup(mut attrs, aname, "")
+                    let tname = bytes_to_str(tag_buf)
+                    tag_buf.clear()
+                    if is_end_tag {
+                        attrs.clear()
+                        tokens.push(Token.EndTag { name: tname })
+                        state = .Data
+                    } else {
+                        let out_attrs = std.mem.take(mut attrs)
+                        let sc = self_closing
+                        self_closing = false
+                        tokens.push(Token.StartTag { name: tname.clone(), attrs: out_attrs, self_closing: sc })
+                        if !sc && is_rawtext_tag(tname) {
+                            raw_tag = tname
+                            state = .RawText
+                        } else if !sc && is_rcdata_tag(tname) {
+                            raw_tag = tname
+                            state = .RcData
+                        } else {
+                            state = .Data
+                        }
+                    }
+                    continue(pos + 1u64)
+                }
+                let prev_name = bytes_to_str(attr_name_buf)
+                attr_name_buf.clear()
+                attr_val_buf.clear()
+                push_attr_dedup(mut attrs, prev_name, "")
+                attr_name_buf.push_byte(ascii_lower_byte(b))
+                state = .AttrName
+                continue(pos + 1u64)
+            }
+            .BeforeAttrValue => {
+                if is_ascii_whitespace(b) {
+                    continue(pos + 1u64)
+                }
+                if b == B_DQUOTE {
+                    attr_val_buf.clear()
+                    state = .DoubleQuotedAttr
+                    continue(pos + 1u64)
+                }
+                if b == B_SQUOTE {
+                    attr_val_buf.clear()
+                    state = .SingleQuotedAttr
+                    continue(pos + 1u64)
+                }
+                if b == B_GT {
+                    let aname = bytes_to_str(attr_name_buf)
+                    attr_name_buf.clear()
+                    attr_val_buf.clear()
+                    push_attr_dedup(mut attrs, aname, "")
+                    let tname = bytes_to_str(tag_buf)
+                    tag_buf.clear()
+                    if is_end_tag {
+                        attrs.clear()
+                        tokens.push(Token.EndTag { name: tname })
+                        state = .Data
+                    } else {
+                        let out_attrs = std.mem.take(mut attrs)
+                        let sc = self_closing
+                        self_closing = false
+                        tokens.push(Token.StartTag { name: tname.clone(), attrs: out_attrs, self_closing: sc })
+                        if !sc && is_rawtext_tag(tname) {
+                            raw_tag = tname
+                            state = .RawText
+                        } else if !sc && is_rcdata_tag(tname) {
+                            raw_tag = tname
+                            state = .RcData
+                        } else {
+                            state = .Data
+                        }
+                    }
+                    continue(pos + 1u64)
+                }
+                attr_val_buf.clear()
+                attr_val_buf.push_byte(b)
+                state = .UnquotedAttr
+                continue(pos + 1u64)
+            }
+            .DoubleQuotedAttr => {
+                if b == B_DQUOTE {
+                    let aname = bytes_to_str(attr_name_buf)
+                    let aval = decode_entities(bytes_to_str(attr_val_buf))
+                    attr_name_buf.clear()
+                    attr_val_buf.clear()
+                    push_attr_dedup(mut attrs, aname, aval)
+                    state = .BeforeAttrName
+                    continue(pos + 1u64)
+                }
+                attr_val_buf.push_byte(b)
+                continue(pos + 1u64)
+            }
+            .SingleQuotedAttr => {
+                if b == B_SQUOTE {
+                    let aname = bytes_to_str(attr_name_buf)
+                    let aval = decode_entities(bytes_to_str(attr_val_buf))
+                    attr_name_buf.clear()
+                    attr_val_buf.clear()
+                    push_attr_dedup(mut attrs, aname, aval)
+                    state = .BeforeAttrName
+                    continue(pos + 1u64)
+                }
+                attr_val_buf.push_byte(b)
+                continue(pos + 1u64)
+            }
+            .UnquotedAttr => {
+                if is_ascii_whitespace(b) {
+                    let aname = bytes_to_str(attr_name_buf)
+                    let aval = decode_entities(bytes_to_str(attr_val_buf))
+                    attr_name_buf.clear()
+                    attr_val_buf.clear()
+                    push_attr_dedup(mut attrs, aname, aval)
+                    state = .BeforeAttrName
+                    continue(pos + 1u64)
+                }
+                if b == B_GT {
+                    let aname = bytes_to_str(attr_name_buf)
+                    let aval = decode_entities(bytes_to_str(attr_val_buf))
+                    attr_name_buf.clear()
+                    attr_val_buf.clear()
+                    push_attr_dedup(mut attrs, aname, aval)
+                    let tname = bytes_to_str(tag_buf)
+                    tag_buf.clear()
+                    if is_end_tag {
+                        attrs.clear()
+                        tokens.push(Token.EndTag { name: tname })
+                        state = .Data
+                    } else {
+                        let out_attrs = std.mem.take(mut attrs)
+                        let sc = self_closing
+                        self_closing = false
+                        tokens.push(Token.StartTag { name: tname.clone(), attrs: out_attrs, self_closing: sc })
+                        if !sc && is_rawtext_tag(tname) {
+                            raw_tag = tname
+                            state = .RawText
+                        } else if !sc && is_rcdata_tag(tname) {
+                            raw_tag = tname
+                            state = .RcData
+                        } else {
+                            state = .Data
+                        }
+                    }
+                    continue(pos + 1u64)
+                }
+                attr_val_buf.push_byte(b)
+                continue(pos + 1u64)
+            }
+            .SelfClosingStartTag => {
+                if b == B_GT {
+                    let tname = bytes_to_str(tag_buf)
+                    tag_buf.clear()
+                    if is_end_tag {
+                        attrs.clear()
+                        tokens.push(Token.EndTag { name: tname })
+                    } else {
+                        let out_attrs = std.mem.take(mut attrs)
+                        tokens.push(Token.StartTag { name: tname, attrs: out_attrs, self_closing: true })
+                    }
+                    self_closing = false
+                    state = .Data
+                    continue(pos + 1u64)
+                }
+                state = .BeforeAttrName
+                continue(pos)
+            }
+            .MarkupDeclOpen => {
+                if pos + 1u64 < len && html.byte(pos) == B_HYPHEN && html.byte(pos + 1u64) == B_HYPHEN {
+                    comment_buf.clear()
+                    state = .Comment
+                    continue(pos + 2u64)
+                }
+                if ascii_starts_with_ignore_case(html, pos, "doctype") {
+                    doctype_buf.clear()
+                    state = .Doctype
+                    continue(pos + 7u64)
+                }
+                comment_buf.clear()
+                let end = loop (k: u64 = pos) {
+                    if k >= len { break len }
+                    if html.byte(k) == B_GT { break k + 1u64 }
+                    comment_buf.push_byte(html.byte(k))
+                    continue(k + 1u64)
+                }
+                tokens.push(Token.Comment { data: bytes_to_str(comment_buf) })
+                comment_buf.clear()
+                state = .Data
+                continue(end)
+            }
+            .Comment => {
+                if pos + 2u64 < len && b == B_HYPHEN && html.byte(pos + 1u64) == B_HYPHEN && html.byte(pos + 2u64) == B_GT {
+                    tokens.push(Token.Comment { data: bytes_to_str(comment_buf) })
+                    comment_buf.clear()
+                    state = .Data
+                    continue(pos + 3u64)
+                }
+                comment_buf.push_byte(b)
+                continue(pos + 1u64)
+            }
+            .Doctype => {
+                if b == B_GT {
+                    let parsed = parse_doctype_fields(bytes_to_str(doctype_buf))
+                    doctype_buf.clear()
+                    tokens.push(Token.Doctype { name: parsed.0, raw: parsed.1, quirks: parsed.2 })
+                    state = .Data
+                    continue(pos + 1u64)
+                }
+                doctype_buf.push_byte(b)
+                continue(pos + 1u64)
+            }
+        }
+    }
+    tokens
+}
