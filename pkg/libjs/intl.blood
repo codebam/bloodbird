@@ -1,0 +1,254 @@
+namespace libjs;
+
+// Deterministic Intl basics: NumberFormat, Collator, DateTimeFormat.
+
+pub fn intl_currency_symbol(code: str) -> str {
+    let up = std.text.ascii_upper_str(code)
+    if up == "USD" { return "$" }
+    if up == "EUR" { return "€" }
+    if up == "GBP" { return "£" }
+    if up == "JPY" { return "¥" }
+    if up == "CAD" { return "CA$" }
+    if up == "AUD" { return "A$" }
+    "${up} "
+}
+
+fn insert_grouping_commas(int_digits: str) -> str {
+    let n = int_digits.len()
+    if n <= 3u64 {
+        return int_digits.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < n {
+        if i > 0u64 && ((n - i) % 3u64) == 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_byte(int_digits.byte(i))
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn format_fixed_rounded(abs_val: f64, max_frac: u64) -> (str, str) {
+    let scale = std.f64.pow(10.0f64, max_frac.to_f64())
+    let scaled = std.f64.floor(abs_val * scale + 0.5f64)
+    let int_part = std.f64.floor(scaled / scale)
+    let frac_part = scaled - int_part * scale
+    let int_str = if int_part < 9007199254740992.0f64 {
+        let s = ""
+        std.text.push_i64(mut s, int_part.to_i64())
+        s
+    } else {
+        number_to_str(int_part)
+    }
+    if max_frac == 0u64 {
+        return (move int_str, "")
+    }
+    let f_raw = ""
+    std.text.push_i64(mut f_raw, std.num.max(frac_part.to_i64(), 0i64))
+    let f_padded = str_pad_start(f_raw, max_frac.to_i64(), "0")
+    (move int_str, move f_padded)
+}
+
+pub fn intl_format_number(raw_n: f64, style: str, currency: str, min_frac: u64, max_frac: u64, use_grouping: bool) -> str {
+    if std.f64.is_nan(raw_n) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(raw_n) {
+        return if raw_n < 0.0f64 { "-∞" } else { "∞" }
+    }
+    let n = if style == "percent" { raw_n * 100.0f64 } else { raw_n }
+    let neg = n < 0.0f64
+    let abs_n = std.f64.abs(n)
+    let eff_max = if max_frac < min_frac { min_frac } else { max_frac }
+    if eff_max > 20u64 { eff_max = 20u64 }
+    let (int_str, frac_str) = format_fixed_rounded(abs_n, eff_max)
+    let trimmed_len = frac_str.len()
+    while trimmed_len > min_frac && trimmed_len > 0u64 && frac_str.byte(trimmed_len - 1u64) == 48u8 {
+        trimmed_len = trimmed_len - 1u64
+    }
+    let final_frac = bytes_slice_to_str(frac_str, 0u64, trimmed_len)
+    let grouped = if use_grouping { insert_grouping_commas(int_str) } else { move int_str }
+    let body = if final_frac.len() > 0u64 {
+        "${grouped}.${final_frac}"
+    } else {
+        move grouped
+    }
+    if style == "currency" {
+        let sym = intl_currency_symbol(currency)
+        if neg { return "-${sym}${body}" }
+        return "${sym}${body}"
+    }
+    if style == "percent" {
+        if neg { return "-${body}%" }
+        return "${body}%"
+    }
+    if neg { return "-${body}" }
+    body
+}
+
+pub fn construct_intl_number_format(mut vm: Vm, args: [JsValue]) -> Flow {
+    let locale = if args.len() >= 1u64 && !(args[0u64] is .Undefined) {
+        value_to_string(vm, args[0u64].clone())
+    } else {
+        "en-US"
+    }
+    let style = "decimal"
+    let currency = "USD"
+    let use_grouping = true
+    let has_min = false
+    let has_max = false
+    let min_frac = 0u64
+    let max_frac = 3u64
+    if args.len() >= 2u64 {
+        if args[1u64] is .Object(opts_oid) && opts_oid < vm.objects.len() {
+            if vm.objects[opts_oid].props.get_cloned_str("style") is .Some(sv) {
+                style = value_to_string(vm, sv)
+            }
+            if vm.objects[opts_oid].props.get_cloned_str("currency") is .Some(cv) {
+                currency = value_to_string(vm, cv)
+            }
+            if vm.objects[opts_oid].props.get_cloned_str("useGrouping") is .Some(gv) {
+                use_grouping = value_to_bool(gv)
+            }
+            if vm.objects[opts_oid].props.get_cloned_str("minimumFractionDigits") is .Some(mv) {
+                has_min = true
+                min_frac = std.num.max(value_to_i64_clamp(mv), 0i64).to_u64()
+            }
+            if vm.objects[opts_oid].props.get_cloned_str("maximumFractionDigits") is .Some(xv) {
+                has_max = true
+                max_frac = std.num.max(value_to_i64_clamp(xv), 0i64).to_u64()
+            }
+        }
+    }
+    if style == "currency" {
+        if !has_min {
+            min_frac = if std.text.ascii_upper_str(currency) == "JPY" { 0u64 } else { 2u64 }
+        }
+        if !has_max {
+            max_frac = if std.text.ascii_upper_str(currency) == "JPY" { 0u64 } else { 2u64 }
+        }
+    } else if style == "percent" {
+        if !has_min { min_frac = 0u64 }
+        if !has_max { max_frac = 0u64 }
+    }
+    let ba = Vec.new()
+    ba.push(JsValue.Str(style))
+    ba.push(JsValue.Str(currency))
+    ba.push(JsValue.Number(min_frac.to_f64()))
+    ba.push(JsValue.Number(max_frac.to_f64()))
+    ba.push(JsValue.Bool(use_grouping))
+    let fmt_fid = alloc_native_tag_func(mut vm, 30u8, 0u64, move ba, .Undefined)
+    let oid = alloc_object(mut vm)
+    vm.objects[oid].props.insert("locale", .Str(move locale))
+    vm.objects[oid].props.insert("format", .Function(fmt_fid))
+    .Normal(.Object(oid))
+}
+
+pub fn construct_intl_collator(mut vm: Vm, args: [JsValue]) -> Flow {
+    let locale = if args.len() >= 1u64 && !(args[0u64] is .Undefined) {
+        value_to_string(vm, args[0u64].clone())
+    } else {
+        "en-US"
+    }
+    let sensitivity = "variant"
+    let numeric = false
+    if args.len() >= 2u64 {
+        if args[1u64] is .Object(opts_oid) && opts_oid < vm.objects.len() {
+            if vm.objects[opts_oid].props.get_cloned_str("sensitivity") is .Some(sv) {
+                sensitivity = value_to_string(vm, sv)
+            }
+            if vm.objects[opts_oid].props.get_cloned_str("numeric") is .Some(nv) {
+                numeric = value_to_bool(nv)
+            }
+        }
+    }
+    let ba = Vec.new()
+    ba.push(JsValue.Str(sensitivity))
+    ba.push(JsValue.Bool(numeric))
+    let cmp_fid = alloc_native_tag_func(mut vm, 31u8, 0u64, move ba, .Undefined)
+    let oid = alloc_object(mut vm)
+    vm.objects[oid].props.insert("locale", .Str(move locale))
+    vm.objects[oid].props.insert("compare", .Function(cmp_fid))
+    .Normal(.Object(oid))
+}
+
+fn pad2_i64(n: i64) -> str {
+    let s = ""
+    std.text.push_i64(mut s, n)
+    str_pad_start(s, 2i64, "0")
+}
+
+// Howard Hinnant's civil_from_days algorithm (exact Gregorian calendar).
+fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if m <= 2i64 { y + 1i64 } else { y }
+    (year, m, d)
+}
+
+pub fn intl_format_datetime(ms_f: f64, date_style: str, time_style: str) -> str {
+    if std.f64.is_nan(ms_f) || std.f64.is_infinite(ms_f) {
+        return "Invalid Date"
+    }
+    let ms = std.f64.floor(ms_f).to_i64()
+    let day_ms = 86400000i64
+    let days = if ms >= 0i64 { ms / day_ms } else { (ms - (day_ms - 1i64)) / day_ms }
+    let rem_ms = ms - days * day_ms
+    let total_sec = rem_ms / 1000i64
+    let hour = total_sec / 3600i64
+    let minute = (total_sec % 3600i64) / 60i64
+    let second = total_sec % 60i64
+    let (year, month, day) = civil_from_days(days)
+    let ys = ""
+    std.text.push_i64(mut ys, year)
+    let ms_s = pad2_i64(month)
+    let ds = pad2_i64(day)
+    let date_part = "${ys}-${ms_s}-${ds}"
+    if time_style.len() == 0u64 {
+        if date_style == "short" {
+            return "${month}/${day}/${year}"
+        }
+        return date_part
+    }
+    let hs = pad2_i64(hour)
+    let mins = pad2_i64(minute)
+    let secs = pad2_i64(second)
+    "${date_part} ${hs}:${mins}:${secs}"
+}
+
+pub fn construct_intl_datetime_format(mut vm: Vm, args: [JsValue]) -> Flow {
+    let locale = if args.len() >= 1u64 && !(args[0u64] is .Undefined) {
+        value_to_string(vm, args[0u64].clone())
+    } else {
+        "en-US"
+    }
+    let date_style = ""
+    let time_style = ""
+    if args.len() >= 2u64 {
+        if args[1u64] is .Object(opts_oid) && opts_oid < vm.objects.len() {
+            if vm.objects[opts_oid].props.get_cloned_str("dateStyle") is .Some(dv) {
+                date_style = value_to_string(vm, dv)
+            }
+            if vm.objects[opts_oid].props.get_cloned_str("timeStyle") is .Some(tv) {
+                time_style = value_to_string(vm, tv)
+            }
+        }
+    }
+    let ba = Vec.new()
+    ba.push(JsValue.Str(date_style))
+    ba.push(JsValue.Str(time_style))
+    let fmt_fid = alloc_native_tag_func(mut vm, 32u8, 0u64, move ba, .Undefined)
+    let oid = alloc_object(mut vm)
+    vm.objects[oid].props.insert("locale", .Str(move locale))
+    vm.objects[oid].props.insert("format", .Function(fmt_fid))
+    .Normal(.Object(oid))
+}

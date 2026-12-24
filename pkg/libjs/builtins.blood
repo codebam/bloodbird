@@ -172,12 +172,66 @@ pub fn install_builtins(mut vm: Vm) {
     vm.funcs[sym_fid].props.insert("toStringTag", .Symbol(sym_tag))
     env_define(mut vm, g, "Symbol", .Function(sym_fid), false)
 
+    // BigInt conversion function
+    let bigint_fid = alloc_native_tag_func(mut vm, 33u8, 0u64, Vec.new(), .Undefined)
+    vm.funcs[bigint_fid].name = "BigInt"
+    env_define(mut vm, g, "BigInt", .Function(bigint_fid), false)
+
+    // Proxy constructor
+    let proxy_fid = alloc_native_tag_func(mut vm, 26u8, 0u64, Vec.new(), .Undefined)
+    vm.funcs[proxy_fid].name = "Proxy"
+    env_define(mut vm, g, "Proxy", .Function(proxy_fid), false)
+
+    // Reflect
+    let reflect_id = alloc_object(mut vm)
+    vm.objects[reflect_id].props.insert("get", .NativeFn(80u32))
+    vm.objects[reflect_id].props.insert("set", .NativeFn(81u32))
+    vm.objects[reflect_id].props.insert("has", .NativeFn(82u32))
+    vm.objects[reflect_id].props.insert("deleteProperty", .NativeFn(83u32))
+    vm.objects[reflect_id].props.insert("ownKeys", .NativeFn(84u32))
+    vm.objects[reflect_id].props.insert("apply", .NativeFn(85u32))
+    env_define(mut vm, g, "Reflect", .Object(reflect_id), false)
+
+    // ArrayBuffer, TypedArrays, DataView
+    let ab_fid = alloc_native_tag_func(mut vm, 27u8, 0u64, Vec.new(), .Undefined)
+    vm.funcs[ab_fid].name = "ArrayBuffer"
+    env_define(mut vm, g, "ArrayBuffer", .Function(ab_fid), false)
+
+    let u8_fid = alloc_native_tag_func(mut vm, 28u8, 0u64, Vec.new(), .Undefined)
+    vm.funcs[u8_fid].name = "Uint8Array"
+    env_define(mut vm, g, "Uint8Array", .Function(u8_fid), false)
+
+    let i32_fid = alloc_native_tag_func(mut vm, 28u8, 1u64, Vec.new(), .Undefined)
+    vm.funcs[i32_fid].name = "Int32Array"
+    env_define(mut vm, g, "Int32Array", .Function(i32_fid), false)
+
+    let f64_fid = alloc_native_tag_func(mut vm, 28u8, 2u64, Vec.new(), .Undefined)
+    vm.funcs[f64_fid].name = "Float64Array"
+    env_define(mut vm, g, "Float64Array", .Function(f64_fid), false)
+
+    let dv_fid = alloc_native_tag_func(mut vm, 29u8, 0u64, Vec.new(), .Undefined)
+    vm.funcs[dv_fid].name = "DataView"
+    env_define(mut vm, g, "DataView", .Function(dv_fid), false)
+
+    // Intl namespace
+    let intl_id = alloc_object(mut vm)
+    let nf_fid = alloc_native_tag_func(mut vm, 34u8, 0u64, Vec.new(), .Undefined)
+    vm.funcs[nf_fid].name = "NumberFormat"
+    let col_fid = alloc_native_tag_func(mut vm, 35u8, 0u64, Vec.new(), .Undefined)
+    vm.funcs[col_fid].name = "Collator"
+    let dtf_fid = alloc_native_tag_func(mut vm, 36u8, 0u64, Vec.new(), .Undefined)
+    vm.funcs[dtf_fid].name = "DateTimeFormat"
+    vm.objects[intl_id].props.insert("NumberFormat", .Function(nf_fid))
+    vm.objects[intl_id].props.insert("Collator", .Function(col_fid))
+    vm.objects[intl_id].props.insert("DateTimeFormat", .Function(dtf_fid))
+    env_define(mut vm, g, "Intl", .Object(intl_id), false)
+
     // DOM document
     env_define(mut vm, g, "document", .DomDocument, false)
     env_define(mut vm, g, "window", .DomDocument, false)
 }
 
-fn arg_or_undef(args: [JsValue], idx: u64) -> JsValue {
+pub fn arg_or_undef(args: [JsValue], idx: u64) -> JsValue {
     if idx < args.len() {
         args[idx].clone()
     } else {
@@ -185,47 +239,15 @@ fn arg_or_undef(args: [JsValue], idx: u64) -> JsValue {
     }
 }
 
-fn is_callable(v: JsValue) -> bool {
-    v is .Function(_) || v is .NativeFn(_)
+pub fn is_callable(v: JsValue) -> bool {
+    v is .Function(_) || v is .NativeFn(_) || v is .Proxy(_)
 }
 
 fn extract_iterable_items(mut vm: Vm, val: JsValue) -> Vec<JsValue> {
-    let out = Vec.new()
-    match val {
-        .Array(aid) => {
-            if aid < vm.arrays.len() {
-                return vm.arrays[aid].clone()
-            }
-        },
-        .Str(s) => {
-            let chars = str_split_chars(s)
-            let i = 0u64
-            while i < chars.len() {
-                out.push(.Str(chars[i].clone()))
-                i = i + 1u64
-            }
-        },
-        .SetObj(sid) => {
-            if sid < vm.set_objs.len() {
-                return vm.set_objs[sid].items.clone()
-            }
-        },
-        .MapObj(mid) => {
-            if mid < vm.map_objs.len() {
-                let ents = vm.map_objs[mid].entries.clone()
-                let i = 0u64
-                while i < ents.len() {
-                    let pair = Vec.new()
-                    pair.push(ents[i].key.clone())
-                    pair.push(ents[i].val.clone())
-                    out.push(JsValue.Array(alloc_array(mut vm, move pair)))
-                    i = i + 1u64
-                }
-            }
-        },
-        _ => {},
+    match collect_iterable_values(mut vm, val) {
+        .Ok(items) => move items,
+        .Err(_) => Vec.new(),
     }
-    out
 }
 
 fn same_value_zero(a: JsValue, b: JsValue) -> bool {
@@ -521,6 +543,87 @@ pub fn call_tagged_func(mut vm: Vm, move f: JsFunc, move args: Vec<JsValue>) -> 
             ""
         }
         return .Normal(.Symbol(alloc_symbol(mut vm, desc)))
+    }
+    // 26: new Proxy(target, handler)
+    if tag == 26u8 {
+        let target = arg_or_undef(args, 0u64)
+        let handler = arg_or_undef(args, 1u64)
+        let t_ok = target is .Object(_) || target is .Array(_) || target is .Function(_) || target is .Proxy(_)
+        let h_ok = handler is .Object(_) || handler is .Proxy(_)
+        if !t_ok || !h_ok {
+            return .Throw(.Str("TypeError: Cannot create proxy with a non-object as target or handler"))
+        }
+        return .Normal(.Proxy(alloc_proxy(mut vm, move target, move handler)))
+    }
+    // 27: new ArrayBuffer(byteLength)
+    if tag == 27u8 {
+        return construct_array_buffer(mut vm, args)
+    }
+    // 28: new Uint8Array / Int32Array / Float64Array
+    if tag == 28u8 {
+        let kind = if f.native_data == 1u64 {
+            TypedArrayKind.Int32
+        } else if f.native_data == 2u64 {
+            TypedArrayKind.Float64
+        } else {
+            TypedArrayKind.Uint8
+        }
+        return construct_typed_array(mut vm, kind, args)
+    }
+    // 29: new DataView(buffer, byteOffset?, byteLength?)
+    if tag == 29u8 {
+        return construct_data_view(mut vm, args)
+    }
+    // 30: Intl.NumberFormat.format(n)
+    if tag == 30u8 {
+        let style = if f.bound_args.len() > 0u64 { value_to_string(vm, f.bound_args[0u64].clone()) } else { "decimal" }
+        let currency = if f.bound_args.len() > 1u64 { value_to_string(vm, f.bound_args[1u64].clone()) } else { "USD" }
+        let min_f = if f.bound_args.len() > 2u64 { std.num.max(value_to_i64_clamp(f.bound_args[2u64].clone()), 0i64).to_u64() } else { 0u64 }
+        let max_f = if f.bound_args.len() > 3u64 { std.num.max(value_to_i64_clamp(f.bound_args[3u64].clone()), 0i64).to_u64() } else { 3u64 }
+        let grp = if f.bound_args.len() > 4u64 { value_to_bool(f.bound_args[4u64].clone()) } else { true }
+        let n = value_to_number(arg_or_undef(args, 0u64))
+        return .Normal(.Str(intl_format_number(n, style, currency, min_f, max_f, grp)))
+    }
+    // 31: Intl.Collator.compare(a, b)
+    if tag == 31u8 {
+        let sens = if f.bound_args.len() > 0u64 { value_to_string(vm, f.bound_args[0u64].clone()) } else { "variant" }
+        let a = value_to_string(vm, arg_or_undef(args, 0u64))
+        let b = value_to_string(vm, arg_or_undef(args, 1u64))
+        let ca = if sens == "base" { std.text.ascii_lower_str(a) } else { move a }
+        let cb = if sens == "base" { std.text.ascii_lower_str(b) } else { move b }
+        let ord = std.text.cmp(ca, cb)
+        let res = match ord {
+            .Less => -1.0f64,
+            .Greater => 1.0f64,
+            .Equal => 0.0f64,
+        }
+        return .Normal(.Number(res))
+    }
+    // 32: Intl.DateTimeFormat.format(ms)
+    if tag == 32u8 {
+        let ds = if f.bound_args.len() > 0u64 { value_to_string(vm, f.bound_args[0u64].clone()) } else { "" }
+        let ts = if f.bound_args.len() > 1u64 { value_to_string(vm, f.bound_args[1u64].clone()) } else { "" }
+        let ms = value_to_number(arg_or_undef(args, 0u64))
+        return .Normal(.Str(intl_format_datetime(ms, ds, ts)))
+    }
+    // 33: BigInt(value)
+    if tag == 33u8 {
+        return match bi_eval_from_value(mut vm, arg_or_undef(args, 0u64)) {
+            .Ok(id) => .Normal(.BigInt(id)),
+            .Err(msg) => .Throw(.Str(move msg)),
+        }
+    }
+    // 34: Intl.NumberFormat(locale?, opts?)
+    if tag == 34u8 {
+        return construct_intl_number_format(mut vm, args)
+    }
+    // 35: Intl.Collator(locale?, opts?)
+    if tag == 35u8 {
+        return construct_intl_collator(mut vm, args)
+    }
+    // 36: Intl.DateTimeFormat(locale?, opts?)
+    if tag == 36u8 {
+        return construct_intl_datetime_format(mut vm, args)
     }
     .Normal(.Undefined)
 }
@@ -986,6 +1089,59 @@ pub fn call_native_fn(mut vm: Vm, nid: u32, move this_val: JsValue, move args: V
         }
         return .Normal(.Promise(out_pid))
     }
+    // Reflect.* (80..85)
+    if nid == 80u32 {
+        // Reflect.get(target, prop, receiver?)
+        let target = arg_or_undef(args, 0u64)
+        let prop = prop_key_from_value(vm, arg_or_undef(args, 1u64))
+        return .Normal(get_property(mut vm, target, prop))
+    }
+    if nid == 81u32 {
+        // Reflect.set(target, prop, value, receiver?)
+        let target = arg_or_undef(args, 0u64)
+        let prop = prop_key_from_value(vm, arg_or_undef(args, 1u64))
+        let val = arg_or_undef(args, 2u64)
+        let ok = target is .Object(_) || target is .Array(_) || target is .Function(_) || target is .Proxy(_) || target is .TypedArray(_)
+        if ok {
+            set_property(mut vm, target, prop, move val)
+        }
+        return .Normal(.Bool(ok))
+    }
+    if nid == 82u32 {
+        // Reflect.has(target, prop)
+        let target = arg_or_undef(args, 0u64)
+        let prop = prop_key_from_value(vm, arg_or_undef(args, 1u64))
+        return has_property_vm(mut vm, target, prop)
+    }
+    if nid == 83u32 {
+        // Reflect.deleteProperty(target, prop)
+        let target = arg_or_undef(args, 0u64)
+        let prop = prop_key_from_value(vm, arg_or_undef(args, 1u64))
+        return delete_property_vm(mut vm, target, prop)
+    }
+    if nid == 84u32 {
+        // Reflect.ownKeys(target)
+        let target = arg_or_undef(args, 0u64)
+        let out = Vec.new()
+        let keys = get_enumerable_keys(vm, target)
+        let i = 0u64
+        while i < keys.len() {
+            out.push(JsValue.Str(keys[i].clone()))
+            i = i + 1u64
+        }
+        return .Normal(.Array(alloc_array(mut vm, move out)))
+    }
+    if nid == 85u32 {
+        // Reflect.apply(fn, thisArg, argsArray)
+        let fn_v = arg_or_undef(args, 0u64)
+        let this_arg = arg_or_undef(args, 1u64)
+        let call_args = if args.len() >= 3u64 {
+            extract_iterable_items(mut vm, args[2u64].clone())
+        } else {
+            Vec.new()
+        }
+        return call_value(mut vm, fn_v, move this_arg, move call_args)
+    }
     .Normal(.Undefined)
 }
 
@@ -1003,6 +1159,33 @@ pub fn call_method(mut vm: Vm, move recv: JsValue, prop: str, move args: Vec<JsV
                 return .Normal(.Str("Symbol(${d})"))
             }
             .Throw(.Str("TypeError: symbol.${prop} is not a function"))
+        },
+        .BigInt(bi_id) => {
+            if prop == "toString" {
+                if bi_id < vm.bigints.len() {
+                    let radix = if args.len() >= 1u64 && !(args[0u64] is .Undefined) {
+                        value_to_i64_clamp(args[0u64].clone())
+                    } else {
+                        10i64
+                    }
+                    return match bi_to_radix_string(vm.bigints[bi_id].clone(), radix) {
+                        .Ok(s) => .Normal(.Str(move s)),
+                        .Err(msg) => .Throw(.Str(move msg)),
+                    }
+                }
+                return .Normal(.Str("0"))
+            }
+            if prop == "valueOf" {
+                return .Normal(.BigInt(bi_id))
+            }
+            .Throw(.Str("TypeError: bigint.${prop} is not a function"))
+        },
+        .Generator(gid) => call_generator_method(mut vm, gid, prop, move args),
+        .TypedArray(tid) => call_typed_array_method(mut vm, tid, prop, move args),
+        .DataView(dvid) => call_data_view_method(mut vm, dvid, prop, move args),
+        .Proxy(pid) => {
+            let fn_val = get_property(mut vm, .Proxy(pid), prop)
+            call_value(mut vm, fn_val, .Proxy(pid), move args)
         },
         .Function(fid) => {
             if prop == "call" {

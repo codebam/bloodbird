@@ -1,0 +1,325 @@
+namespace libjs;
+
+// ES Modules registry, loader, caching, and namespace object construction.
+
+pub struct JsModule {
+    pub spec: str,
+    pub source: str,
+    pub loaded: bool,
+    pub loading: bool,
+    pub env_id: u64,
+    pub ns_oid: u64,
+    pub exports: Map<str, JsValue>,
+    pub export_bindings: Vec<(str, str)>,
+}
+
+fn find_module_idx(vm: Vm, spec: str) -> Option<u64> {
+    let i = 0u64
+    while i < vm.modules.len() {
+        if vm.modules[i].spec == spec {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn Vm.register_module(mut vm: Vm, spec: str, source: str) {
+    if find_module_idx(vm, spec) is .Some(idx) {
+        vm.modules[idx].source = source.clone()
+        vm.modules[idx].loaded = false
+        vm.modules[idx].loading = false
+        vm.modules[idx].exports.clear()
+        vm.modules[idx].export_bindings.clear()
+        return
+    }
+    vm.modules.push(JsModule {
+        spec: spec.clone(),
+        source: source.clone(),
+        loaded: false,
+        loading: false,
+        env_id: 0u64,
+        ns_oid: 0u64,
+        exports: Map.new(),
+        export_bindings: Vec.new(),
+    })
+}
+
+fn module_record_export(mut vm: Vm, mod_idx: u64, move name: str, move val: JsValue) {
+    if mod_idx >= vm.modules.len() { return }
+    let ns = vm.modules[mod_idx].ns_oid
+    vm.modules[mod_idx].exports.insert(name.clone(), val.clone())
+    if ns < vm.objects.len() {
+        vm.objects[ns].props.insert(move name, move val)
+    }
+}
+
+fn collect_decl_names(vm: Vm, sid: u64) -> Vec<str> {
+    let out = Vec.new()
+    if sid >= vm.ast_stmts.len() { return out }
+    let s = vm.ast_stmts[sid].clone()
+    match s {
+        .VarDecl { decls, .. } => {
+            let i = 0u64
+            while i < decls.len() {
+                if decls[i].pattern_kind == 0u8 {
+                    if decls[i].name.len() > 0u64 {
+                        out.push(decls[i].name.clone())
+                    }
+                } else {
+                    let j = 0u64
+                    while j < decls[i].pattern_names.len() {
+                        if decls[i].pattern_names[j].len() > 0u64 {
+                            out.push(decls[i].pattern_names[j].clone())
+                        }
+                        j = j + 1u64
+                    }
+                }
+                i = i + 1u64
+            }
+        },
+        .FuncDecl { name, .. } => {
+            if name.len() > 0u64 { out.push(move name) }
+        },
+        .ClassDecl(def) => {
+            if def.name.len() > 0u64 { out.push(move def.name) }
+        },
+        _ => {},
+    }
+    out
+}
+
+pub fn exec_import_stmt(mut vm: Vm, default_bind: Option<str>, ns_bind: Option<str>, named: [(str, str)], spec: str, env_id: u64) -> Flow {
+    let ns_val = match eval_module_internal(mut vm, spec) {
+        .Normal(v) => move v,
+        other => { return other },
+    }
+    let ns_oid = match ns_val {
+        .Object(o) => o,
+        _ => { return .Throw(.Str("SyntaxError: Failed to load module: ${spec}")) },
+    }
+    if default_bind is .Some(dname) {
+        let dv = if ns_oid < vm.objects.len() {
+            match vm.objects[ns_oid].props.get_cloned_str("default") {
+                .Some(v) => move v,
+                .None => JsValue.Undefined,
+            }
+        } else {
+            JsValue.Undefined
+        }
+        env_define(mut vm, env_id, dname.clone(), move dv, false)
+    }
+    if ns_bind is .Some(nname) {
+        env_define(mut vm, env_id, nname.clone(), .Object(ns_oid), false)
+    }
+    let i = 0u64
+    while i < named.len() {
+        let (imp_name, loc_name) = named[i].clone()
+        let v = if ns_oid < vm.objects.len() {
+            match vm.objects[ns_oid].props.get_cloned_str(imp_name) {
+                .Some(fv) => move fv,
+                .None => JsValue.Undefined,
+            }
+        } else {
+            JsValue.Undefined
+        }
+        env_define(mut vm, env_id, move loc_name, move v, false)
+        i = i + 1u64
+    }
+    .Normal(.Undefined)
+}
+
+fn hoist_module_func_decls(mut vm: Vm, stmt_ids: [u64], env_id: u64) {
+    let i = 0u64
+    while i < stmt_ids.len() {
+        let sid = stmt_ids[i]
+        if sid < vm.ast_stmts.len() {
+            let s = vm.ast_stmts[sid].clone()
+            let target_sid = if s is .ExportDecl { decl, .. } { decl } else { sid }
+            if target_sid < vm.ast_stmts.len() {
+                let ts = vm.ast_stmts[target_sid].clone()
+                if ts is .FuncDecl { name, params, rest_param, body, is_async, is_gen } {
+                    let fid = alloc_func(mut vm, JsFunc {
+                        name: name.clone(),
+                        env_id: env_id,
+                        params: move params,
+                        rest_param: move rest_param,
+                        body: body,
+                        is_arrow: false,
+                        is_async: is_async,
+                        is_generator: is_gen,
+                        bound_this: .Undefined,
+                        props: Map.new(),
+                        super_proto: .None,
+                        super_ctor: .None,
+                        parent_class: .None,
+                        proto_oid: .None,
+                        is_class_ctor: false,
+                        class_fields: Vec.new(),
+                        native_tag: 0u8,
+                        native_data: 0u64,
+                        bound_args: Vec.new(),
+                    })
+                    env_define(mut vm, env_id, move name, .Function(fid), false)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn eval_module_internal(mut vm: Vm, spec: str) -> Flow {
+    let idx_opt = find_module_idx(vm, spec)
+    let mod_idx = match idx_opt {
+        .Some(i) => i,
+        .None => { return .Throw(.Str("SyntaxError: Module not found: ${spec}")) },
+    }
+    if vm.modules[mod_idx].loaded {
+        return .Normal(.Object(vm.modules[mod_idx].ns_oid))
+    }
+    if vm.modules[mod_idx].loading {
+        return .Normal(.Object(vm.modules[mod_idx].ns_oid))
+    }
+    let src = vm.modules[mod_idx].source.clone()
+    let (toks, lex_err) = tokenize_all(src)
+    if lex_err is .Some(msg) {
+        return .Throw(.Str(move msg))
+    }
+    let exprs = std.mem.take(mut vm.ast_exprs)
+    let stmts = std.mem.take(mut vm.ast_stmts)
+    let p = Parser.new(move toks, move exprs, move stmts)
+    let body = parse_program(mut p)
+    let parse_err = move p.err
+    vm.ast_exprs = move p.exprs
+    vm.ast_stmts = move p.stmts
+    if parse_err is .Some(msg) {
+        return .Throw(.Str(move msg))
+    }
+
+    let mod_env = alloc_env(mut vm, .Some(vm.global_env))
+    let ns_oid = alloc_object_with_proto(mut vm, .None, true)
+    vm.modules[mod_idx].env_id = mod_env
+    vm.modules[mod_idx].ns_oid = ns_oid
+    vm.modules[mod_idx].loading = true
+
+    hoist_module_func_decls(mut vm, body, mod_env)
+
+    let i = 0u64
+    while i < body.len() {
+        let sid = body[i]
+        if sid >= vm.ast_stmts.len() {
+            i = i + 1u64
+            continue
+        }
+        let s = vm.ast_stmts[sid].clone()
+        match s {
+            .ImportStmt { default_bind, ns_bind, named, spec: ispec } => {
+                match exec_import_stmt(mut vm, default_bind, ns_bind, named, ispec, mod_env) {
+                    .Normal(_) => {},
+                    other => {
+                        vm.modules[mod_idx].loading = false
+                        return other
+                    },
+                }
+            },
+            .ExportDefaultExpr(eid) => {
+                match eval_expr(mut vm, eid, mod_env) {
+                    .Normal(v) => module_record_export(mut vm, mod_idx, "default", move v),
+                    other => {
+                        vm.modules[mod_idx].loading = false
+                        return other
+                    },
+                }
+            },
+            .ExportNamed { names } => {
+                let j = 0u64
+                while j < names.len() {
+                    let (local_n, exp_n) = names[j].clone()
+                    let val = match env_get(vm, mod_env, local_n) {
+                        .Some(v) => move v,
+                        .None => {
+                            vm.modules[mod_idx].loading = false
+                            return .Throw(.Str("ReferenceError: ${local_n} is not defined"))
+                        },
+                    }
+                    module_record_export(mut vm, mod_idx, exp_n.clone(), move val)
+                    vm.modules[mod_idx].export_bindings.push((move local_n, move exp_n))
+                    j = j + 1u64
+                }
+            },
+            .ExportDecl { decl, export_name } => {
+                match exec_stmt(mut vm, decl, mod_env) {
+                    .Normal(_) => {},
+                    other => {
+                        vm.modules[mod_idx].loading = false
+                        return other
+                    },
+                }
+                let names = collect_decl_names(vm, decl)
+                if export_name == "default" {
+                    if names.len() > 0u64 {
+                        let nm = names[0u64].clone()
+                        if env_get(vm, mod_env, nm) is .Some(v) {
+                            module_record_export(mut vm, mod_idx, "default", move v)
+                            vm.modules[mod_idx].export_bindings.push((move nm, "default"))
+                        }
+                    }
+                } else {
+                    let j = 0u64
+                    while j < names.len() {
+                        let nm = names[j].clone()
+                        if env_get(vm, mod_env, nm) is .Some(v) {
+                            module_record_export(mut vm, mod_idx, nm.clone(), move v)
+                            vm.modules[mod_idx].export_bindings.push((nm.clone(), move nm))
+                        }
+                        j = j + 1u64
+                    }
+                }
+            },
+            _ => {
+                match exec_stmt(mut vm, sid, mod_env) {
+                    .Normal(_) => {},
+                    other => {
+                        vm.modules[mod_idx].loading = false
+                        return other
+                    },
+                }
+            },
+        }
+        i = i + 1u64
+    }
+
+    // Sync live export bindings after full module evaluation.
+    let bindings = vm.modules[mod_idx].export_bindings.clone()
+    let bi = 0u64
+    while bi < bindings.len() {
+        let (loc_n, exp_n) = bindings[bi].clone()
+        if env_get(vm, mod_env, loc_n) is .Some(v) {
+            module_record_export(mut vm, mod_idx, move exp_n, move v)
+        }
+        bi = bi + 1u64
+    }
+
+    vm.modules[mod_idx].loading = false
+    vm.modules[mod_idx].loaded = true
+    .Normal(.Object(ns_oid))
+}
+
+pub fn Vm.eval_module(mut vm: Vm, spec: str) -> JsValue {
+    vm.last_error = .None
+    vm.step_exceeded = false
+    let res = eval_module_internal(mut vm, spec)
+    let out = match res {
+        .Normal(v) => move v,
+        .Throw(err) => {
+            if vm.last_error is .None {
+                let s = value_to_string(vm, err)
+                vm.last_error = .Some(move s)
+            }
+            return .Undefined
+        },
+        _ => JsValue.Undefined,
+    }
+    vm.drain_microtasks()
+    out
+}

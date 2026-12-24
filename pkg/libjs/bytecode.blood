@@ -699,22 +699,22 @@ pub fn exec_bytecode_chunk(mut vm: Vm, chunk: BytecodeChunk, env_id: u64) -> Flo
             .Eq => {
                 let rv = bc_pop(mut stack)
                 let lv = bc_pop(mut stack)
-                stack.push(.Bool(js_loose_eq(lv, rv)))
+                stack.push(.Bool(js_loose_eq_vm(vm, lv, rv)))
             },
             .StrictEq => {
                 let rv = bc_pop(mut stack)
                 let lv = bc_pop(mut stack)
-                stack.push(.Bool(js_strict_eq(lv, rv)))
+                stack.push(.Bool(js_strict_eq_vm(vm, lv, rv)))
             },
             .Neq => {
                 let rv = bc_pop(mut stack)
                 let lv = bc_pop(mut stack)
-                stack.push(.Bool(!js_loose_eq(lv, rv)))
+                stack.push(.Bool(!js_loose_eq_vm(vm, lv, rv)))
             },
             .StrictNeq => {
                 let rv = bc_pop(mut stack)
                 let lv = bc_pop(mut stack)
-                stack.push(.Bool(!js_strict_eq(lv, rv)))
+                stack.push(.Bool(!js_strict_eq_vm(vm, lv, rv)))
             },
             .Lt => {
                 let rv = bc_pop(mut stack)
@@ -758,7 +758,7 @@ pub fn exec_bytecode_chunk(mut vm: Vm, chunk: BytecodeChunk, env_id: u64) -> Flo
             },
             .TypeOf => {
                 let v = bc_pop(mut stack)
-                stack.push(.Str(value_typeof(v)))
+                stack.push(.Str(value_typeof_vm(vm, v)))
             },
             .Jump(target) => { pc = target },
             .JumpIfFalse(target) => {
@@ -827,14 +827,14 @@ pub fn exec_bytecode_chunk(mut vm: Vm, chunk: BytecodeChunk, env_id: u64) -> Flo
             .GetIndex => {
                 let key = bc_pop(mut stack)
                 let obj = bc_pop(mut stack)
-                let kstr = value_to_string(vm, key)
+                let kstr = prop_key_from_value(vm, key)
                 stack.push(get_property(mut vm, obj, kstr))
             },
             .SetIndex => {
                 let val = bc_pop(mut stack)
                 let key = bc_pop(mut stack)
                 let obj = bc_pop(mut stack)
-                let kstr = value_to_string(vm, key)
+                let kstr = prop_key_from_value(vm, key)
                 let ret = val.clone()
                 set_property(mut vm, obj, kstr, move val)
                 stack.push(move ret)

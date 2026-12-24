@@ -10,6 +10,7 @@ pub enum TokenKind {
     Error,
     Ident,
     Number,
+    BigInt,
     Str,
     TemplateNoSub,
     TemplateHead,
@@ -54,6 +55,9 @@ pub enum TokenKind {
     KwStatic,
     KwAsync,
     KwAwait,
+    KwYield,
+    KwImport,
+    KwExport,
     // Punctuation
     LParen,
     RParen,
@@ -228,6 +232,9 @@ fn keyword_kind(s: str) -> TokenKind {
     if s == "static" { return .KwStatic }
     if s == "async" { return .KwAsync }
     if s == "await" { return .KwAwait }
+    if s == "yield" { return .KwYield }
+    if s == "import" { return .KwImport }
+    if s == "export" { return .KwExport }
     .Ident
 }
 
@@ -403,6 +410,11 @@ fn lex_number(mut lx: Lexer, start_pos: u64, lb: bool) -> Token {
                 lx.pos = lx.pos + 1u64
             }
             let s = try { buf.to_str()? } catch { std.Malformed { .. } => "0" }
+            if lx.pos < n && lx.src.byte(lx.pos) == 110u8 {
+                lx.pos = lx.pos + 1u64
+                lx.regex_allowed = false
+                return Token { kind: .BigInt, text: move s, flags: "", num_val: 0.0f64, line_before: lb, pos: start_pos }
+            }
             let val = parse_radix_u64_to_f64(s, 2u64, 16u64)
             lx.regex_allowed = false
             return Token { kind: .Number, text: move s, flags: "", num_val: val, line_before: lb, pos: start_pos }
@@ -416,6 +428,11 @@ fn lex_number(mut lx: Lexer, start_pos: u64, lb: bool) -> Token {
                 lx.pos = lx.pos + 1u64
             }
             let s = try { buf.to_str()? } catch { std.Malformed { .. } => "0" }
+            if lx.pos < n && lx.src.byte(lx.pos) == 110u8 {
+                lx.pos = lx.pos + 1u64
+                lx.regex_allowed = false
+                return Token { kind: .BigInt, text: move s, flags: "", num_val: 0.0f64, line_before: lb, pos: start_pos }
+            }
             let val = parse_radix_u64_to_f64(s, 2u64, 2u64)
             lx.regex_allowed = false
             return Token { kind: .Number, text: move s, flags: "", num_val: val, line_before: lb, pos: start_pos }
@@ -429,6 +446,11 @@ fn lex_number(mut lx: Lexer, start_pos: u64, lb: bool) -> Token {
                 lx.pos = lx.pos + 1u64
             }
             let s = try { buf.to_str()? } catch { std.Malformed { .. } => "0" }
+            if lx.pos < n && lx.src.byte(lx.pos) == 110u8 {
+                lx.pos = lx.pos + 1u64
+                lx.regex_allowed = false
+                return Token { kind: .BigInt, text: move s, flags: "", num_val: 0.0f64, line_before: lb, pos: start_pos }
+            }
             let val = parse_radix_u64_to_f64(s, 2u64, 8u64)
             lx.regex_allowed = false
             return Token { kind: .Number, text: move s, flags: "", num_val: val, line_before: lb, pos: start_pos }
@@ -438,6 +460,12 @@ fn lex_number(mut lx: Lexer, start_pos: u64, lb: bool) -> Token {
         let c = lx.src.byte(lx.pos)
         if c != 95u8 { buf.push_byte(c) }
         lx.pos = lx.pos + 1u64
+    }
+    if lx.pos < n && lx.src.byte(lx.pos) == 110u8 {
+        lx.pos = lx.pos + 1u64
+        let s = try { buf.to_str()? } catch { std.Malformed { .. } => "0" }
+        lx.regex_allowed = false
+        return Token { kind: .BigInt, text: move s, flags: "", num_val: 0.0f64, line_before: lb, pos: start_pos }
     }
     if lx.pos < n && lx.src.byte(lx.pos) == 46u8 {
         if !(lx.pos + 1u64 < n && lx.src.byte(lx.pos + 1u64) == 46u8) {
@@ -547,6 +575,7 @@ pub fn Lexer.next(mut lx: Lexer) -> Token {
             .KwElse => true,
             .KwDo => true,
             .KwAwait => true,
+            .KwYield => true,
             _ => false,
         }
         return Token { kind: k, text: move s, flags: "", num_val: 0.0f64, line_before: lb, pos: start_pos }

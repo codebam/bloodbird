@@ -1,0 +1,143 @@
+namespace libgc;
+
+test "allocation rooting and sweep" {
+    let h = GcHeap.new()
+    let a = h.alloc(1u32)
+    let b = h.alloc(2u32)
+    assert h.is_alive(a)
+    assert h.is_alive(b)
+    assert h.stats.live_count == 2u64
+    assert h.stats.total_allocated == 2u64
+
+    h.add_root(a)
+    let freed = h.collect()
+    assert freed == 1u64
+    assert h.is_alive(a)
+    assert !h.is_alive(b)
+    assert h.stats.live_count == 1u64
+    assert h.stats.total_collected == 1u64
+    assert h.stats.collections == 1u64
+
+    h.remove_root(a)
+    let freed2 = h.collect()
+    assert freed2 == 1u64
+    assert !h.is_alive(a)
+    assert h.stats.live_count == 0u64
+    assert h.stats.total_collected == 2u64
+    assert h.stats.collections == 2u64
+}
+
+test "reachability graph traversal" {
+    let h = GcHeap.new()
+    let root = h.alloc(1u32)
+    let mid = h.alloc(1u32)
+    let leaf = h.alloc(1u32)
+    let orphan = h.alloc(1u32)
+    h.add_root(root)
+    h.add_edge(root, mid)
+    h.add_edge(mid, leaf)
+
+    let f1 = h.collect()
+    assert f1 == 1u64
+    assert h.is_alive(root)
+    assert h.is_alive(mid)
+    assert h.is_alive(leaf)
+    assert !h.is_alive(orphan)
+
+    h.clear_edges(mid)
+    let f2 = h.collect()
+    assert f2 == 1u64
+    assert h.is_alive(root)
+    assert h.is_alive(mid)
+    assert !h.is_alive(leaf)
+}
+
+test "cycle collection" {
+    let h = GcHeap.new()
+    let a = h.alloc(1u32)
+    let b = h.alloc(1u32)
+    let c = h.alloc(1u32)
+    h.add_edge(a, b)
+    h.add_edge(b, c)
+    h.add_edge(c, a)
+
+    // Rooted cycle must survive.
+    h.add_root(a)
+    let f1 = h.collect()
+    assert f1 == 0u64
+    assert h.is_alive(a)
+    assert h.is_alive(b)
+    assert h.is_alive(c)
+
+    // Unrooted cycle must be completely collected.
+    h.remove_root(a)
+    let f2 = h.collect()
+    assert f2 == 3u64
+    assert !h.is_alive(a)
+    assert !h.is_alive(b)
+    assert !h.is_alive(c)
+    assert h.stats.live_count == 0u64
+}
+
+test "slot reuse and generation invalidation" {
+    let h = GcHeap.new()
+    let old_id = h.alloc(1u32)
+    let freed = h.collect()
+    assert freed == 1u64
+    assert !h.is_alive(old_id)
+
+    let new_id = h.alloc(2u32)
+    assert new_id.index == old_id.index
+    assert new_id.gen != old_id.gen
+    assert h.is_alive(new_id)
+    assert !h.is_alive(old_id)
+    assert h.slots[new_id.index.to_u64()].tag == 2u32
+
+    // Edge/root operations with stale handle must be safely ignored.
+    h.add_root(old_id)
+    h.add_edge(old_id, new_id)
+    let freed2 = h.collect()
+    assert freed2 == 1u64
+    assert !h.is_alive(new_id)
+}
+
+test "self-cycle and deep chain without stack overflow" {
+    let h = GcHeap.new()
+    let s = h.alloc(1u32)
+    h.add_edge(s, s)
+    assert h.collect() == 1u64
+    assert !h.is_alive(s)
+
+    let first = h.alloc(1u32)
+    h.add_root(first)
+    let prev = first
+    let i = 0u64
+    while i < 2000u64 {
+        let cur = h.alloc(1u32)
+        h.add_edge(prev, cur)
+        prev = cur
+        i = i + 1u64
+    }
+    assert h.collect() == 0u64
+    assert h.stats.live_count == 2001u64
+
+    h.remove_root(first)
+    assert h.collect() == 2001u64
+    assert h.stats.live_count == 0u64
+}
+
+test "root deduplication and stats accumulation" {
+    let h = GcHeap.new()
+    let a = h.alloc(1u32)
+    h.add_root(a)
+    h.add_root(a)
+    assert h.roots.len() == 1u64
+    h.remove_root(a)
+    assert h.roots.len() == 0u64
+    let f = h.collect()
+    assert f == 1u64
+    assert h.stats.total_allocated == 1u64
+    assert h.stats.total_collected == 1u64
+    assert h.stats.collections == 1u64
+    assert h.stats.live_count == 0u64
+}

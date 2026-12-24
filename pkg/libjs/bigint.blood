@@ -1,0 +1,480 @@
+namespace libjs;
+
+// Arbitrary-precision signed integer arithmetic (ES2020 BigInt).
+// Stored as sign + normalized base-10 ASCII digit string so arbitrarily
+// large integers never overflow 64-bit registers.
+
+pub struct JsBigInt {
+    pub neg: bool,
+    pub digits: str,
+}
+
+pub fn bi_zero() -> JsBigInt {
+    JsBigInt { neg: false, digits: "0" }
+}
+
+pub fn bi_normalize(neg: bool, raw: str) -> JsBigInt {
+    let n = raw.len()
+    let i = 0u64
+    while i < n && raw.byte(i) == 48u8 {
+        i = i + 1u64
+    }
+    if i >= n {
+        return bi_zero()
+    }
+    let out = bytes_slice_to_str(raw, i, n)
+    JsBigInt { neg: neg, digits: move out }
+}
+
+pub fn bi_is_zero(a: JsBigInt) -> bool {
+    a.digits == "0"
+}
+
+pub fn bi_negate(a: JsBigInt) -> JsBigInt {
+    if bi_is_zero(a) {
+        return bi_zero()
+    }
+    JsBigInt { neg: !a.neg, digits: a.digits.clone() }
+}
+
+pub fn bi_to_string(a: JsBigInt) -> str {
+    if bi_is_zero(a) {
+        return "0"
+    }
+    if a.neg {
+        return "-${a.digits}"
+    }
+    a.digits.clone()
+}
+
+pub fn bi_cmp_mag(a: str, b: str) -> i64 {
+    if a.len() < b.len() { return -1i64 }
+    if a.len() > b.len() { return 1i64 }
+    let i = 0u64
+    while i < a.len() {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return -1i64 }
+        if ba > bb { return 1i64 }
+        i = i + 1u64
+    }
+    0i64
+}
+
+pub fn bi_cmp(a: JsBigInt, b: JsBigInt) -> i64 {
+    let az = bi_is_zero(a)
+    let bz = bi_is_zero(b)
+    if az && bz { return 0i64 }
+    if a.neg && !b.neg { return -1i64 }
+    if !a.neg && b.neg { return 1i64 }
+    let cm = bi_cmp_mag(a.digits, b.digits)
+    if a.neg { -cm } else { cm }
+}
+
+fn bi_add_mag(a: str, b: str) -> str {
+    let ia = a.len()
+    let ib = b.len()
+    let carry = 0u32
+    let rev = std.bytes.Bytes.new()
+    while ia > 0u64 || ib > 0u64 || carry > 0u32 {
+        let da = if ia > 0u64 {
+            ia = ia - 1u64
+            (a.byte(ia) - 48u8).to_u32()
+        } else {
+            0u32
+        }
+        let db = if ib > 0u64 {
+            ib = ib - 1u64
+            (b.byte(ib) - 48u8).to_u32()
+        } else {
+            0u32
+        }
+        let sum = da + db + carry
+        carry = sum / 10u32
+        rev.push_byte((48u32 + (sum % 10u32)).to_u8())
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let k = rev.len()
+    while k > 0u64 {
+        k = k - 1u64
+        out.push_byte(rev.byte(k))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Assumes bi_cmp_mag(a, b) >= 0.
+fn bi_sub_mag(a: str, b: str) -> str {
+    let ia = a.len()
+    let ib = b.len()
+    let borrow = 0i32
+    let rev = std.bytes.Bytes.new()
+    while ia > 0u64 {
+        ia = ia - 1u64
+        let da = (a.byte(ia) - 48u8).to_i32() - borrow
+        let db = if ib > 0u64 {
+            ib = ib - 1u64
+            (b.byte(ib) - 48u8).to_i32()
+        } else {
+            0i32
+        }
+        let diff = da - db
+        if diff < 0i32 {
+            diff = diff + 10i32
+            borrow = 1i32
+        } else {
+            borrow = 0i32
+        }
+        rev.push_byte((48i32 + diff).to_u8())
+    }
+    let k = rev.len()
+    while k > 1u64 && rev.byte(k - 1u64) == 48u8 {
+        k = k - 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(k)
+    while k > 0u64 {
+        k = k - 1u64
+        out.push_byte(rev.byte(k))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn bi_mul_mag(a: str, b: str) -> str {
+    if a == "0" || b == "0" {
+        return "0"
+    }
+    let na = a.len()
+    let nb = b.len()
+    let total = na + nb
+    let prod = Vec.new()
+    let i = 0u64
+    while i < total {
+        prod.push(0u32)
+        i = i + 1u64
+    }
+    let ia = na
+    while ia > 0u64 {
+        ia = ia - 1u64
+        let da = (a.byte(ia) - 48u8).to_u32()
+        let carry = 0u32
+        let ib = nb
+        while ib > 0u64 {
+            ib = ib - 1u64
+            let db = (b.byte(ib) - 48u8).to_u32()
+            let pos = ia + ib + 1u64
+            let v = prod[pos] + da * db + carry
+            prod[pos] = v % 10u32
+            carry = v / 10u32
+        }
+        prod[ia] = prod[ia] + carry
+    }
+    let start = 0u64
+    while start + 1u64 < total && prod[start] == 0u32 {
+        start = start + 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(total - start)
+    let k = start
+    while k < total {
+        out.push_byte((48u32 + prod[k]).to_u8())
+        k = k + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn bi_mul_small(a: str, d: u32) -> str {
+    if d == 0u32 || a == "0" {
+        return "0"
+    }
+    if d == 1u32 {
+        return a.clone()
+    }
+    let i = a.len()
+    let carry = 0u32
+    let rev = std.bytes.Bytes.new()
+    while i > 0u64 || carry > 0u32 {
+        let da = if i > 0u64 {
+            i = i - 1u64
+            (a.byte(i) - 48u8).to_u32()
+        } else {
+            0u32
+        }
+        let v = da * d + carry
+        rev.push_byte((48u32 + (v % 10u32)).to_u8())
+        carry = v / 10u32
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let k = rev.len()
+    while k > 0u64 {
+        k = k - 1u64
+        out.push_byte(rev.byte(k))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// Long division on magnitudes; assumes b != "0".
+fn bi_divmod_mag(a: str, b: str) -> (str, str) {
+    let cm = bi_cmp_mag(a, b)
+    if cm < 0i64 {
+        return ("0", a.clone())
+    }
+    if cm == 0i64 {
+        return ("1", "0")
+    }
+    let q_buf = std.bytes.Bytes.new()
+    let rem = "0"
+    let i = 0u64
+    let n = a.len()
+    while i < n {
+        let ch = a.byte(i)
+        if rem == "0" {
+            let tmp = std.bytes.Bytes.with_capacity(1u64)
+            tmp.push_byte(ch)
+            rem = std.text.from_utf8_lossy(tmp.view_of())
+        } else {
+            let tmp = rem.clone()
+            if ch < 128u8 {
+                std.text.push_byte(mut tmp, ch)
+            }
+            rem = move tmp
+        }
+        let qd = 0u32
+        if bi_cmp_mag(rem, b) >= 0i64 {
+            let lo = 1u32
+            let hi = 9u32
+            let best = 0u32
+            while lo <= hi {
+                let mid = (lo + hi) / 2u32
+                let prod = bi_mul_small(b, mid)
+                let c = bi_cmp_mag(prod, rem)
+                if c <= 0i64 {
+                    best = mid
+                    lo = mid + 1u32
+                } else {
+                    if mid == 0u32 { break }
+                    hi = mid - 1u32
+                }
+            }
+            qd = best
+            let sub_p = bi_mul_small(b, qd)
+            rem = bi_sub_mag(rem, sub_p)
+        }
+        if q_buf.len() > 0u64 || qd > 0u32 {
+            q_buf.push_byte((48u32 + qd).to_u8())
+        }
+        i = i + 1u64
+    }
+    let q = if q_buf.len() == 0u64 {
+        "0"
+    } else {
+        std.text.from_utf8_lossy(q_buf.view_of())
+    }
+    (move q, move rem)
+}
+
+pub fn bi_add(a: JsBigInt, b: JsBigInt) -> JsBigInt {
+    if a.neg == b.neg {
+        return bi_normalize(a.neg, bi_add_mag(a.digits, b.digits))
+    }
+    let cm = bi_cmp_mag(a.digits, b.digits)
+    if cm == 0i64 {
+        return bi_zero()
+    }
+    if cm > 0i64 {
+        bi_normalize(a.neg, bi_sub_mag(a.digits, b.digits))
+    } else {
+        bi_normalize(b.neg, bi_sub_mag(b.digits, a.digits))
+    }
+}
+
+pub fn bi_sub(a: JsBigInt, b: JsBigInt) -> JsBigInt {
+    bi_add(a, bi_negate(b))
+}
+
+pub fn bi_mul(a: JsBigInt, b: JsBigInt) -> JsBigInt {
+    if bi_is_zero(a) || bi_is_zero(b) {
+        return bi_zero()
+    }
+    bi_normalize(a.neg != b.neg, bi_mul_mag(a.digits, b.digits))
+}
+
+pub fn bi_div(a: JsBigInt, b: JsBigInt) -> Result<JsBigInt, str> {
+    if bi_is_zero(b) {
+        return .Err("RangeError: Division by zero")
+    }
+    let (q, _) = bi_divmod_mag(a.digits, b.digits)
+    .Ok(bi_normalize(a.neg != b.neg, q))
+}
+
+pub fn bi_mod(a: JsBigInt, b: JsBigInt) -> Result<JsBigInt, str> {
+    if bi_is_zero(b) {
+        return .Err("RangeError: Division by zero")
+    }
+    let (_, r) = bi_divmod_mag(a.digits, b.digits)
+    .Ok(bi_normalize(a.neg, r))
+}
+
+pub fn bi_to_radix_string(a: JsBigInt, radix: i64) -> Result<str, str> {
+    if radix < 2i64 || radix > 36i64 {
+        return .Err("RangeError: toString() radix argument must be between 2 and 36")
+    }
+    if bi_is_zero(a) {
+        return .Ok("0")
+    }
+    if radix == 10i64 {
+        return .Ok(bi_to_string(a))
+    }
+    let r_str = ""
+    std.text.push_i64(mut r_str, radix)
+    let cur = a.digits.clone()
+    let rev = std.bytes.Bytes.new()
+    while cur != "0" {
+        let (q, rem) = bi_divmod_mag(cur, r_str)
+        let rv = try {
+            std.text.parse_u64(rem)?
+        } catch {
+            std.Malformed { .. } => 0u64,
+            std.Overflow { .. } => 0u64,
+        }
+        let ch = if rv < 10u64 {
+            (48u64 + rv).to_u8()
+        } else {
+            (97u64 + rv - 10u64).to_u8()
+        }
+        rev.push_byte(ch)
+        cur = move q
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len() + 1u64)
+    if a.neg {
+        out.push_byte(45u8)
+    }
+    let k = rev.len()
+    while k > 0u64 {
+        k = k - 1u64
+        out.push_byte(rev.byte(k))
+    }
+    .Ok(std.text.from_utf8_lossy(out.view_of()))
+}
+
+pub fn bi_from_radix_digits(raw: str, radix: u64, neg: bool) -> Result<JsBigInt, str> {
+    let r_str = ""
+    std.text.push_u64(mut r_str, radix)
+    let acc = "0"
+    let got = false
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 95u8 {
+            i = i + 1u64
+            continue
+        }
+        let d = digit_val_radix(b, radix)
+        if d < 0i64 {
+            return .Err("SyntaxError: Cannot convert ${raw} to a BigInt")
+        }
+        got = true
+        let prod = bi_mul_mag(acc, r_str)
+        let d_str = ""
+        std.text.push_i64(mut d_str, d)
+        acc = bi_add_mag(prod, d_str)
+        i = i + 1u64
+    }
+    if !got {
+        return .Err("SyntaxError: Cannot convert ${raw} to a BigInt")
+    }
+    .Ok(bi_normalize(neg, acc))
+}
+
+pub fn bi_parse_str(raw: str) -> Result<JsBigInt, str> {
+    let s = std.text.trim(raw)
+    if s.len() == 0u64 {
+        return .Ok(bi_zero())
+    }
+    let i = 0u64
+    let neg = false
+    let first = s.byte(0u64)
+    if first == 45u8 {
+        neg = true
+        i = 1u64
+    } else if first == 43u8 {
+        i = 1u64
+    }
+    if i + 1u64 < s.len() && s.byte(i) == 48u8 {
+        let p = s.byte(i + 1u64)
+        let rest = bytes_slice_to_str(s, i + 2u64, s.len())
+        if p == 120u8 || p == 88u8 {
+            return bi_from_radix_digits(rest, 16u64, neg)
+        }
+        if p == 98u8 || p == 66u8 {
+            return bi_from_radix_digits(rest, 2u64, neg)
+        }
+        if p == 111u8 || p == 79u8 {
+            return bi_from_radix_digits(rest, 8u64, neg)
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let got = false
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 95u8 {
+            i = i + 1u64
+            continue
+        }
+        if !std.text.is_ascii_digit(b) {
+            return .Err("SyntaxError: Cannot convert ${raw} to a BigInt")
+        }
+        got = true
+        out.push_byte(b)
+        i = i + 1u64
+    }
+    if !got {
+        return .Err("SyntaxError: Cannot convert ${raw} to a BigInt")
+    }
+    .Ok(bi_normalize(neg, std.text.from_utf8_lossy(out.view_of())))
+}
+
+pub fn bi_from_f64(n: f64) -> Result<JsBigInt, str> {
+    if std.f64.is_nan(n) || std.f64.is_infinite(n) || std.f64.trunc(n) != n {
+        return .Err("RangeError: The number cannot be converted to a BigInt because it is not an integer")
+    }
+    if n == 0.0f64 {
+        return .Ok(bi_zero())
+    }
+    let neg = n < 0.0f64
+    let abs_n = std.f64.abs(n)
+    if abs_n < 9007199254740992.0f64 {
+        let i = abs_n.to_i64()
+        let s = ""
+        std.text.push_i64(mut s, i)
+        return .Ok(bi_normalize(neg, s))
+    }
+    let s = number_to_str(abs_n)
+    bi_from_radix_digits(s, 10u64, neg)
+}
+
+pub fn alloc_bigint(mut vm: Vm, move bi: JsBigInt) -> u64 {
+    let id = vm.bigints.len()
+    vm.bigints.push(move bi)
+    id
+}
+
+pub fn bi_eval_from_value(mut vm: Vm, v: JsValue) -> Result<u64, str> {
+    match v {
+        .BigInt(id) => .Ok(id),
+        .Bool(b) => {
+            let d = if b { "1" } else { "0" }
+            .Ok(alloc_bigint(mut vm, JsBigInt { neg: false, digits: d }))
+        },
+        .Number(n) => {
+            match bi_from_f64(n) {
+                .Ok(bi) => .Ok(alloc_bigint(mut vm, move bi)),
+                .Err(e) => .Err(move e),
+            }
+        },
+        .Str(s) => {
+            match bi_parse_str(s) {
+                .Ok(bi) => .Ok(alloc_bigint(mut vm, move bi)),
+                .Err(e) => .Err(move e),
+            }
+        },
+        _ => .Err("TypeError: Cannot convert value to a BigInt"),
+    }
+}

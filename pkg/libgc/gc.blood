@@ -1,0 +1,208 @@
+namespace libgc;
+
+// Tracing mark-and-sweep GC heap (port of Ladybird Libraries/LibGC).
+// Uses generational slot handles (GcId) and a free list with generation
+// bumps on sweep to invalidate dangling handles and safely reuse slots.
+
+pub fn stub() -> u8 { 0u8 }
+
+@derive(Copy, Eq)
+pub struct GcId {
+    pub index: u32,
+    pub gen: u32,
+}
+
+pub struct GcSlot {
+    pub alive: bool,
+    pub marked: bool,
+    pub gen: u32,
+    pub tag: u32,
+    pub edges: Vec<GcId>,
+}
+
+@derive(Copy)
+pub struct GcStats {
+    pub live_count: u64,
+    pub total_allocated: u64,
+    pub total_collected: u64,
+    pub collections: u64,
+}
+
+pub struct GcHeap {
+    pub slots: Vec<GcSlot>,
+    pub free_list: Vec<u32>,
+    pub roots: Vec<GcId>,
+    pub stats: GcStats,
+}
+
+pub fn GcHeap.new() -> GcHeap {
+    GcHeap {
+        slots: Vec.new(),
+        free_list: Vec.new(),
+        roots: Vec.new(),
+        stats: GcStats {
+            live_count: 0u64,
+            total_allocated: 0u64,
+            total_collected: 0u64,
+            collections: 0u64,
+        },
+    }
+}
+
+pub fn GcHeap.alloc(mut h: GcHeap, tag: u32) -> GcId {
+    h.stats.total_allocated = h.stats.total_allocated + 1u64
+    h.stats.live_count = h.stats.live_count + 1u64
+    if h.free_list.len() > 0u64 {
+        let reused_idx: u32 = try {
+            h.free_list.pop()?
+        } catch {
+            NotFound { .. } => 0u32,
+        }
+        let sidx = reused_idx.to_u64()
+        h.slots[sidx].alive = true
+        h.slots[sidx].marked = false
+        h.slots[sidx].tag = tag
+        h.slots[sidx].edges.clear()
+        let g = h.slots[sidx].gen
+        return GcId { index: reused_idx, gen: g }
+    }
+    let idx = h.slots.len().to_u32()
+    h.slots.push(GcSlot {
+        alive: true,
+        marked: false,
+        gen: 1u32,
+        tag: tag,
+        edges: Vec.new(),
+    })
+    GcId { index: idx, gen: 1u32 }
+}
+
+pub fn GcHeap.is_alive(h: GcHeap, id: GcId) -> bool {
+    let idx = id.index.to_u64()
+    if idx >= h.slots.len() {
+        return false
+    }
+    h.slots[idx].alive && h.slots[idx].gen == id.gen
+}
+
+pub fn GcHeap.add_edge(mut h: GcHeap, from: GcId, to: GcId) {
+    if !h.is_alive(from) || !h.is_alive(to) {
+        return
+    }
+    let fidx = from.index.to_u64()
+    h.slots[fidx].edges.push(to)
+}
+
+pub fn GcHeap.clear_edges(mut h: GcHeap, id: GcId) {
+    if !h.is_alive(id) {
+        return
+    }
+    let idx = id.index.to_u64()
+    h.slots[idx].edges.clear()
+}
+
+pub fn GcHeap.add_root(mut h: GcHeap, id: GcId) {
+    if !h.is_alive(id) {
+        return
+    }
+    let i = 0u64
+    while i < h.roots.len() {
+        if h.roots[i] == id {
+            return
+        }
+        i = i + 1u64
+    }
+    h.roots.push(id)
+}
+
+pub fn GcHeap.remove_root(mut h: GcHeap, id: GcId) {
+    let kept = Vec.new()
+    let i = 0u64
+    while i < h.roots.len() {
+        if h.roots[i] != id {
+            kept.push(h.roots[i])
+        }
+        i = i + 1u64
+    }
+    h.roots = move kept
+}
+
+pub fn GcHeap.collect(mut h: GcHeap) -> u64 {
+    let n = h.slots.len()
+    let i = 0u64
+    while i < n {
+        h.slots[i].marked = false
+        i = i + 1u64
+    }
+
+    // Iterative worklist mark phase starting from live roots.
+    let worklist = Vec.new()
+    let live_roots = Vec.new()
+    let ri = 0u64
+    while ri < h.roots.len() {
+        let r = h.roots[ri]
+        if h.is_alive(r) {
+            live_roots.push(r)
+            let ridx = r.index.to_u64()
+            if !h.slots[ridx].marked {
+                h.slots[ridx].marked = true
+                worklist.push(r)
+            }
+        }
+        ri = ri + 1u64
+    }
+    h.roots = move live_roots
+
+    while worklist.len() > 0u64 {
+        let cur: GcId = try {
+            worklist.pop()?
+        } catch {
+            NotFound { .. } => { break },
+        }
+        let cidx = cur.index.to_u64()
+        let ec = h.slots[cidx].edges.len()
+        let ei = 0u64
+        while ei < ec {
+            let target = h.slots[cidx].edges[ei]
+            if h.is_alive(target) {
+                let tidx = target.index.to_u64()
+                if !h.slots[tidx].marked {
+                    h.slots[tidx].marked = true
+                    worklist.push(target)
+                }
+            }
+            ei = ei + 1u64
+        }
+    }
+
+    // Sweep phase: reclaim unmarked live slots, bump gen, and push to free list.
+    let freed = 0u64
+    let alive_after = 0u64
+    let si = 0u64
+    while si < n {
+        if h.slots[si].alive {
+            if h.slots[si].marked {
+                h.slots[si].marked = false
+                alive_after = alive_after + 1u64
+            } else {
+                h.slots[si].alive = false
+                h.slots[si].marked = false
+                h.slots[si].edges.clear()
+                let next_gen = if h.slots[si].gen == 4294967295u32 {
+                    1u32
+                } else {
+                    h.slots[si].gen + 1u32
+                }
+                h.slots[si].gen = next_gen
+                h.free_list.push(si.to_u32())
+                freed = freed + 1u64
+            }
+        }
+        si = si + 1u64
+    }
+
+    h.stats.collections = h.stats.collections + 1u64
+    h.stats.total_collected = h.stats.total_collected + freed
+    h.stats.live_count = alive_after
+    freed
+}

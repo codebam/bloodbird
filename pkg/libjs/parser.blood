@@ -272,19 +272,27 @@ fn parse_stmt(mut p: Parser) -> u64 {
     }
     if k == .KwFunction {
         p.pos = p.pos + 1u64
+        let is_gen = p_match(mut p, .Star)
         let name = p_peek_text(p)
         p_expect(mut p, .Ident, "Expected function name")
         let (params, rest) = parse_func_params(mut p)
         let body = parse_block(mut p)
-        return p_add_stmt(mut p, .FuncDecl { name: move name, params: move params, rest_param: move rest, body: body, is_async: false })
+        return p_add_stmt(mut p, .FuncDecl { name: move name, params: move params, rest_param: move rest, body: body, is_async: false, is_gen: is_gen })
     }
     if k == .KwAsync && p.pos + 1u64 < p.tokens.len() && p.tokens[p.pos + 1u64].kind == .KwFunction && !p.tokens[p.pos + 1u64].line_before {
         p.pos = p.pos + 2u64
+        let is_gen = p_match(mut p, .Star)
         let name = p_peek_text(p)
         p_expect(mut p, .Ident, "Expected function name")
         let (params, rest) = parse_func_params(mut p)
         let body = parse_block(mut p)
-        return p_add_stmt(mut p, .FuncDecl { name: move name, params: move params, rest_param: move rest, body: body, is_async: true })
+        return p_add_stmt(mut p, .FuncDecl { name: move name, params: move params, rest_param: move rest, body: body, is_async: true, is_gen: is_gen })
+    }
+    if k == .KwExport {
+        return parse_export_stmt(mut p)
+    }
+    if k == .KwImport {
+        return parse_import_stmt(mut p)
     }
     if k == .KwClass {
         let def = parse_class_def(mut p, true)
@@ -581,7 +589,7 @@ fn try_parse_arrow(mut p: Parser) -> Option<u64> {
             let params = Vec.new()
             params.push(FuncParamAst { name: move name, default_expr: .None })
             let body = parse_arrow_body(mut p)
-            return .Some(p_add_expr(mut p, .Function { name: "", params: move params, rest_param: .None, body: body, is_arrow: true, is_async: is_async }))
+            return .Some(p_add_expr(mut p, .Function { name: "", params: move params, rest_param: .None, body: body, is_arrow: true, is_async: is_async, is_gen: false }))
         }
         p.pos = save
         p.err = move save_err
@@ -620,7 +628,7 @@ fn try_parse_arrow(mut p: Parser) -> Option<u64> {
         }
         p_expect(mut p, .Arrow, "Expected '=>'")
         let body = parse_arrow_body(mut p)
-        return .Some(p_add_expr(mut p, .Function { name: "", params: move params, rest_param: move rest, body: body, is_arrow: true, is_async: is_async }))
+        return .Some(p_add_expr(mut p, .Function { name: "", params: move params, rest_param: move rest, body: body, is_arrow: true, is_async: is_async, is_gen: false }))
     }
     p.pos = save
     p.err = move save_err
@@ -639,6 +647,19 @@ fn parse_arrow_body(mut p: Parser) -> u64 {
 }
 
 fn parse_assign_in(mut p: Parser, allow_in: bool) -> u64 {
+    if p_peek_kind(p) == .KwYield {
+        p.pos = p.pos + 1u64
+        if p_match(mut p, .Star) {
+            let arg = parse_assign_in(mut p, allow_in)
+            return p_add_expr(mut p, .YieldStar(arg))
+        }
+        let nk = p_peek_kind(p)
+        if p_can_auto_semi(p) || nk == .RParen || nk == .RBracket || nk == .Comma || nk == .Colon {
+            return p_add_expr(mut p, .Yield(.None))
+        }
+        let arg = parse_assign_in(mut p, allow_in)
+        return p_add_expr(mut p, .Yield(.Some(arg)))
+    }
     let arrow_opt = try_parse_arrow(mut p)
     if arrow_opt is .Some(aid) {
         return aid
@@ -1002,6 +1023,10 @@ fn parse_primary(mut p: Parser) -> u64 {
         let t = p_advance(mut p)
         return p_add_expr(mut p, .Number(t.num_val))
     }
+    if k == .BigInt {
+        let t = p_advance(mut p)
+        return p_add_expr(mut p, .BigInt(move t.text))
+    }
     if k == .Str {
         let t = p_advance(mut p)
         return p_add_expr(mut p, .Str(move t.text))
@@ -1088,23 +1113,25 @@ fn parse_primary(mut p: Parser) -> u64 {
     }
     if k == .KwFunction {
         p.pos = p.pos + 1u64
+        let is_gen = p_match(mut p, .Star)
         let name = ""
         if p_peek_kind(p) == .Ident {
             name = p_advance(mut p).text
         }
         let (params, rest) = parse_func_params(mut p)
         let body = parse_block(mut p)
-        return p_add_expr(mut p, .Function { name: move name, params: move params, rest_param: move rest, body: body, is_arrow: false, is_async: false })
+        return p_add_expr(mut p, .Function { name: move name, params: move params, rest_param: move rest, body: body, is_arrow: false, is_async: false, is_gen: is_gen })
     }
     if k == .KwAsync && p.pos + 1u64 < p.tokens.len() && p.tokens[p.pos + 1u64].kind == .KwFunction {
         p.pos = p.pos + 2u64
+        let is_gen = p_match(mut p, .Star)
         let name = ""
         if p_peek_kind(p) == .Ident {
             name = p_advance(mut p).text
         }
         let (params, rest) = parse_func_params(mut p)
         let body = parse_block(mut p)
-        return p_add_expr(mut p, .Function { name: move name, params: move params, rest_param: move rest, body: body, is_arrow: false, is_async: true })
+        return p_add_expr(mut p, .Function { name: move name, params: move params, rest_param: move rest, body: body, is_arrow: false, is_async: true, is_gen: is_gen })
     }
     if k == .KwClass {
         let def = parse_class_def(mut p, false)
@@ -1152,9 +1179,17 @@ fn parse_object_lit(mut p: Parser) -> u64 {
             p.pos = p.pos + 1u64
             let ke = parse_assign(mut p)
             p_expect(mut p, .RBracket, "Expected ']'")
-            p_expect(mut p, .Colon, "Expected ':'")
-            let v = parse_assign(mut p)
-            props.push(ObjPropAst { key: "", key_expr: .Some(ke), value: v, is_spread: false, kind: 0u8 })
+            if p_match(mut p, .Colon) {
+                let v = parse_assign(mut p)
+                props.push(ObjPropAst { key: "", key_expr: .Some(ke), value: v, is_spread: false, kind: 0u8 })
+            } else if p_peek_kind(p) == .LParen {
+                let (params, rest) = parse_func_params(mut p)
+                let body = parse_block(mut p)
+                let fn_e = p_add_expr(mut p, .Function { name: "", params: move params, rest_param: move rest, body: body, is_arrow: false, is_async: false, is_gen: false })
+                props.push(ObjPropAst { key: "", key_expr: .Some(ke), value: fn_e, is_spread: false, kind: 0u8 })
+            } else {
+                p_fail(mut p, "Expected ':' or '(' after computed property name")
+            }
             if !p_match(mut p, .Comma) {
                 break
             }
@@ -1194,7 +1229,7 @@ fn parse_object_lit(mut p: Parser) -> u64 {
             // Method shorthand: { foo(a) { return a } }
             let (params, rest) = parse_func_params(mut p)
             let body = parse_block(mut p)
-            let fn_e = p_add_expr(mut p, .Function { name: key.clone(), params: move params, rest_param: move rest, body: body, is_arrow: false, is_async: is_async })
+            let fn_e = p_add_expr(mut p, .Function { name: key.clone(), params: move params, rest_param: move rest, body: body, is_arrow: false, is_async: is_async, is_gen: false })
             props.push(ObjPropAst { key: move key, key_expr: .None, value: fn_e, is_spread: false, kind: mkind })
         } else {
             // Shorthand property: { a }
@@ -1248,6 +1283,123 @@ fn token_kw_name(k: TokenKind) -> str {
         .KwStatic => "static",
         .KwAsync => "async",
         .KwAwait => "await",
+        .KwYield => "yield",
+        .KwImport => "import",
+        .KwExport => "export",
         _ => "",
     }
+}
+
+fn parse_named_spec_list(mut p: Parser) -> Vec<(str, str)> {
+    p_expect(mut p, .LBrace, "Expected '{'")
+    let names = Vec.new()
+    while p_peek_kind(p) != .RBrace && p_peek_kind(p) != .Eof && p.err is .None {
+        let orig = p_peek_text(p)
+        if orig.len() == 0u64 {
+            orig = token_kw_name(p_peek_kind(p))
+        }
+        let _ = p_advance(mut p)
+        let alias = orig.clone()
+        if p_peek_kind(p) == .Ident && p_peek_text(p) == "as" {
+            p.pos = p.pos + 1u64
+            let a = p_peek_text(p)
+            if a.len() == 0u64 {
+                a = token_kw_name(p_peek_kind(p))
+            }
+            let _ = p_advance(mut p)
+            alias = move a
+        }
+        names.push((move orig, move alias))
+        if !p_match(mut p, .Comma) {
+            break
+        }
+    }
+    p_expect(mut p, .RBrace, "Expected '}'")
+    names
+}
+
+fn parse_export_stmt(mut p: Parser) -> u64 {
+    p.pos = p.pos + 1u64
+    if p_match(mut p, .KwDefault) {
+        let k = p_peek_kind(p)
+        if k == .KwFunction && p.pos + 1u64 < p.tokens.len() {
+            let nk = p.tokens[p.pos + 1u64].kind
+            if nk == .Ident || nk == .Star {
+                // export default function foo() {} or function* foo() {}
+                let save = p.pos
+                p.pos = p.pos + 1u64
+                let is_gen = p_match(mut p, .Star)
+                if p_peek_kind(p) == .Ident {
+                    let fname = p_advance(mut p).text
+                    let (params, rest) = parse_func_params(mut p)
+                    let body = parse_block(mut p)
+                    let decl = p_add_stmt(mut p, .FuncDecl { name: move fname, params: move params, rest_param: move rest, body: body, is_async: false, is_gen: is_gen })
+                    return p_add_stmt(mut p, .ExportDecl { decl: decl, export_name: "default" })
+                }
+                p.pos = save
+            }
+        }
+        if k == .KwClass && p.pos + 1u64 < p.tokens.len() && p.tokens[p.pos + 1u64].kind == .Ident {
+            let def = parse_class_def(mut p, true)
+            let decl = p_add_stmt(mut p, .ClassDecl(move def))
+            return p_add_stmt(mut p, .ExportDecl { decl: decl, export_name: "default" })
+        }
+        let e = parse_assign(mut p)
+        p_consume_semi(mut p)
+        return p_add_stmt(mut p, .ExportDefaultExpr(e))
+    }
+    if p_peek_kind(p) == .LBrace {
+        let names = parse_named_spec_list(mut p)
+        p_consume_semi(mut p)
+        return p_add_stmt(mut p, .ExportNamed { names: move names })
+    }
+    let decl = parse_stmt(mut p)
+    p_add_stmt(mut p, .ExportDecl { decl: decl, export_name: "" })
+}
+
+fn parse_import_stmt(mut p: Parser) -> u64 {
+    p.pos = p.pos + 1u64
+    let default_bind: Option<str> = .None
+    let ns_bind: Option<str> = .None
+    let named = Vec.new()
+    if p_peek_kind(p) == .Str {
+        let spec = p_advance(mut p).text
+        p_consume_semi(mut p)
+        return p_add_stmt(mut p, .ImportStmt { default_bind: .None, ns_bind: .None, named: move named, spec: move spec })
+    }
+    if p_peek_kind(p) == .Ident {
+        default_bind = .Some(p_advance(mut p).text)
+        if p_match(mut p, .Comma) {
+            if p_match(mut p, .Star) {
+                if p_peek_kind(p) == .Ident && p_peek_text(p) == "as" {
+                    p.pos = p.pos + 1u64
+                } else {
+                    p_fail(mut p, "Expected 'as' after '*'")
+                }
+                ns_bind = .Some(p_peek_text(p))
+                p_expect(mut p, .Ident, "Expected namespace binding name")
+            } else if p_peek_kind(p) == .LBrace {
+                named = parse_named_spec_list(mut p)
+            }
+        }
+    } else if p_match(mut p, .Star) {
+        if p_peek_kind(p) == .Ident && p_peek_text(p) == "as" {
+            p.pos = p.pos + 1u64
+        } else {
+            p_fail(mut p, "Expected 'as' after '*'")
+        }
+        ns_bind = .Some(p_peek_text(p))
+        p_expect(mut p, .Ident, "Expected namespace binding name")
+    } else if p_peek_kind(p) == .LBrace {
+        named = parse_named_spec_list(mut p)
+    }
+    if p_peek_kind(p) == .Ident && p_peek_text(p) == "from" {
+        p.pos = p.pos + 1u64
+    } else {
+        p_fail(mut p, "Expected 'from' in import statement")
+    }
+    let spec = p_peek_text(p)
+    p_expect(mut p, .Str, "Expected module specifier string")
+    p_consume_semi(mut p)
+    p_add_stmt(mut p, .ImportStmt { default_bind: move default_bind, ns_bind: move ns_bind, named: move named, spec: move spec })
 }

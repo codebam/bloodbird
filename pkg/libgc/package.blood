@@ -1,0 +1,6 @@
+/// Tracing mark-and-sweep GC heap (port of Ladybird LibGC).
+Package {
+    name: "libgc"
+    src: "."
+    caps: []
+}

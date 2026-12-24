@@ -725,3 +725,364 @@ test "Bytecode disassembler shows jumps and object ops" {
     assert std.text.contains(dis2, "NewObject")
     assert std.text.contains(dis2, "GetProp a")
 }
+
+// =========================================================================
+// Phase 4 Wave 2 Tests: GC integration, Generators & Iterators, ES Modules,
+// TypedArrays/ArrayBuffer/DataView, Proxy & Reflect, BigInt, Intl
+// =========================================================================
+
+test "GC integration collects unreachable cycles and keeps live roots" {
+    let vm = Vm.new()
+    let _ = vm.eval(
+        "let keep = { name: 'alive', nested: [1, 2, 3] };
+        let a = { tag: 'cycleA' };
+        let b = { tag: 'cycleB' };
+        a.b = b;
+        b.a = a;
+        a = null;
+        b = null;
+        let junk = { x: 1 };
+        junk = null;"
+    )
+    assert vm.last_error is .None
+    let freed = vm.gc_collect()
+    assert freed >= 3u64
+    let stats = vm.gc_stats()
+    assert stats.collections == 1u64
+    assert stats.total_collected >= 3u64
+    assert stats.total_allocated > stats.live_count
+
+    let after = vm.eval("keep.name + ':' + keep.nested.join(',')")
+    assert vm.last_error is .None
+    assert value_to_string(vm, after) == "alive:1,2,3"
+}
+
+test "GC keeps closure captured objects alive" {
+    let vm = Vm.new()
+    let _ = vm.eval(
+        "function makeBox(v) {
+            const box = { val: v };
+            return () => box.val;
+        }
+        const read = makeBox(42);
+        let dead = { big: [10, 20, 30] };
+        dead = null;"
+    )
+    assert vm.last_error is .None
+    let freed = vm.gc_collect()
+    assert freed >= 2u64
+    let r = vm.eval("read()")
+    assert vm.last_error is .None
+    assert value_to_number(r) == 42.0f64
+}
+
+test "generators yield yield-star next-send return throw and infinite" {
+    let vm = Vm.new()
+    let r = vm.eval(
+        "function* simple() {
+            yield 1;
+            yield 2;
+            return 99;
+        }
+        const g = simple();
+        const a = g.next();
+        const b = g.next();
+        const c = g.next();
+        const d = g.next();
+        `$${a.value}:$${a.done}|$${b.value}:$${b.done}|$${c.value}:$${c.done}|$${d.value}:$${d.done}`;"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, r) == "1:false|2:false|99:true|undefined:true"
+
+    // Two-way communication via .next(val)
+    let r2 = vm.eval(
+        "function* echo() {
+            const x = yield 'ask1';
+            const y = yield x * 2;
+            return y + 1;
+        }
+        const e = echo();
+        const s1 = e.next().value;
+        const s2 = e.next(10).value;
+        const s3 = e.next(7);
+        `$${s1}|$${s2}|$${s3.value}:$${s3.done}`;"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, r2) == "ask1|20|8:true"
+
+    // yield* delegation across arrays, strings, and nested generators
+    let r3 = vm.eval(
+        "function* inner() { yield 'x'; yield 'y'; }
+        function* outer() {
+            yield 0;
+            yield* inner();
+            yield* [1, 2];
+            yield* 'ab';
+        }
+        [...outer()].join(',');"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, r3) == "0,x,y,1,2,a,b"
+
+    // .return() runs finally and closes generator
+    let r4 = vm.eval(
+        "let finRan = false;
+        function* withFin() {
+            try {
+                yield 1;
+                yield 2;
+            } finally {
+                finRan = true;
+            }
+        }
+        const gf = withFin();
+        const first = gf.next().value;
+        const ret = gf.return('stop');
+        const after = gf.next();
+        `$${first}|$${ret.value}:$${ret.done}|$${after.done}|$${finRan}`;"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, r4) == "1|stop:true|true|true"
+
+    // .throw() caught inside generator try/catch
+    let r5 = vm.eval(
+        "function* catcher() {
+            try {
+                yield 'ok';
+                yield 'skip';
+            } catch (err) {
+                yield 'caught:' + err;
+            }
+        }
+        const gc = catcher();
+        const x1 = gc.next().value;
+        const x2 = gc.throw('boom').value;
+        const x3 = gc.next().done;
+        `$${x1}|$${x2}|$${x3}`;"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, r5) == "ok|caught:boom|true"
+
+    // Infinite generator + Array.from + for..of
+    let r6 = vm.eval(
+        "function* naturals(limit) {
+            let n = 0;
+            while (true) {
+                if (n >= limit) break;
+                yield n;
+                n = n + 1;
+            }
+        }
+        let sum = 0;
+        for (const v of naturals(5)) { sum += v; }
+        `$${sum}|$${Array.from(naturals(4)).join('-')}`;"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, r6) == "10|0-1-2-3"
+}
+
+test "custom Symbol.iterator protocol" {
+    let vm = Vm.new()
+    let r = vm.eval(
+        "const range = {
+            from: 3,
+            to: 6,
+            [Symbol.iterator]() {
+                let cur = this.from;
+                const end = this.to;
+                return {
+                    next() {
+                        if (cur <= end) {
+                            const v = cur;
+                            cur = cur + 1;
+                            return { value: v, done: false };
+                        }
+                        return { value: undefined, done: true };
+                    }
+                };
+            }
+        };
+        let sum = 0;
+        for (const x of range) { sum += x; }
+        const spread = [...range].join(',');
+        const af = Array.from(range, x => x * 10).join(',');
+        `$${sum}|$${spread}|$${af}|$${Object.keys(range).join(',')}`;"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, r) == "18|3,4,5,6|30,40,50,60|from,to"
+}
+
+test "ES modules register import export default namespace and caching" {
+    let vm = Vm.new()
+    vm.register_module("./counter.js",
+        "export let initCount = 0;
+        initCount = 1;
+        let secret = 10;
+        export const step = 5;
+        export function inc(x) { return x + step; }
+        function helper(x) { return x * 2; }
+        export { helper, secret as base };
+        export default function greet(name) { return 'hello ' + name; }"
+    )
+    vm.register_module("./app.js",
+        "import greet, { inc, base, helper as dbl } from './counter.js';
+        import * as ns from './counter.js';
+        import defaultAgain from './counter.js';
+        export const msg = greet('world');
+        export const total = inc(base) + dbl(3) + ns.step;
+        export const sameDefault = defaultAgain === ns.default;
+        export const initOnce = ns.initCount;"
+    )
+    let ns_val = vm.eval_module("./app.js")
+    assert vm.last_error is .None
+    let msg = get_property(mut vm, ns_val, "msg")
+    let total = get_property(mut vm, ns_val, "total")
+    let same_def = get_property(mut vm, ns_val, "sameDefault")
+    let init_once = get_property(mut vm, ns_val, "initOnce")
+    assert value_to_string(vm, msg) == "hello world"
+    assert value_to_number(total) == 26.0f64
+    assert value_to_bool(same_def)
+    assert value_to_number(init_once) == 1.0f64
+
+    // Missing module reports error cleanly
+    let _ = vm.eval_module("./missing.js")
+    assert vm.last_error is .Some(_)
+}
+
+test "TypedArrays ArrayBuffer and DataView" {
+    let vm = Vm.new()
+    let r = vm.eval(
+        "const buf = new ArrayBuffer(16);
+        const u8 = new Uint8Array(buf);
+        u8[0] = 1;
+        u8[1] = 2;
+        u8[2] = 257;
+        u8.set([10, 20, 30], 4);
+        const sub = u8.subarray(4, 7);
+        sub[1] = 99;
+        const sl = u8.slice(4, 7);
+        sl[0] = 77;
+
+        const dv = new DataView(buf);
+        dv.setUint8(3, 255);
+        dv.setInt32(8, 12345678, false);
+        const be = dv.getInt32(8, false);
+        dv.setInt32(12, -42, true);
+        const le = dv.getInt32(12, true);
+
+        const i32 = new Int32Array(buf);
+        const shared_i32 = i32[3];
+
+        const f64 = new Float64Array([1.5, -2.25, 3.125]);
+        const fbuf = new DataView(f64.buffer);
+        const f0 = f64[0];
+        const f1 = f64[1];
+        const f2 = fbuf.getFloat64(16, true);
+        `$${buf.byteLength}|$${u8[0]},$${u8[1]},$${u8[2]},$${dv.getUint8(3)}|$${u8[4]},$${u8[5]},$${u8[6]}|$${sl[0]}|$${be}|$${le}|$${shared_i32}|$${f0},$${f1},$${f2}|$${sub.byteOffset}:$${sub.byteLength}`;"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, r) == "16|1,2,1,255|10,99,30|77|12345678|-42|-42|1.5,-2.25,3.125|4:3"
+}
+
+test "Proxy traps and Reflect methods" {
+    let vm = Vm.new()
+    let r = vm.eval(
+        "const target = { a: 1, secret: 99 };
+        let log = [];
+        const p = new Proxy(target, {
+            get(t, prop) {
+                log.push('get:' + prop);
+                return prop === 'a' ? t[prop] * 10 : t[prop];
+            },
+            set(t, prop, val) {
+                log.push('set:' + prop + '=' + val);
+                t[prop] = val;
+                return true;
+            },
+            has(t, prop) {
+                if (prop === 'secret') return false;
+                return Reflect.has(t, prop);
+            },
+            deleteProperty(t, prop) {
+                if (prop === 'secret') return false;
+                return Reflect.deleteProperty(t, prop);
+            }
+        });
+        const ga = p.a;
+        p.b = 42;
+        const hasA = 'a' in p;
+        const hasSecret = 'secret' in p;
+        const delSecret = delete p.secret;
+        const delB = delete p.b;
+
+        function sum(x, y) { return x + y; }
+        const pf = new Proxy(sum, {
+            apply(fn, thisArg, args) {
+                return Reflect.apply(fn, thisArg, args) * 2;
+            }
+        });
+        const app = pf(3, 4);
+        const rGet = Reflect.get(target, 'a');
+        Reflect.set(target, 'c', 7);
+        const keys = Reflect.ownKeys(target).join(',');
+        `$${ga}|$${hasA}|$${hasSecret}|$${delSecret}|$${delB}|$${app}|$${typeof pf}|$${rGet}|$${keys}|$${target.secret}`;"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, r) == "10|true|false|false|true|14|function|1|a,secret,c|99"
+}
+
+test "BigInt arbitrary precision literals arithmetic comparisons and conversions" {
+    let vm = Vm.new()
+    let r = vm.eval(
+        "const big = 123456789012345678901234567890n;
+        const sum = big + 1n;
+        const diff = sum - 1n;
+        const prod = 100000000000000000000n * 100000000000000000000n;
+        const quot = 100n / 3n;
+        const rem = 100n % 3n;
+        const neg = -42n;
+        const hex = 0xffn;
+        const bin = 0b1010n;
+        const oct = 0o77n;
+        const fromStr = BigInt('999999999999999999999999999');
+        const fromNum = BigInt(42);
+        const eqStrict = (10n === 10n) && !(10n === 10);
+        const eqLoose = (10n == 10) && (big === diff);
+        const cmp = (1n < 2n) && (5n >= 5n) && !(3n > 9n);
+        `$${typeof big}|$${sum.toString()}|$${diff === big}|$${prod.toString()}|$${quot}|$${rem}|$${neg}|$${hex}|$${bin}|$${oct}|$${fromStr + 1n}|$${fromNum}|$${eqStrict}|$${eqLoose}|$${cmp}|$${255n.toString(16)}`;"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, r) == "bigint|123456789012345678901234567891|true|10000000000000000000000000000000000000000|33|1|-42|255|10|63|1000000000000000000000000000|42|true|true|true|ff"
+
+    let _ = vm.eval("10n / 0n;")
+    assert vm.last_error is .Some(_)
+}
+
+test "Intl NumberFormat Collator and DateTimeFormat" {
+    let vm = Vm.new()
+    let r = vm.eval(
+        "const nf = new Intl.NumberFormat('en-US');
+        const dec = nf.format(1234567.89);
+        const nfFrac = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        const frac = nfFrac.format(42.5);
+        const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(1234.5);
+        const negUsd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(-99.9);
+        const eur = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' }).format(50);
+        const pct = new Intl.NumberFormat('en-US', { style: 'percent' }).format(0.25);
+
+        const col = new Intl.Collator('en-US');
+        const c1 = col.compare('apple', 'banana');
+        const c2 = col.compare('same', 'same');
+        const c3 = col.compare('zebra', 'ant');
+        const colBase = new Intl.Collator('en-US', { sensitivity: 'base' });
+        const c4 = colBase.compare('abc', 'ABC');
+
+        const dtf = new Intl.DateTimeFormat('en-US');
+        const d0 = dtf.format(0);
+        const dShort = new Intl.DateTimeFormat('en-US', { dateStyle: 'short' }).format(0);
+        const dTime = new Intl.DateTimeFormat('en-US', { timeStyle: 'short' }).format(3661000);
+        `$${dec}|$${frac}|$${usd}|$${negUsd}|$${eur}|$${pct}|$${c1},$${c2},$${c3},$${c4}|$${d0}|$${dShort}|$${dTime}`;"
+    )
+    assert vm.last_error is .None
+    assert value_to_string(vm, r) == "1,234,567.89|42.50|$1,234.50|-$99.90|€50.00|25%|-1,0,1,0|1970-01-01|1/1/1970|1970-01-01 01:01:01"
+}

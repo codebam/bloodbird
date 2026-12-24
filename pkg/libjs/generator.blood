@@ -1,0 +1,1048 @@
+namespace libjs;
+
+// Generator runtime (function* / yield / yield* / .next / .return / .throw)
+// using an explicit AST frame stack so generators suspend and resume cleanly
+// across loops, branches, blocks, and try/catch/finally without OS fibers.
+
+@derive(Copy, Eq)
+pub enum GenState {
+    SuspendedStart,
+    SuspendedYield,
+    Executing,
+    Completed,
+}
+
+pub enum GenFrame {
+    Block { stmts: Vec<u64>, idx: u64, env_id: u64 },
+    While { cond: u64, body: u64, env_id: u64 },
+    DoWhile { body: u64, cond: u64, env_id: u64, first: bool },
+    For { cond: Option<u64>, update: Option<u64>, body: u64, env_id: u64, need_update: bool },
+    ForOf { kind: VarKind, var_name: str, items: Vec<JsValue>, idx: u64, body: u64, env_id: u64 },
+    ForIn { kind: VarKind, var_name: str, keys: Vec<str>, idx: u64, body: u64, env_id: u64 },
+    Try { catch_param: Option<str>, catch_body: Option<u64>, finally_body: Option<u64>, env_id: u64, phase: u8 },
+    YieldStar { items: Vec<JsValue>, idx: u64, gen_opt: Option<u64> },
+}
+
+pub enum GenWaitTarget {
+    None,
+    Var { env_id: u64, name: str, is_const: bool },
+    Assign { target_expr: u64, env_id: u64 },
+}
+
+pub struct JsGenerator {
+    pub state: GenState,
+    pub env_id: u64,
+    pub this_val: JsValue,
+    pub body_sid: u64,
+    pub frames: Vec<GenFrame>,
+    pub wait_target: GenWaitTarget,
+    pub pending_return: Option<JsValue>,
+    pub pending_throw: Option<JsValue>,
+    pub props: Map<str, JsValue>,
+}
+
+pub fn alloc_generator(mut vm: Vm, move g: JsGenerator) -> u64 {
+    let id = vm.generators.len()
+    vm.generators.push(move g)
+    id
+}
+
+priv fn make_iter_result(mut vm: Vm, move value: JsValue, done: bool) -> JsValue {
+    let oid = alloc_object(mut vm)
+    vm.objects[oid].props.insert("value", move value)
+    vm.objects[oid].props.insert("done", .Bool(done))
+    .Object(oid)
+}
+
+pub fn expr_has_yield(vm: Vm, eid: u64, depth: u64) -> bool {
+    if depth > 64u64 || eid >= vm.ast_exprs.len() { return false }
+    let e = vm.ast_exprs[eid].clone()
+    match e {
+        .Yield(_) => true,
+        .YieldStar(_) => true,
+        .Function { .. } => false,
+        .ClassExpr(_) => false,
+        .Unary { arg, .. } => expr_has_yield(vm, arg, depth + 1u64),
+        .Update { arg, .. } => expr_has_yield(vm, arg, depth + 1u64),
+        .Binary { left, right, .. } => expr_has_yield(vm, left, depth + 1u64) || expr_has_yield(vm, right, depth + 1u64),
+        .Logical { left, right, .. } => expr_has_yield(vm, left, depth + 1u64) || expr_has_yield(vm, right, depth + 1u64),
+        .Ternary { cond, then_expr, else_expr } => {
+            expr_has_yield(vm, cond, depth + 1u64) || expr_has_yield(vm, then_expr, depth + 1u64) || expr_has_yield(vm, else_expr, depth + 1u64)
+        },
+        .Assign { target, value, .. } => expr_has_yield(vm, target, depth + 1u64) || expr_has_yield(vm, value, depth + 1u64),
+        .Member { obj, .. } => expr_has_yield(vm, obj, depth + 1u64),
+        .Index { obj, key, .. } => expr_has_yield(vm, obj, depth + 1u64) || expr_has_yield(vm, key, depth + 1u64),
+        .Call { callee, args, .. } => {
+            if expr_has_yield(vm, callee, depth + 1u64) { return true }
+            let i = 0u64
+            while i < args.len() {
+                if expr_has_yield(vm, args[i].expr, depth + 1u64) { return true }
+                i = i + 1u64
+            }
+            false
+        },
+        .New { callee, args } => {
+            if expr_has_yield(vm, callee, depth + 1u64) { return true }
+            let i = 0u64
+            while i < args.len() {
+                if expr_has_yield(vm, args[i].expr, depth + 1u64) { return true }
+                i = i + 1u64
+            }
+            false
+        },
+        .Array(elems) => {
+            let i = 0u64
+            while i < elems.len() {
+                if expr_has_yield(vm, elems[i].expr, depth + 1u64) { return true }
+                i = i + 1u64
+            }
+            false
+        },
+        .Object(props) => {
+            let i = 0u64
+            while i < props.len() {
+                if props[i].key_expr is .Some(ke) && expr_has_yield(vm, ke, depth + 1u64) { return true }
+                if expr_has_yield(vm, props[i].value, depth + 1u64) { return true }
+                i = i + 1u64
+            }
+            false
+        },
+        .Template { exprs, .. } => {
+            let i = 0u64
+            while i < exprs.len() {
+                if expr_has_yield(vm, exprs[i], depth + 1u64) { return true }
+                i = i + 1u64
+            }
+            false
+        },
+        .Sequence(items) => {
+            let i = 0u64
+            while i < items.len() {
+                if expr_has_yield(vm, items[i], depth + 1u64) { return true }
+                i = i + 1u64
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn stmt_has_yield(vm: Vm, sid: u64, depth: u64) -> bool {
+    if depth > 64u64 || sid >= vm.ast_stmts.len() { return false }
+    let s = vm.ast_stmts[sid].clone()
+    match s {
+        .Expr(eid) => expr_has_yield(vm, eid, depth + 1u64),
+        .Block(stmts) => {
+            let i = 0u64
+            while i < stmts.len() {
+                if stmt_has_yield(vm, stmts[i], depth + 1u64) { return true }
+                i = i + 1u64
+            }
+            false
+        },
+        .VarDecl { decls, .. } => {
+            let i = 0u64
+            while i < decls.len() {
+                if decls[i].init is .Some(ie) {
+                    if expr_has_yield(vm, ie, depth + 1u64) { return true }
+                }
+                i = i + 1u64
+            }
+            false
+        },
+        .If { cond, then_s, else_s } => {
+            if expr_has_yield(vm, cond, depth + 1u64) || stmt_has_yield(vm, then_s, depth + 1u64) {
+                return true
+            }
+            if else_s is .Some(es) {
+                return stmt_has_yield(vm, es, depth + 1u64)
+            }
+            false
+        },
+        .While { cond, body } => expr_has_yield(vm, cond, depth + 1u64) || stmt_has_yield(vm, body, depth + 1u64),
+        .DoWhile { body, cond } => stmt_has_yield(vm, body, depth + 1u64) || expr_has_yield(vm, cond, depth + 1u64),
+        .For { init, cond, update, body } => {
+            if init is .Some(is) && stmt_has_yield(vm, is, depth + 1u64) { return true }
+            if cond is .Some(ce) && expr_has_yield(vm, ce, depth + 1u64) { return true }
+            if update is .Some(ue) && expr_has_yield(vm, ue, depth + 1u64) { return true }
+            stmt_has_yield(vm, body, depth + 1u64)
+        },
+        .ForOf { iterable, body, .. } => expr_has_yield(vm, iterable, depth + 1u64) || stmt_has_yield(vm, body, depth + 1u64),
+        .ForIn { obj, body, .. } => expr_has_yield(vm, obj, depth + 1u64) || stmt_has_yield(vm, body, depth + 1u64),
+        .Switch { disc, cases } => {
+            if expr_has_yield(vm, disc, depth + 1u64) { return true }
+            let i = 0u64
+            while i < cases.len() {
+                if cases[i].test_expr is .Some(te) && expr_has_yield(vm, te, depth + 1u64) { return true }
+                let j = 0u64
+                while j < cases[i].body.len() {
+                    if stmt_has_yield(vm, cases[i].body[j], depth + 1u64) { return true }
+                    j = j + 1u64
+                }
+                i = i + 1u64
+            }
+            false
+        },
+        .Return(opt) => if opt is .Some(e) { expr_has_yield(vm, e, depth + 1u64) } else { false },
+        .Throw(e) => expr_has_yield(vm, e, depth + 1u64),
+        .Try { body, catch_body, finally_body, .. } => {
+            if stmt_has_yield(vm, body, depth + 1u64) { return true }
+            if catch_body is .Some(cb) && stmt_has_yield(vm, cb, depth + 1u64) { return true }
+            if finally_body is .Some(fb) && stmt_has_yield(vm, fb, depth + 1u64) { return true }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn gen_pop_frame(mut vm: Vm, gid: u64) -> Option<GenFrame> {
+    if gid >= vm.generators.len() || vm.generators[gid].frames.len() == 0u64 {
+        return .None
+    }
+    try {
+        .Some(vm.generators[gid].frames.pop()?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+}
+
+fn gen_push_frame(mut vm: Vm, gid: u64, move fr: GenFrame) {
+    if gid < vm.generators.len() {
+        vm.generators[gid].frames.push(move fr)
+    }
+}
+
+fn gen_is_loop_frame(fr: GenFrame) -> bool {
+    match fr {
+        .While { .. } => true,
+        .DoWhile { .. } => true,
+        .For { .. } => true,
+        .ForOf { .. } => true,
+        .ForIn { .. } => true,
+        _ => false,
+    }
+}
+
+fn gen_unwind_break(mut vm: Vm, gid: u64) -> Option<GenFrame> {
+    while vm.generators[gid].frames.len() > 0u64 {
+        let fr_opt = gen_pop_frame(mut vm, gid)
+        if fr_opt is .Some(fr) {
+            if gen_is_loop_frame(fr) {
+                return .None
+            }
+            if fr is .Try { finally_body, env_id, phase, .. } {
+                if phase < 2u8 {
+                    if finally_body is .Some(fb) {
+                        gen_push_frame(mut vm, gid, .Try {
+                            catch_param: .None,
+                            catch_body: .None,
+                            finally_body: .Some(fb),
+                            env_id: env_id,
+                            phase: 2u8,
+                        })
+                        return .Some(.Block { stmts: { let v = Vec.new(); v.push(fb); v }, idx: 0u64, env_id: env_id })
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn gen_unwind_continue(mut vm: Vm, gid: u64) {
+    while vm.generators[gid].frames.len() > 0u64 {
+        let top_idx = vm.generators[gid].frames.len() - 1u64
+        if gen_is_loop_frame(vm.generators[gid].frames[top_idx]) {
+            return
+        }
+        let _ = gen_pop_frame(mut vm, gid)
+    }
+}
+
+// Returns .Some(Flow) if execution paused/threw/returned out of generator step.
+fn gen_unwind_throw(mut vm: Vm, gid: u64, move err: JsValue) -> Option<Flow> {
+    while vm.generators[gid].frames.len() > 0u64 {
+        let fr_opt = gen_pop_frame(mut vm, gid)
+        if fr_opt is .Some(fr) {
+            if fr is .Try { catch_param, catch_body, finally_body, env_id, phase } {
+                if phase == 0u8 {
+                    if catch_body is .Some(cb) {
+                        let cenv = alloc_env(mut vm, .Some(env_id))
+                        if catch_param is .Some(cp) {
+                            env_define(mut vm, cenv, cp, err.clone(), false)
+                        }
+                        gen_push_frame(mut vm, gid, .Try {
+                            catch_param: .None,
+                            catch_body: .None,
+                            finally_body: finally_body,
+                            env_id: env_id,
+                            phase: 1u8,
+                        })
+                        gen_push_stmt_frame(mut vm, gid, cb, cenv)
+                        return .None
+                    }
+                    if finally_body is .Some(fb) {
+                        vm.generators[gid].pending_throw = .Some(move err)
+                        gen_push_frame(mut vm, gid, .Try {
+                            catch_param: .None,
+                            catch_body: .None,
+                            finally_body: .None,
+                            env_id: env_id,
+                            phase: 2u8,
+                        })
+                        gen_push_stmt_frame(mut vm, gid, fb, env_id)
+                        return .None
+                    }
+                } else if phase == 1u8 {
+                    if finally_body is .Some(fb) {
+                        vm.generators[gid].pending_throw = .Some(move err)
+                        gen_push_frame(mut vm, gid, .Try {
+                            catch_param: .None,
+                            catch_body: .None,
+                            finally_body: .None,
+                            env_id: env_id,
+                            phase: 2u8,
+                        })
+                        gen_push_stmt_frame(mut vm, gid, fb, env_id)
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    vm.generators[gid].state = .Completed
+    vm.generators[gid].frames.clear()
+    .Some(.Throw(move err))
+}
+
+fn gen_unwind_return(mut vm: Vm, gid: u64, move val: JsValue) -> Option<Flow> {
+    while vm.generators[gid].frames.len() > 0u64 {
+        let fr_opt = gen_pop_frame(mut vm, gid)
+        if fr_opt is .Some(fr) {
+            if fr is .YieldStar { gen_opt: .Some(inner_gid), .. } {
+                let _ = gen_step(mut vm, inner_gid, val.clone(), true, true, false)
+            } else if fr is .Try { finally_body, env_id, phase, .. } {
+                if phase < 2u8 {
+                    if finally_body is .Some(fb) {
+                        vm.generators[gid].pending_return = .Some(move val)
+                        gen_push_frame(mut vm, gid, .Try {
+                            catch_param: .None,
+                            catch_body: .None,
+                            finally_body: .None,
+                            env_id: env_id,
+                            phase: 2u8,
+                        })
+                        gen_push_stmt_frame(mut vm, gid, fb, env_id)
+                        return .None
+                    }
+                }
+            }
+        }
+    }
+    vm.generators[gid].state = .Completed
+    vm.generators[gid].frames.clear()
+    .Some(.Normal(make_iter_result(mut vm, move val, true)))
+}
+
+fn gen_push_stmt_frame(mut vm: Vm, gid: u64, sid: u64, env_id: u64) {
+    if sid >= vm.ast_stmts.len() { return }
+    let s = vm.ast_stmts[sid].clone()
+    if s is .Block(stmts) {
+        let cenv = alloc_env(mut vm, .Some(env_id))
+        hoist_func_decls(mut vm, stmts, cenv)
+        gen_push_frame(mut vm, gid, .Block { stmts: move stmts, idx: 0u64, env_id: cenv })
+    } else {
+        let v = Vec.new()
+        v.push(sid)
+        gen_push_frame(mut vm, gid, .Block { stmts: move v, idx: 0u64, env_id: env_id })
+    }
+}
+
+fn gen_exec_yield_star(mut vm: Vm, gid: u64, target_val: JsValue) -> Result<(), Flow> {
+    if target_val is .Generator(inner_gid) {
+        gen_push_frame(mut vm, gid, .YieldStar { items: Vec.new(), idx: 0u64, gen_opt: .Some(inner_gid) })
+        return .Ok(())
+    }
+    let items = collect_iterable_values(mut vm, target_val)?
+    gen_push_frame(mut vm, gid, .YieldStar { items: move items, idx: 0u64, gen_opt: .None })
+    .Ok(())
+}
+
+// Collect items from any iterable: Array, Str, Set, Map, Generator, TypedArray, or custom [Symbol.iterator].
+pub fn collect_iterable_values(mut vm: Vm, val: JsValue) -> Result<Vec<JsValue>, Flow> {
+    match val {
+        .Array(aid) => {
+            if aid < vm.arrays.len() { return .Ok(vm.arrays[aid].clone()) }
+            .Ok(Vec.new())
+        },
+        .Str(s) => {
+            let out = Vec.new()
+            let chars = str_split_chars(s)
+            let i = 0u64
+            while i < chars.len() {
+                out.push(JsValue.Str(chars[i].clone()))
+                i = i + 1u64
+            }
+            .Ok(move out)
+        },
+        .SetObj(sid) => {
+            if sid < vm.set_objs.len() { return .Ok(vm.set_objs[sid].items.clone()) }
+            .Ok(Vec.new())
+        },
+        .MapObj(mid) => {
+            let out = Vec.new()
+            if mid < vm.map_objs.len() {
+                let ents = vm.map_objs[mid].entries.clone()
+                let i = 0u64
+                while i < ents.len() {
+                    let pair = Vec.new()
+                    pair.push(ents[i].key.clone())
+                    pair.push(ents[i].val.clone())
+                    out.push(JsValue.Array(alloc_array(mut vm, move pair)))
+                    i = i + 1u64
+                }
+            }
+            .Ok(move out)
+        },
+        .TypedArray(tid) => {
+            let out = Vec.new()
+            if tid < vm.typed_arrays.len() {
+                let len = vm.typed_arrays[tid].length
+                let i = 0u64
+                while i < len {
+                    out.push(typed_array_get_elem(vm, tid, i))
+                    i = i + 1u64
+                }
+            }
+            .Ok(move out)
+        },
+        .Generator(gid) => {
+            let out = Vec.new()
+            let guard = 0u64
+            while guard < 100000u64 {
+                guard = guard + 1u64
+                let step_res = gen_step(mut vm, gid, .Undefined, false, false, false)
+                let obj_v = match step_res {
+                    .Normal(v) => move v,
+                    other => { return .Err(other) },
+                }
+                let done = value_to_bool(get_property(mut vm, obj_v, "done"))
+                if done {
+                    break
+                }
+                out.push(get_property(mut vm, obj_v, "value"))
+            }
+            .Ok(move out)
+        },
+        .Object(_) | .Proxy(_) => {
+            let sym_k = symbol_prop_key(vm.sym_iterator)
+            let iter_fn = get_property(mut vm, val, sym_k)
+            if !is_callable(iter_fn) {
+                return .Err(.Throw(.Str("TypeError: value is not iterable")))
+            }
+            let iterator = match call_value(mut vm, iter_fn, val.clone(), Vec.new()) {
+                .Normal(v) => move v,
+                other => { return .Err(other) },
+            }
+            let out = Vec.new()
+            let guard = 0u64
+            while guard < 100000u64 {
+                guard = guard + 1u64
+                let step_res = call_method(mut vm, iterator.clone(), "next", Vec.new())
+                let obj_v = match step_res {
+                    .Normal(v) => move v,
+                    other => { return .Err(other) },
+                }
+                let done = value_to_bool(get_property(mut vm, obj_v, "done"))
+                if done {
+                    break
+                }
+                out.push(get_property(mut vm, obj_v, "value"))
+            }
+            .Ok(move out)
+        },
+        _ => .Err(.Throw(.Str("TypeError: value is not iterable"))),
+    }
+}
+
+fn gen_exec_single_stmt(mut vm: Vm, gid: u64, sid: u64, env_id: u64) -> Option<Flow> {
+    if sid >= vm.ast_stmts.len() { return .None }
+    let stmt = vm.ast_stmts[sid].clone()
+
+    // Direct yield forms for exact suspension/resumption semantics.
+    match stmt {
+        .Expr(eid) => {
+            if eid < vm.ast_exprs.len() {
+                let e = vm.ast_exprs[eid].clone()
+                match e {
+                    .Yield(arg_opt) => {
+                        let yv = if arg_opt is .Some(ae) {
+                            match eval_expr(mut vm, ae, env_id) {
+                                .Normal(v) => move v,
+                                .Throw(err) => { return gen_unwind_throw(mut vm, gid, move err) },
+                                other => { return .Some(other) },
+                            }
+                        } else {
+                            JsValue.Undefined
+                        }
+                        vm.generators[gid].wait_target = .None
+                        vm.generators[gid].state = .SuspendedYield
+                        return .Some(.Normal(make_iter_result(mut vm, move yv, false)))
+                    },
+                    .YieldStar(ae) => {
+                        let yv = match eval_expr(mut vm, ae, env_id) {
+                            .Normal(v) => move v,
+                            .Throw(err) => { return gen_unwind_throw(mut vm, gid, move err) },
+                            other => { return .Some(other) },
+                        }
+                        match gen_exec_yield_star(mut vm, gid, yv) {
+                            .Ok(_) => { return .None },
+                            .Err(.Throw(err)) => { return gen_unwind_throw(mut vm, gid, err.clone()) },
+                            .Err(other) => { return .Some(other) },
+                        }
+                    },
+                    .Assign { op: .Assign, target, value } => {
+                        if value < vm.ast_exprs.len() {
+                            if vm.ast_exprs[value].clone() is .Yield(arg_opt) {
+                                let yv = if arg_opt is .Some(ae) {
+                                    match eval_expr(mut vm, ae, env_id) {
+                                        .Normal(v) => move v,
+                                        .Throw(err) => { return gen_unwind_throw(mut vm, gid, move err) },
+                                        other => { return .Some(other) },
+                                    }
+                                } else {
+                                    JsValue.Undefined
+                                }
+                                vm.generators[gid].wait_target = .Assign { target_expr: target, env_id: env_id }
+                                vm.generators[gid].state = .SuspendedYield
+                                return .Some(.Normal(make_iter_result(mut vm, move yv, false)))
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        .VarDecl { kind, decls } => {
+            if decls.len() == 1u64 && decls[0u64].pattern_kind == 0u8 {
+                if decls[0u64].init is .Some(ie) && ie < vm.ast_exprs.len() {
+                    if vm.ast_exprs[ie].clone() is .Yield(arg_opt) {
+                        let yv = if arg_opt is .Some(ae) {
+                            match eval_expr(mut vm, ae, env_id) {
+                                .Normal(v) => move v,
+                                .Throw(err) => { return gen_unwind_throw(mut vm, gid, move err) },
+                                other => { return .Some(other) },
+                            }
+                        } else {
+                            JsValue.Undefined
+                        }
+                        let target_env = if kind == .Var { vm.global_env } else { env_id }
+                        vm.generators[gid].wait_target = .Var {
+                            env_id: target_env,
+                            name: decls[0u64].name.clone(),
+                            is_const: kind == .Const,
+                        }
+                        vm.generators[gid].state = .SuspendedYield
+                        return .Some(.Normal(make_iter_result(mut vm, move yv, false)))
+                    }
+                }
+            }
+        },
+        .Return(opt) => {
+            let rv = if opt is .Some(re) {
+                match eval_expr(mut vm, re, env_id) {
+                    .Normal(v) => move v,
+                    .Throw(err) => { return gen_unwind_throw(mut vm, gid, move err) },
+                    other => { return .Some(other) },
+                }
+            } else {
+                JsValue.Undefined
+            }
+            return gen_unwind_return(mut vm, gid, move rv)
+        },
+        .Throw(eid) => {
+            let err = match eval_expr(mut vm, eid, env_id) {
+                .Normal(v) => move v,
+                .Throw(e) => move e,
+                other => { return .Some(other) },
+            }
+            return gen_unwind_throw(mut vm, gid, move err)
+        },
+        .Break => {
+            let fin_opt = gen_unwind_break(mut vm, gid)
+            if fin_opt is .Some(ff) {
+                gen_push_frame(mut vm, gid, move ff)
+            }
+            return .None
+        },
+        .Continue => {
+            gen_unwind_continue(mut vm, gid)
+            return .None
+        },
+        .Block(stmts) => {
+            let cenv = alloc_env(mut vm, .Some(env_id))
+            hoist_func_decls(mut vm, stmts, cenv)
+            gen_push_frame(mut vm, gid, .Block { stmts: move stmts, idx: 0u64, env_id: cenv })
+            return .None
+        },
+        .If { cond, then_s, else_s } => {
+            if stmt_has_yield(vm, sid, 0u64) {
+                let cv = match eval_expr(mut vm, cond, env_id) {
+                    .Normal(v) => move v,
+                    .Throw(err) => { return gen_unwind_throw(mut vm, gid, move err) },
+                    other => { return .Some(other) },
+                }
+                if value_to_bool(cv) {
+                    gen_push_stmt_frame(mut vm, gid, then_s, env_id)
+                } else if else_s is .Some(es) {
+                    gen_push_stmt_frame(mut vm, gid, es, env_id)
+                }
+                return .None
+            }
+        },
+        .While { cond, body } => {
+            if stmt_has_yield(vm, sid, 0u64) {
+                gen_push_frame(mut vm, gid, .While { cond: cond, body: body, env_id: env_id })
+                return .None
+            }
+        },
+        .DoWhile { body, cond } => {
+            if stmt_has_yield(vm, sid, 0u64) {
+                gen_push_frame(mut vm, gid, .DoWhile { body: body, cond: cond, env_id: env_id, first: true })
+                return .None
+            }
+        },
+        .For { init, cond, update, body } => {
+            if stmt_has_yield(vm, sid, 0u64) {
+                let loop_env = alloc_env(mut vm, .Some(env_id))
+                if init is .Some(is) {
+                    match exec_stmt(mut vm, is, loop_env) {
+                        .Normal(_) => {},
+                        .Throw(err) => { return gen_unwind_throw(mut vm, gid, move err) },
+                        other => { return .Some(other) },
+                    }
+                }
+                gen_push_frame(mut vm, gid, .For { cond: cond, update: update, body: body, env_id: loop_env, need_update: false })
+                return .None
+            }
+        },
+        .ForOf { kind, var_name, iterable, body } => {
+            if stmt_has_yield(vm, sid, 0u64) {
+                let iter_val = match eval_expr(mut vm, iterable, env_id) {
+                    .Normal(v) => move v,
+                    .Throw(err) => { return gen_unwind_throw(mut vm, gid, move err) },
+                    other => { return .Some(other) },
+                }
+                let items = match collect_iterable_values(mut vm, iter_val) {
+                    .Ok(it) => move it,
+                    .Err(.Throw(err)) => { return gen_unwind_throw(mut vm, gid, err.clone()) },
+                    .Err(other) => { return .Some(other) },
+                }
+                gen_push_frame(mut vm, gid, .ForOf { kind: kind, var_name: move var_name, items: move items, idx: 0u64, body: body, env_id: env_id })
+                return .None
+            }
+        },
+        .ForIn { kind, var_name, obj, body } => {
+            if stmt_has_yield(vm, sid, 0u64) {
+                let oval = match eval_expr(mut vm, obj, env_id) {
+                    .Normal(v) => move v,
+                    .Throw(err) => { return gen_unwind_throw(mut vm, gid, move err) },
+                    other => { return .Some(other) },
+                }
+                let keys = get_enumerable_keys(vm, oval)
+                gen_push_frame(mut vm, gid, .ForIn { kind: kind, var_name: move var_name, keys: move keys, idx: 0u64, body: body, env_id: env_id })
+                return .None
+            }
+        },
+        .Try { body, catch_param, catch_body, finally_body } => {
+            if stmt_has_yield(vm, sid, 0u64) {
+                gen_push_frame(mut vm, gid, .Try {
+                    catch_param: move catch_param,
+                    catch_body: catch_body,
+                    finally_body: finally_body,
+                    env_id: env_id,
+                    phase: 0u8,
+                })
+                gen_push_stmt_frame(mut vm, gid, body, env_id)
+                return .None
+            }
+        },
+        _ => {},
+    }
+
+    // Fast path: statement contains no yield -> delegate straight to exec_stmt!
+    match exec_stmt(mut vm, sid, env_id) {
+        .Normal(_) => .None,
+        .Return(v) => gen_unwind_return(mut vm, gid, move v),
+        .Throw(err) => gen_unwind_throw(mut vm, gid, move err),
+        .Break => {
+            let fin_opt = gen_unwind_break(mut vm, gid)
+            if fin_opt is .Some(ff) {
+                gen_push_frame(mut vm, gid, move ff)
+            }
+            .None
+        },
+        .Continue => {
+            gen_unwind_continue(mut vm, gid)
+            .None
+        },
+        .Suspended => .None,
+    }
+}
+
+priv fn gen_step(mut vm: Vm, gid: u64, move send_val: JsValue, has_send: bool, is_return: bool, is_throw: bool) -> Flow {
+    if gid >= vm.generators.len() {
+        return .Throw(.Str("TypeError: invalid generator"))
+    }
+    let st = vm.generators[gid].state
+    if st == .Executing {
+        return .Throw(.Str("TypeError: Generator is already running"))
+    }
+    if st == .Completed {
+        if is_throw {
+            return .Throw(move send_val)
+        }
+        if is_return {
+            return .Normal(make_iter_result(mut vm, move send_val, true))
+        }
+        return .Normal(make_iter_result(mut vm, .Undefined, true))
+    }
+
+    if st == .SuspendedStart {
+        if is_throw {
+            vm.generators[gid].state = .Completed
+            return .Throw(move send_val)
+        }
+        if is_return {
+            vm.generators[gid].state = .Completed
+            return .Normal(make_iter_result(mut vm, move send_val, true))
+        }
+        let bsid = vm.generators[gid].body_sid
+        let genv = vm.generators[gid].env_id
+        vm.generators[gid].state = .Executing
+        gen_push_stmt_frame(mut vm, gid, bsid, genv)
+    } else {
+        vm.generators[gid].state = .Executing
+        // Handle delegation into an inner generator via yield*.
+        if vm.generators[gid].frames.len() > 0u64 {
+            let top = vm.generators[gid].frames.len() - 1u64
+            if vm.generators[gid].frames[top] is .YieldStar { gen_opt: .Some(inner_gid), .. } {
+                let res = gen_step(mut vm, inner_gid, send_val.clone(), has_send, is_return, is_throw)
+                match res {
+                    .Normal(rval) => {
+                        let done = value_to_bool(get_property(mut vm, rval, "done"))
+                        if !done {
+                            vm.generators[gid].state = .SuspendedYield
+                            return .Normal(move rval)
+                        }
+                        let _ = gen_pop_frame(mut vm, gid)
+                        if is_return {
+                            let rv = get_property(mut vm, rval, "value")
+                            let out = gen_unwind_return(mut vm, gid, move rv)
+                            if out is .Some(f) { return f }
+                        }
+                    },
+                    .Throw(err) => {
+                        let _ = gen_pop_frame(mut vm, gid)
+                        let out = gen_unwind_throw(mut vm, gid, move err)
+                        if out is .Some(f) { return f }
+                    },
+                    other => { return other },
+                }
+            } else {
+                let wt = vm.generators[gid].wait_target.clone()
+                vm.generators[gid].wait_target = .None
+                if is_return {
+                    let out = gen_unwind_return(mut vm, gid, move send_val)
+                    if out is .Some(f) { return f }
+                } else if is_throw {
+                    let out = gen_unwind_throw(mut vm, gid, move send_val)
+                    if out is .Some(f) { return f }
+                } else {
+                    let v = if has_send { move send_val } else { JsValue.Undefined }
+                    match wt {
+                        .Var { env_id, name, is_const } => {
+                            env_define(mut vm, env_id, move name, move v, is_const)
+                        },
+                        .Assign { target_expr, env_id } => {
+                            let aerr = assign_target(mut vm, target_expr, move v, env_id)
+                            if aerr is .Some(.Throw(err)) {
+                                let out = gen_unwind_throw(mut vm, gid, err.clone())
+                                if out is .Some(f) { return f }
+                            } else if aerr is .Some(f) {
+                                return f
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+        }
+    }
+
+    let eff_this = vm.generators[gid].this_val.clone()
+    vm.this_stack.push(move eff_this)
+    let result: Flow = .Normal(make_iter_result(mut vm, .Undefined, true))
+    let got_result = false
+
+    while vm.generators[gid].frames.len() > 0u64 && !got_result {
+        let tick = step_tick(mut vm)
+        if tick is .Some(f) {
+            vm.generators[gid].state = .Completed
+            result = f
+            got_result = true
+            break
+        }
+        let top_idx = vm.generators[gid].frames.len() - 1u64
+        let top_fr = vm.generators[gid].frames[top_idx].clone()
+        match top_fr {
+            .Block { stmts, idx, env_id } => {
+                if idx >= stmts.len() {
+                    let _ = gen_pop_frame(mut vm, gid)
+                } else {
+                    let sid = stmts[idx]
+                    vm.generators[gid].frames[top_idx] = .Block { stmts: move stmts, idx: idx + 1u64, env_id: env_id }
+                    let stop_opt = gen_exec_single_stmt(mut vm, gid, sid, env_id)
+                    if stop_opt is .Some(f) {
+                        result = f
+                        got_result = true
+                    }
+                }
+            },
+            .While { cond, body, env_id } => {
+                let cv = match eval_expr(mut vm, cond, env_id) {
+                    .Normal(v) => move v,
+                    .Throw(err) => {
+                        let out = gen_unwind_throw(mut vm, gid, move err)
+                        if out is .Some(f) {
+                            result = f
+                            got_result = true
+                        }
+                        continue
+                    },
+                    other => {
+                        result = other
+                        got_result = true
+                        continue
+                    },
+                }
+                if !value_to_bool(cv) {
+                    let _ = gen_pop_frame(mut vm, gid)
+                } else {
+                    gen_push_stmt_frame(mut vm, gid, body, env_id)
+                }
+            },
+            .DoWhile { body, cond, env_id, first } => {
+                if first {
+                    vm.generators[gid].frames[top_idx] = .DoWhile { body: body, cond: cond, env_id: env_id, first: false }
+                    gen_push_stmt_frame(mut vm, gid, body, env_id)
+                } else {
+                    let cv = match eval_expr(mut vm, cond, env_id) {
+                        .Normal(v) => move v,
+                        .Throw(err) => {
+                            let out = gen_unwind_throw(mut vm, gid, move err)
+                            if out is .Some(f) {
+                                result = f
+                                got_result = true
+                            }
+                            continue
+                        },
+                        other => {
+                            result = other
+                            got_result = true
+                            continue
+                        },
+                    }
+                    if !value_to_bool(cv) {
+                        let _ = gen_pop_frame(mut vm, gid)
+                    } else {
+                        gen_push_stmt_frame(mut vm, gid, body, env_id)
+                    }
+                }
+            },
+            .For { cond, update, body, env_id, need_update } => {
+                if need_update {
+                    vm.generators[gid].frames[top_idx] = .For { cond: cond, update: update, body: body, env_id: env_id, need_update: false }
+                    if update is .Some(ue) {
+                        match eval_expr(mut vm, ue, env_id) {
+                            .Normal(_) => {},
+                            .Throw(err) => {
+                                let out = gen_unwind_throw(mut vm, gid, move err)
+                                if out is .Some(f) {
+                                    result = f
+                                    got_result = true
+                                }
+                                continue
+                            },
+                            other => {
+                                result = other
+                                got_result = true
+                                continue
+                            },
+                        }
+                    }
+                }
+                let ok = true
+                if cond is .Some(ce) {
+                    let cv = match eval_expr(mut vm, ce, env_id) {
+                        .Normal(v) => move v,
+                        .Throw(err) => {
+                            let out = gen_unwind_throw(mut vm, gid, move err)
+                            if out is .Some(f) {
+                                result = f
+                                got_result = true
+                            }
+                            continue
+                        },
+                        other => {
+                            result = other
+                            got_result = true
+                            continue
+                        },
+                    }
+                    ok = value_to_bool(cv)
+                }
+                if !ok {
+                    let _ = gen_pop_frame(mut vm, gid)
+                } else {
+                    vm.generators[gid].frames[top_idx] = .For { cond: cond, update: update, body: body, env_id: env_id, need_update: true }
+                    gen_push_stmt_frame(mut vm, gid, body, env_id)
+                }
+            },
+            .ForOf { kind, var_name, items, idx, body, env_id } => {
+                if idx >= items.len() {
+                    let _ = gen_pop_frame(mut vm, gid)
+                } else {
+                    let item = items[idx].clone()
+                    vm.generators[gid].frames[top_idx] = .ForOf {
+                        kind: kind,
+                        var_name: var_name.clone(),
+                        items: move items,
+                        idx: idx + 1u64,
+                        body: body,
+                        env_id: env_id,
+                    }
+                    let ienv = alloc_env(mut vm, .Some(env_id))
+                    env_define(mut vm, ienv, move var_name, move item, kind == .Const)
+                    gen_push_stmt_frame(mut vm, gid, body, ienv)
+                }
+            },
+            .ForIn { kind, var_name, keys, idx, body, env_id } => {
+                if idx >= keys.len() {
+                    let _ = gen_pop_frame(mut vm, gid)
+                } else {
+                    let k = keys[idx].clone()
+                    vm.generators[gid].frames[top_idx] = .ForIn {
+                        kind: kind,
+                        var_name: var_name.clone(),
+                        keys: move keys,
+                        idx: idx + 1u64,
+                        body: body,
+                        env_id: env_id,
+                    }
+                    let ienv = alloc_env(mut vm, .Some(env_id))
+                    env_define(mut vm, ienv, move var_name, .Str(move k), kind == .Const)
+                    gen_push_stmt_frame(mut vm, gid, body, ienv)
+                }
+            },
+            .Try { finally_body, env_id, phase, .. } => {
+                let _ = gen_pop_frame(mut vm, gid)
+                if phase < 2u8 {
+                    if finally_body is .Some(fb) {
+                        gen_push_frame(mut vm, gid, .Try {
+                            catch_param: .None,
+                            catch_body: .None,
+                            finally_body: .None,
+                            env_id: env_id,
+                            phase: 2u8,
+                        })
+                        gen_push_stmt_frame(mut vm, gid, fb, env_id)
+                        continue
+                    }
+                }
+                let pr_opt = vm.generators[gid].pending_return.clone()
+                let pt_opt = vm.generators[gid].pending_throw.clone()
+                if pr_opt is .Some(rv) {
+                    vm.generators[gid].pending_return = .None
+                    let out = gen_unwind_return(mut vm, gid, rv.clone())
+                    if out is .Some(f) {
+                        result = f
+                        got_result = true
+                    }
+                } else if pt_opt is .Some(ev) {
+                    vm.generators[gid].pending_throw = .None
+                    let out = gen_unwind_throw(mut vm, gid, ev.clone())
+                    if out is .Some(f) {
+                        result = f
+                        got_result = true
+                    }
+                }
+            },
+            .YieldStar { items, idx, gen_opt } => {
+                if gen_opt is .Some(inner_gid) {
+                    let res = gen_step(mut vm, inner_gid, .Undefined, false, false, false)
+                    match res {
+                        .Normal(rval) => {
+                            let done = value_to_bool(get_property(mut vm, rval, "done"))
+                            if !done {
+                                vm.generators[gid].state = .SuspendedYield
+                                result = .Normal(move rval)
+                                got_result = true
+                            } else {
+                                let _ = gen_pop_frame(mut vm, gid)
+                            }
+                        },
+                        .Throw(err) => {
+                            let _ = gen_pop_frame(mut vm, gid)
+                            let out = gen_unwind_throw(mut vm, gid, move err)
+                            if out is .Some(f) {
+                                result = f
+                                got_result = true
+                            }
+                        },
+                        other => {
+                            result = other
+                            got_result = true
+                        },
+                    }
+                } else if idx >= items.len() {
+                    let _ = gen_pop_frame(mut vm, gid)
+                } else {
+                    let val = items[idx].clone()
+                    vm.generators[gid].frames[top_idx] = .YieldStar { items: move items, idx: idx + 1u64, gen_opt: .None }
+                    vm.generators[gid].wait_target = .None
+                    vm.generators[gid].state = .SuspendedYield
+                    result = .Normal(make_iter_result(mut vm, move val, false))
+                    got_result = true
+                }
+            },
+        }
+    }
+
+    let _ = try { vm.this_stack.pop()? } catch { NotFound { .. } => .Undefined }
+    if !got_result {
+        vm.generators[gid].state = .Completed
+        result = .Normal(make_iter_result(mut vm, .Undefined, true))
+    }
+    result
+}
+
+pub fn call_generator_method(mut vm: Vm, gid: u64, method: str, move args: Vec<JsValue>) -> Flow {
+    if method == "next" {
+        let has = args.len() > 0u64
+        let v = if has { args[0u64].clone() } else { JsValue.Undefined }
+        return gen_step(mut vm, gid, move v, has, false, false)
+    }
+    if method == "return" {
+        let v = if args.len() > 0u64 { args[0u64].clone() } else { JsValue.Undefined }
+        return gen_step(mut vm, gid, move v, true, true, false)
+    }
+    if method == "throw" {
+        let e = if args.len() > 0u64 { args[0u64].clone() } else { JsValue.Undefined }
+        return gen_step(mut vm, gid, move e, true, false, true)
+    }
+    if method == symbol_prop_key(vm.sym_iterator) {
+        return .Normal(.Generator(gid))
+    }
+    .Throw(.Str("TypeError: generator.${method} is not a function"))
+}

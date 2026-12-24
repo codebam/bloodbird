@@ -18,8 +18,33 @@ pub enum JsValue {
     MapObj(u64),
     SetObj(u64),
     Symbol(u64),
+    BigInt(u64),
+    Generator(u64),
+    ArrayBuffer(u64),
+    TypedArray(u64),
+    DataView(u64),
+    Proxy(u64),
     DomElement(u64),
     DomDocument,
+}
+
+pub fn symbol_prop_key(sym_id: u64) -> str {
+    let out = ""
+    std.text.push_byte(mut out, 1u8)
+    out.push("sym:")
+    std.text.push_u64(mut out, sym_id)
+    out
+}
+
+pub fn is_symbol_prop_key(key: str) -> bool {
+    key.len() > 0u64 && key.byte(0u64) == 1u8
+}
+
+pub fn prop_key_from_value(vm: Vm, v: JsValue) -> str {
+    if v is .Symbol(sid) {
+        return symbol_prop_key(sid)
+    }
+    value_to_string(vm, v)
 }
 
 pub enum DomOp {
@@ -83,6 +108,12 @@ pub fn value_to_bool(v: JsValue) -> bool {
         .MapObj(_) => true,
         .SetObj(_) => true,
         .Symbol(_) => true,
+        .BigInt(_) => true,
+        .Generator(_) => true,
+        .ArrayBuffer(_) => true,
+        .TypedArray(_) => true,
+        .DataView(_) => true,
+        .Proxy(_) => true,
         .DomElement(_) => true,
         .DomDocument => true,
     }
@@ -104,6 +135,12 @@ pub fn value_typeof(v: JsValue) -> str {
         .MapObj(_) => "object",
         .SetObj(_) => "object",
         .Symbol(_) => "symbol",
+        .BigInt(_) => "bigint",
+        .Generator(_) => "object",
+        .ArrayBuffer(_) => "object",
+        .TypedArray(_) => "object",
+        .DataView(_) => "object",
+        .Proxy(_) => "object",
         .DomElement(_) => "object",
         .DomDocument => "object",
     }
@@ -150,6 +187,12 @@ pub fn value_to_number(v: JsValue) -> f64 {
         .MapObj(_) => std.f64.NAN,
         .SetObj(_) => std.f64.NAN,
         .Symbol(_) => std.f64.NAN,
+        .BigInt(_) => std.f64.NAN,
+        .Generator(_) => std.f64.NAN,
+        .ArrayBuffer(_) => std.f64.NAN,
+        .TypedArray(_) => std.f64.NAN,
+        .DataView(_) => std.f64.NAN,
+        .Proxy(_) => std.f64.NAN,
         .DomElement(_) => std.f64.NAN,
         .DomDocument => std.f64.NAN,
     }
@@ -567,6 +610,12 @@ pub fn js_strict_eq(a: JsValue, b: JsValue) -> bool {
         (.MapObj(x), .MapObj(y)) => x == y,
         (.SetObj(x), .SetObj(y)) => x == y,
         (.Symbol(x), .Symbol(y)) => x == y,
+        (.BigInt(x), .BigInt(y)) => x == y,
+        (.Generator(x), .Generator(y)) => x == y,
+        (.ArrayBuffer(x), .ArrayBuffer(y)) => x == y,
+        (.TypedArray(x), .TypedArray(y)) => x == y,
+        (.DataView(x), .DataView(y)) => x == y,
+        (.Proxy(x), .Proxy(y)) => x == y,
         (.DomElement(x), .DomElement(y)) => x == y,
         (.DomDocument, .DomDocument) => true,
         _ => false,
@@ -631,6 +680,35 @@ pub fn value_to_string(vm: Vm, v: JsValue) -> str {
                 return "Symbol(${d})"
             }
             "Symbol()"
+        },
+        .BigInt(id) => {
+            if id < vm.bigints.len() {
+                return bi_to_string(vm.bigints[id].clone())
+            }
+            "0"
+        },
+        .Generator(_) => "[object Generator]",
+        .ArrayBuffer(_) => "[object ArrayBuffer]",
+        .TypedArray(tid) => {
+            if tid < vm.typed_arrays.len() {
+                let out = ""
+                let len = vm.typed_arrays[tid].length
+                let i = 0u64
+                while i < len {
+                    if i > 0u64 { out.push(",") }
+                    out.push(value_to_string(vm, typed_array_get_elem(vm, tid, i)))
+                    i = i + 1u64
+                }
+                return out
+            }
+            ""
+        },
+        .DataView(_) => "[object DataView]",
+        .Proxy(pid) => {
+            if pid < vm.proxies.len() {
+                return value_to_string(vm, vm.proxies[pid].target.clone())
+            }
+            "[object Object]"
         },
         .Array(aid) => {
             if aid >= vm.arrays.len() {

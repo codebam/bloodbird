@@ -1,0 +1,512 @@
+namespace libjs;
+
+// ArrayBuffer, TypedArrays (Uint8Array, Int32Array, Float64Array), and DataView.
+
+pub struct JsArrayBuffer {
+    pub bytes: Vec<u8>,
+}
+
+@derive(Copy, Eq)
+pub enum TypedArrayKind {
+    Uint8,
+    Int32,
+    Float64,
+}
+
+@derive(Copy)
+pub struct JsTypedArray {
+    pub kind: TypedArrayKind,
+    pub buffer_id: u64,
+    pub byte_offset: u64,
+    pub byte_length: u64,
+    pub length: u64,
+}
+
+@derive(Copy)
+pub struct JsDataView {
+    pub buffer_id: u64,
+    pub byte_offset: u64,
+    pub byte_length: u64,
+}
+
+pub fn ta_elem_size(kind: TypedArrayKind) -> u64 {
+    match kind {
+        .Uint8 => 1u64,
+        .Int32 => 4u64,
+        .Float64 => 8u64,
+    }
+}
+
+pub fn alloc_array_buffer(mut vm: Vm, byte_len: u64) -> u64 {
+    let bytes = Vec.new()
+    let i = 0u64
+    while i < byte_len {
+        bytes.push(0u8)
+        i = i + 1u64
+    }
+    let id = vm.array_buffers.len()
+    vm.array_buffers.push(JsArrayBuffer { bytes: move bytes })
+    id
+}
+
+pub fn alloc_typed_array(mut vm: Vm, kind: TypedArrayKind, buffer_id: u64, byte_offset: u64, length: u64) -> u64 {
+    let esz = ta_elem_size(kind)
+    let id = vm.typed_arrays.len()
+    vm.typed_arrays.push(JsTypedArray {
+        kind: kind,
+        buffer_id: buffer_id,
+        byte_offset: byte_offset,
+        byte_length: length * esz,
+        length: length,
+    })
+    id
+}
+
+pub fn alloc_data_view(mut vm: Vm, buffer_id: u64, byte_offset: u64, byte_length: u64) -> u64 {
+    let id = vm.data_views.len()
+    vm.data_views.push(JsDataView {
+        buffer_id: buffer_id,
+        byte_offset: byte_offset,
+        byte_length: byte_length,
+    })
+    id
+}
+
+fn buf_read_u8(vm: Vm, buf_id: u64, offset: u64) -> u8 {
+    if buf_id >= vm.array_buffers.len() { return 0u8 }
+    if offset >= vm.array_buffers[buf_id].bytes.len() { return 0u8 }
+    vm.array_buffers[buf_id].bytes[offset]
+}
+
+fn buf_write_u8(mut vm: Vm, buf_id: u64, offset: u64, val: u8) {
+    if buf_id >= vm.array_buffers.len() { return }
+    if offset >= vm.array_buffers[buf_id].bytes.len() { return }
+    vm.array_buffers[buf_id].bytes[offset] = val
+}
+
+fn buf_read_i32(vm: Vm, buf_id: u64, offset: u64, little_endian: bool) -> i32 {
+    let b0 = buf_read_u8(vm, buf_id, offset).to_u32()
+    let b1 = buf_read_u8(vm, buf_id, offset + 1u64).to_u32()
+    let b2 = buf_read_u8(vm, buf_id, offset + 2u64).to_u32()
+    let b3 = buf_read_u8(vm, buf_id, offset + 3u64).to_u32()
+    let u = if little_endian {
+        b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+    } else {
+        (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+    }
+    u.to_i32()
+}
+
+fn buf_write_i32(mut vm: Vm, buf_id: u64, offset: u64, val: i32, little_endian: bool) {
+    let u = val.to_u32()
+    let b0 = (u & 255u32).to_u8()
+    let b1 = ((u >> 8u32) & 255u32).to_u8()
+    let b2 = ((u >> 16u32) & 255u32).to_u8()
+    let b3 = ((u >> 24u32) & 255u32).to_u8()
+    if little_endian {
+        buf_write_u8(mut vm, buf_id, offset, b0)
+        buf_write_u8(mut vm, buf_id, offset + 1u64, b1)
+        buf_write_u8(mut vm, buf_id, offset + 2u64, b2)
+        buf_write_u8(mut vm, buf_id, offset + 3u64, b3)
+    } else {
+        buf_write_u8(mut vm, buf_id, offset, b3)
+        buf_write_u8(mut vm, buf_id, offset + 1u64, b2)
+        buf_write_u8(mut vm, buf_id, offset + 2u64, b1)
+        buf_write_u8(mut vm, buf_id, offset + 3u64, b0)
+    }
+}
+
+// Pure-Blood IEEE-754 binary64 encoder (handles 0, -0, NaN, +/-Inf, normals, subnormals).
+fn f64_to_u64_bits(x: f64) -> u64 {
+    if std.f64.is_nan(x) {
+        return 9221120237041090560u64 // 0x7ff8000000000000 canonical quiet NaN
+    }
+    let sign = if x < 0.0f64 { 1u64 } else { 0u64 }
+    let ax = std.f64.abs(x)
+    if std.f64.is_infinite(ax) {
+        return (sign << 63u64) | (2047u64 << 52u64)
+    }
+    if ax == 0.0f64 {
+        return sign << 63u64
+    }
+    let exp = 1023i64
+    let m = ax
+    while m >= 2.0f64 && exp < 2046i64 {
+        m = m * 0.5f64
+        exp = exp + 1i64
+    }
+    while m < 1.0f64 && exp > 0i64 {
+        m = m * 2.0f64
+        exp = exp - 1i64
+    }
+    let frac = if exp == 0i64 {
+        // Subnormal: ax = (frac / 2^52) * 2^-1022
+        m = m * 0.5f64
+        m * 4503599627370496.0f64
+    } else {
+        (m - 1.0f64) * 4503599627370496.0f64
+    }
+    let mant = std.num.max(std.f64.floor(frac + 0.5f64).to_i64(), 0i64).to_u64()
+    if mant >= 4503599627370496u64 {
+        mant = 0u64
+        exp = exp + 1i64
+    }
+    let exp_u = std.num.max(exp, 0i64).to_u64()
+    if exp_u >= 2047u64 {
+        return (sign << 63u64) | (2047u64 << 52u64)
+    }
+    (sign << 63u64) | (exp_u << 52u64) | (mant & 4503599627370495u64)
+}
+
+fn u64_bits_to_f64(bits: u64) -> f64 {
+    let sign = (bits >> 63u64) & 1u64
+    let exp_u = (bits >> 52u64) & 2047u64
+    let mant = bits & 4503599627370495u64
+    if exp_u == 2047u64 {
+        if mant != 0u64 {
+            return std.f64.NAN
+        }
+        return if sign == 1u64 { std.f64.NEG_INFINITY } else { std.f64.INFINITY }
+    }
+    if exp_u == 0u64 {
+        if mant == 0u64 {
+            return 0.0f64
+        }
+        let v = (mant.to_f64() / 4503599627370496.0f64) * std.f64.pow(2.0f64, -1022.0f64)
+        return if sign == 1u64 { -v } else { v }
+    }
+    let exp = exp_u.to_i64() - 1023i64
+    let v = (1.0f64 + mant.to_f64() / 4503599627370496.0f64) * std.f64.pow(2.0f64, exp.to_f64())
+    if sign == 1u64 { -v } else { v }
+}
+
+fn buf_read_f64(vm: Vm, buf_id: u64, offset: u64, little_endian: bool) -> f64 {
+    let bits = 0u64
+    let i = 0u64
+    while i < 8u64 {
+        let b = buf_read_u8(vm, buf_id, offset + i).to_u64()
+        if little_endian {
+            bits = bits | (b << (i * 8u64))
+        } else {
+            bits = (bits << 8u64) | b
+        }
+        i = i + 1u64
+    }
+    u64_bits_to_f64(bits)
+}
+
+fn buf_write_f64(mut vm: Vm, buf_id: u64, offset: u64, val: f64, little_endian: bool) {
+    let bits = f64_to_u64_bits(val)
+    let i = 0u64
+    while i < 8u64 {
+        let sh = if little_endian { i * 8u64 } else { (7u64 - i) * 8u64 }
+        let b = ((bits >> sh) & 255u64).to_u8()
+        buf_write_u8(mut vm, buf_id, offset + i, b)
+        i = i + 1u64
+    }
+}
+
+pub fn typed_array_get_elem(vm: Vm, ta_id: u64, idx: u64) -> JsValue {
+    if ta_id >= vm.typed_arrays.len() { return .Undefined }
+    let ta = vm.typed_arrays[ta_id]
+    if idx >= ta.length { return .Undefined }
+    let esz = ta_elem_size(ta.kind)
+    let off = ta.byte_offset + idx * esz
+    match ta.kind {
+        .Uint8 => .Number(buf_read_u8(vm, ta.buffer_id, off).to_f64()),
+        .Int32 => .Number(buf_read_i32(vm, ta.buffer_id, off, true).to_f64()),
+        .Float64 => .Number(buf_read_f64(vm, ta.buffer_id, off, true)),
+    }
+}
+
+pub fn typed_array_set_elem(mut vm: Vm, ta_id: u64, idx: u64, val: JsValue) {
+    if ta_id >= vm.typed_arrays.len() { return }
+    let ta = vm.typed_arrays[ta_id]
+    if idx >= ta.length { return }
+    let esz = ta_elem_size(ta.kind)
+    let off = ta.byte_offset + idx * esz
+    let n = value_to_number(val)
+    match ta.kind {
+        .Uint8 => {
+            let iv = if std.f64.is_nan(n) || std.f64.is_infinite(n) { 0i64 } else { std.f64.trunc(n).to_i64() }
+            let m = ((iv % 256i64) + 256i64) % 256i64
+            buf_write_u8(mut vm, ta.buffer_id, off, m.to_u8())
+        },
+        .Int32 => {
+            let iv = if std.f64.is_nan(n) || std.f64.is_infinite(n) { 0i64 } else { std.f64.trunc(n).to_i64() }
+            buf_write_i32(mut vm, ta.buffer_id, off, iv.to_i32(), true)
+        },
+        .Float64 => {
+            buf_write_f64(mut vm, ta.buffer_id, off, n, true)
+        },
+    }
+}
+
+pub fn construct_array_buffer(mut vm: Vm, args: [JsValue]) -> Flow {
+    let n = if args.len() > 0u64 {
+        std.num.max(value_to_i64_clamp(args[0u64].clone()), 0i64).to_u64()
+    } else {
+        0u64
+    }
+    .Normal(.ArrayBuffer(alloc_array_buffer(mut vm, n)))
+}
+
+pub fn construct_typed_array(mut vm: Vm, kind: TypedArrayKind, args: [JsValue]) -> Flow {
+    let esz = ta_elem_size(kind)
+    if args.len() == 0u64 {
+        let bid = alloc_array_buffer(mut vm, 0u64)
+        return .Normal(.TypedArray(alloc_typed_array(mut vm, kind, bid, 0u64, 0u64)))
+    }
+    let first = args[0u64].clone()
+    match first {
+        .ArrayBuffer(bid) => {
+            if bid >= vm.array_buffers.len() {
+                return .Throw(.Str("TypeError: invalid ArrayBuffer"))
+            }
+            let total = vm.array_buffers[bid].bytes.len()
+            let off = if args.len() >= 2u64 && !(args[1u64] is .Undefined) {
+                std.num.max(value_to_i64_clamp(args[1u64].clone()), 0i64).to_u64()
+            } else {
+                0u64
+            }
+            if off > total || (off % esz) != 0u64 {
+                return .Throw(.Str("RangeError: invalid TypedArray byteOffset"))
+            }
+            let avail = (total - off) / esz
+            let length = if args.len() >= 3u64 && !(args[2u64] is .Undefined) {
+                std.num.max(value_to_i64_clamp(args[2u64].clone()), 0i64).to_u64()
+            } else {
+                avail
+            }
+            if length > avail {
+                return .Throw(.Str("RangeError: invalid TypedArray length"))
+            }
+            .Normal(.TypedArray(alloc_typed_array(mut vm, kind, bid, off, length)))
+        },
+        .TypedArray(src_id) => {
+            let slen = if src_id < vm.typed_arrays.len() { vm.typed_arrays[src_id].length } else { 0u64 }
+            let bid = alloc_array_buffer(mut vm, slen * esz)
+            let tid = alloc_typed_array(mut vm, kind, bid, 0u64, slen)
+            let i = 0u64
+            while i < slen {
+                let v = typed_array_get_elem(vm, src_id, i)
+                typed_array_set_elem(mut vm, tid, i, v)
+                i = i + 1u64
+            }
+            .Normal(.TypedArray(tid))
+        },
+        .Array(aid) => {
+            let items = if aid < vm.arrays.len() { vm.arrays[aid].clone() } else { Vec.new() }
+            let bid = alloc_array_buffer(mut vm, items.len() * esz)
+            let tid = alloc_typed_array(mut vm, kind, bid, 0u64, items.len())
+            let i = 0u64
+            while i < items.len() {
+                typed_array_set_elem(mut vm, tid, i, items[i].clone())
+                i = i + 1u64
+            }
+            .Normal(.TypedArray(tid))
+        },
+        _ => {
+            let len = std.num.max(value_to_i64_clamp(first), 0i64).to_u64()
+            let bid = alloc_array_buffer(mut vm, len * esz)
+            .Normal(.TypedArray(alloc_typed_array(mut vm, kind, bid, 0u64, len)))
+        },
+    }
+}
+
+pub fn construct_data_view(mut vm: Vm, args: [JsValue]) -> Flow {
+    if args.len() == 0u64 {
+        return .Throw(.Str("TypeError: First argument to DataView constructor must be an ArrayBuffer"))
+    }
+    let bid = match args[0u64] {
+        .ArrayBuffer(id) => id,
+        _ => { return .Throw(.Str("TypeError: First argument to DataView constructor must be an ArrayBuffer")) },
+    }
+    if bid >= vm.array_buffers.len() {
+        return .Throw(.Str("TypeError: invalid ArrayBuffer"))
+    }
+    let total = vm.array_buffers[bid].bytes.len()
+    let off = if args.len() >= 2u64 && !(args[1u64] is .Undefined) {
+        std.num.max(value_to_i64_clamp(args[1u64].clone()), 0i64).to_u64()
+    } else {
+        0u64
+    }
+    if off > total {
+        return .Throw(.Str("RangeError: Start offset is outside the bounds of the buffer"))
+    }
+    let avail = total - off
+    let blen = if args.len() >= 3u64 && !(args[2u64] is .Undefined) {
+        std.num.max(value_to_i64_clamp(args[2u64].clone()), 0i64).to_u64()
+    } else {
+        avail
+    }
+    if blen > avail {
+        return .Throw(.Str("RangeError: Invalid DataView length"))
+    }
+    .Normal(.DataView(alloc_data_view(mut vm, bid, off, blen)))
+}
+
+pub fn call_typed_array_method(mut vm: Vm, tid: u64, method: str, move args: Vec<JsValue>) -> Flow {
+    if tid >= vm.typed_arrays.len() {
+        return .Throw(.Str("TypeError: invalid TypedArray"))
+    }
+    let ta = vm.typed_arrays[tid]
+    if method == "subarray" {
+        let len = ta.length.to_i64()
+        let begin = if args.len() >= 1u64 && !(args[0u64] is .Undefined) { value_to_i64_clamp(args[0u64].clone()) } else { 0i64 }
+        let end = if args.len() >= 2u64 && !(args[1u64] is .Undefined) { value_to_i64_clamp(args[1u64].clone()) } else { len }
+        if begin < 0i64 { begin = std.num.max(len + begin, 0i64) }
+        if begin > len { begin = len }
+        if end < 0i64 { end = std.num.max(len + end, 0i64) }
+        if end > len { end = len }
+        if end < begin { end = begin }
+        let bu = begin.to_u64()
+        let new_len = (end - begin).to_u64()
+        let esz = ta_elem_size(ta.kind)
+        return .Normal(.TypedArray(alloc_typed_array(mut vm, ta.kind, ta.buffer_id, ta.byte_offset + bu * esz, new_len)))
+    }
+    if method == "slice" {
+        let len = ta.length.to_i64()
+        let begin = if args.len() >= 1u64 && !(args[0u64] is .Undefined) { value_to_i64_clamp(args[0u64].clone()) } else { 0i64 }
+        let end = if args.len() >= 2u64 && !(args[1u64] is .Undefined) { value_to_i64_clamp(args[1u64].clone()) } else { len }
+        if begin < 0i64 { begin = std.num.max(len + begin, 0i64) }
+        if begin > len { begin = len }
+        if end < 0i64 { end = std.num.max(len + end, 0i64) }
+        if end > len { end = len }
+        if end < begin { end = begin }
+        let bu = begin.to_u64()
+        let new_len = (end - begin).to_u64()
+        let esz = ta_elem_size(ta.kind)
+        let nbid = alloc_array_buffer(mut vm, new_len * esz)
+        let ntid = alloc_typed_array(mut vm, ta.kind, nbid, 0u64, new_len)
+        let i = 0u64
+        while i < new_len {
+            let v = typed_array_get_elem(vm, tid, bu + i)
+            typed_array_set_elem(mut vm, ntid, i, v)
+            i = i + 1u64
+        }
+        return .Normal(.TypedArray(ntid))
+    }
+    if method == "set" {
+        let src = arg_or_undef(args, 0u64)
+        let offset = if args.len() >= 2u64 && !(args[1u64] is .Undefined) {
+            std.num.max(value_to_i64_clamp(args[1u64].clone()), 0i64).to_u64()
+        } else {
+            0u64
+        }
+        match src {
+            .Array(aid) => {
+                let items = if aid < vm.arrays.len() { vm.arrays[aid].clone() } else { Vec.new() }
+                if offset + items.len() > ta.length {
+                    return .Throw(.Str("RangeError: offset is out of bounds"))
+                }
+                let i = 0u64
+                while i < items.len() {
+                    typed_array_set_elem(mut vm, tid, offset + i, items[i].clone())
+                    i = i + 1u64
+                }
+            },
+            .TypedArray(sid) => {
+                let slen = if sid < vm.typed_arrays.len() { vm.typed_arrays[sid].length } else { 0u64 }
+                if offset + slen > ta.length {
+                    return .Throw(.Str("RangeError: offset is out of bounds"))
+                }
+                let vals = Vec.new()
+                let i = 0u64
+                while i < slen {
+                    vals.push(typed_array_get_elem(vm, sid, i))
+                    i = i + 1u64
+                }
+                let j = 0u64
+                while j < vals.len() {
+                    typed_array_set_elem(mut vm, tid, offset + j, vals[j].clone())
+                    j = j + 1u64
+                }
+            },
+            _ => {},
+        }
+        return .Normal(.Undefined)
+    }
+    if method == "join" {
+        let sep = if args.len() >= 1u64 && !(args[0u64] is .Undefined) {
+            value_to_string(vm, args[0u64].clone())
+        } else {
+            ","
+        }
+        let out = ""
+        let i = 0u64
+        while i < ta.length {
+            if i > 0u64 { out.push(sep) }
+            out.push(value_to_string(vm, typed_array_get_elem(vm, tid, i)))
+            i = i + 1u64
+        }
+        return .Normal(.Str(move out))
+    }
+    if method == "toString" {
+        let out = ""
+        let i = 0u64
+        while i < ta.length {
+            if i > 0u64 { out.push(",") }
+            out.push(value_to_string(vm, typed_array_get_elem(vm, tid, i)))
+            i = i + 1u64
+        }
+        return .Normal(.Str(move out))
+    }
+    .Throw(.Str("TypeError: TypedArray.${method} is not a function"))
+}
+
+pub fn call_data_view_method(mut vm: Vm, dvid: u64, method: str, move args: Vec<JsValue>) -> Flow {
+    if dvid >= vm.data_views.len() {
+        return .Throw(.Str("TypeError: invalid DataView"))
+    }
+    let dv = vm.data_views[dvid]
+    let off_arg = std.num.max(value_to_i64_clamp(arg_or_undef(args, 0u64)), 0i64).to_u64()
+    if method == "getUint8" {
+        if off_arg >= dv.byte_length {
+            return .Throw(.Str("RangeError: Offset is outside the bounds of the DataView"))
+        }
+        return .Normal(.Number(buf_read_u8(vm, dv.buffer_id, dv.byte_offset + off_arg).to_f64()))
+    }
+    if method == "setUint8" {
+        if off_arg >= dv.byte_length {
+            return .Throw(.Str("RangeError: Offset is outside the bounds of the DataView"))
+        }
+        let iv = value_to_i64_clamp(arg_or_undef(args, 1u64))
+        let m = ((iv % 256i64) + 256i64) % 256i64
+        buf_write_u8(mut vm, dv.buffer_id, dv.byte_offset + off_arg, m.to_u8())
+        return .Normal(.Undefined)
+    }
+    if method == "getInt32" {
+        if off_arg + 4u64 > dv.byte_length {
+            return .Throw(.Str("RangeError: Offset is outside the bounds of the DataView"))
+        }
+        let le = args.len() >= 2u64 && value_to_bool(args[1u64].clone())
+        return .Normal(.Number(buf_read_i32(vm, dv.buffer_id, dv.byte_offset + off_arg, le).to_f64()))
+    }
+    if method == "setInt32" {
+        if off_arg + 4u64 > dv.byte_length {
+            return .Throw(.Str("RangeError: Offset is outside the bounds of the DataView"))
+        }
+        let val = value_to_i64_clamp(arg_or_undef(args, 1u64)).to_i32()
+        let le = args.len() >= 3u64 && value_to_bool(args[2u64].clone())
+        buf_write_i32(mut vm, dv.buffer_id, dv.byte_offset + off_arg, val, le)
+        return .Normal(.Undefined)
+    }
+    if method == "getFloat64" {
+        if off_arg + 8u64 > dv.byte_length {
+            return .Throw(.Str("RangeError: Offset is outside the bounds of the DataView"))
+        }
+        let le = args.len() >= 2u64 && value_to_bool(args[1u64].clone())
+        return .Normal(.Number(buf_read_f64(vm, dv.buffer_id, dv.byte_offset + off_arg, le)))
+    }
+    if method == "setFloat64" {
+        if off_arg + 8u64 > dv.byte_length {
+            return .Throw(.Str("RangeError: Offset is outside the bounds of the DataView"))
+        }
+        let val = value_to_number(arg_or_undef(args, 1u64))
+        let le = args.len() >= 3u64 && value_to_bool(args[2u64].clone())
+        buf_write_f64(mut vm, dv.buffer_id, dv.byte_offset + off_arg, val, le)
+        return .Normal(.Undefined)
+    }
+    .Throw(.Str("TypeError: DataView.${method} is not a function"))
+}
